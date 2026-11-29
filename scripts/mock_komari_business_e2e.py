@@ -177,7 +177,7 @@ def make_handler(state):
             while time.monotonic() < deadline:
                 if not sent:
                     if state.check_remote_control:
-                        # An empty request is inert even on older agents. Refusal must not
+                        # The command field is inert fixture text. Refusal must not
                         # depend on a disable flag or stop subsequent monitoring.
                         write_ws_frame(self.connection, 0x1, json.dumps({
                             "message": "terminal",
@@ -186,7 +186,7 @@ def make_handler(state):
                         write_ws_frame(self.connection, 0x1, json.dumps({
                             "message": "exec",
                             "task_id": "exec-disabled",
-                            "command": "",
+                            "command": "nonempty fixture data, not a command",
                         }).encode())
                     for ping_task in state.ping_tasks:
                         write_ws_frame(self.connection, 0x1, json.dumps({

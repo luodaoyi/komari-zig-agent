@@ -367,7 +367,7 @@ def make_ws_handler(state):
                         write_ws_frame(self.connection, 0x1, json.dumps({
                             "jsonrpc": "2.0",
                             "method": "agent.exec",
-                            "params": {"task_id": state.exec_task_id, "command": ""},
+                            "params": {"task_id": state.exec_task_id, "command": "nonempty fixture data, not a command"},
                         }).encode("utf-8"))
                         write_ws_frame(self.connection, 0x1, json.dumps({
                             "jsonrpc": "2.0",
@@ -508,7 +508,7 @@ def make_post_fallback_handler(state, recover_ws=False):
                         {
                             "id": "ev-exec-1",
                             "method": "agent.exec",
-                            "params": {"task_id": state.exec_task_id, "command": ""},
+                            "params": {"task_id": state.exec_task_id, "command": "nonempty fixture data, not a command"},
                         },
                     ]
                     send_json(self, jsonrpc_success(payload.get("id"), {"events": events, "status": "ok"}))

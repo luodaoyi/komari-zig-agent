@@ -527,7 +527,11 @@ fn processV2Event(allocator: std.mem.Allocator, conn: ?*ws_client.Client, cfg: c
         const object = expectV2Object(params) catch return false;
         const value = object.get("task_id") orelse return false;
         if (value != .string) return false;
-        queueExecRefusal(allocator, cfg, 2, value.string) catch return false;
+        queueExecRefusal(allocator, cfg, 2, value.string) catch {
+            // The panel may retry when the bounded receipt queue has room.
+            forgetV2EventSeen(event_id);
+            return false;
+        };
         return true;
     }
     if (std.mem.eql(u8, method, v2.MethodAgentPing)) {
@@ -649,6 +653,28 @@ fn markV2EventSeen(id: []const u8) bool {
         return true;
     };
     return true;
+}
+
+fn forgetV2EventSeen(id: []const u8) void {
+    if (id.len == 0) return;
+    v2_ack_mutex.lock();
+    defer v2_ack_mutex.unlock();
+    for (v2_seen_event_ids.items, 0..) |item, index| {
+        if (!std.mem.eql(u8, item, id)) continue;
+        std.heap.page_allocator.free(v2_seen_event_ids.swapRemove(index));
+        return;
+    }
+}
+
+test "unadmitted v2 event can be retried without losing other dedup entries" {
+    resetV2ResponseTracking();
+    defer resetV2ResponseTracking();
+    try std.testing.expect(markV2EventSeen("accepted"));
+    try std.testing.expect(markV2EventSeen("retry"));
+    forgetV2EventSeen("retry");
+    try std.testing.expect(!markV2EventSeen("accepted"));
+    try std.testing.expect(markV2EventSeen("retry"));
+    try std.testing.expect(!markV2EventSeen("retry"));
 }
 
 fn resetV2ResponseTracking() void {
