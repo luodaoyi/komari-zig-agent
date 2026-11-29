@@ -13,7 +13,6 @@ pub const Config = struct {
     command: Command = .run,
     auto_discovery_key: []const u8 = "",
     disable_auto_update: bool = false,
-    disable_web_ssh: bool = false,
     memory_mode_available: bool = false,
     token: []const u8 = "",
     endpoint: []const u8 = "",
@@ -54,7 +53,6 @@ pub const Config = struct {
         const object = parsed.value.object;
         try setStringJson(allocator, object, "auto_discovery_key", &self.auto_discovery_key);
         try setBoolJson(object, "disable_auto_update", &self.disable_auto_update);
-        try setBoolJson(object, "disable_web_ssh", &self.disable_web_ssh);
         try setBoolJson(object, "memory_mode_available", &self.memory_mode_available);
         try setStringJson(allocator, object, "token", &self.token);
         try setStringJson(allocator, object, "endpoint", &self.endpoint);
@@ -94,7 +92,6 @@ pub const Config = struct {
     pub fn loadEnv(self: *Config, allocator: std.mem.Allocator) !void {
         try setStringEnv(allocator, "AGENT_AUTO_DISCOVERY_KEY", &self.auto_discovery_key);
         setBoolEnv("AGENT_DISABLE_AUTO_UPDATE", &self.disable_auto_update);
-        setBoolEnv("AGENT_DISABLE_WEB_SSH", &self.disable_web_ssh);
         setBoolEnv("AGENT_MEMORY_MODE_AVAILABLE", &self.memory_mode_available);
         try setStringEnv(allocator, "AGENT_TOKEN", &self.token);
         try setStringEnv(allocator, "AGENT_ENDPOINT", &self.endpoint);
@@ -189,8 +186,6 @@ pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !Config
             cfg.config_file = try allocator.dupe(u8, v);
         } else if (boolOptionValue(arg, "--disable-auto-update")) |v| {
             cfg.disable_auto_update = v;
-        } else if (boolOptionValue(arg, "--disable-web-ssh")) |v| {
-            cfg.disable_web_ssh = v;
         } else if (boolOptionValue(arg, "--ignore-unsafe-cert")) |v| {
             cfg.ignore_unsafe_cert = v;
         } else if (boolOptionValue(arg, "--memory-include-cache")) |v| {
@@ -215,8 +210,6 @@ pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !Config
             if (nextValue(args, &i)) |v| cfg.auto_discovery_key = try allocator.dupe(u8, v);
         } else if (std.mem.eql(u8, arg, "--disable-auto-update")) {
             cfg.disable_auto_update = true;
-        } else if (std.mem.eql(u8, arg, "--disable-web-ssh")) {
-            cfg.disable_web_ssh = true;
         } else if (std.mem.eql(u8, arg, "-i") or std.mem.eql(u8, arg, "--interval")) {
             if (nextValue(args, &i)) |v| cfg.interval = try std.fmt.parseFloat(f64, v);
         } else if (std.mem.eql(u8, arg, "-u") or std.mem.eql(u8, arg, "--ignore-unsafe-cert")) {
@@ -295,7 +288,10 @@ fn nextValue(args: []const []const u8, index: *usize) ?[]const u8 {
 }
 
 fn isDeprecated(arg: []const u8) bool {
-    return std.mem.eql(u8, arg, "-autoUpdate") or
+    // Accept stale service arguments without restoring remote control.
+    return std.mem.eql(u8, arg, "--disable-web-ssh") or
+        optionValue(arg, "--disable-web-ssh") != null or
+        std.mem.eql(u8, arg, "-autoUpdate") or
         std.mem.eql(u8, arg, "--autoUpdate") or
         std.mem.eql(u8, arg, "-memory-mode-available") or
         std.mem.eql(u8, arg, "--memory-mode-available");

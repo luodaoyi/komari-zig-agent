@@ -45,10 +45,6 @@ test "websocket helpers convert scheme" {
         try http.reportWsUrlForProtocol(allocator, "https://panel.example/", "tok", 2),
     );
     try std.testing.expectEqualStrings(
-        "ws://panel.example/api/clients/terminal?token=tok&id=req",
-        try http.terminalWsUrl(allocator, "http://panel.example/", "tok", "req"),
-    );
-    try std.testing.expectEqualStrings(
         "wspanel.example/api/clients/report?token=tok",
         try http.reportWsUrl(allocator, "panel.example/", "tok"),
     );
@@ -308,7 +304,6 @@ test "http client sends Host with non-default port" {
     try std.testing.expect(std.mem.startsWith(u8, host, "127.0.0.1:"));
     try std.testing.expect(!std.mem.eql(u8, host, "127.0.0.1"));
 }
-
 
 test "http status address decision accepts redirects and rejects unauthorized" {
     try std.testing.expectEqual(http.AddressStatusDecision.accept, http.httpStatusAddressDecisionForTest(200));

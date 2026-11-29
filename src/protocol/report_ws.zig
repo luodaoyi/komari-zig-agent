@@ -7,7 +7,6 @@ const provider = @import("../platform/provider.zig");
 const report = @import("../report/report.zig");
 const ping = @import("ping.zig");
 const task = @import("task.zig");
-const terminal = @import("../terminal/terminal.zig");
 const update = @import("../update.zig");
 const v2 = @import("v2.zig");
 const v2_state = @import("v2_state.zig");
@@ -351,47 +350,12 @@ fn handleServerMessage(allocator: std.mem.Allocator, conn: *ws_client.Client, cf
             const thread = try std.Thread.spawn(.{ .stack_size = thread_stacks.tls_worker_stack_size }, runPingTask, .{ allocator, args });
             thread.detach();
         },
-        .exec => {
-            const args = try ExecTaskArgs.init(allocator, cfg, v2_state.uploadProtocolVersion(), msg);
-            errdefer args.deinit(allocator);
-            const thread = try std.Thread.spawn(.{}, runExecTask, .{ allocator, args });
-            thread.detach();
+        .exec => queueExecRefusal(allocator, cfg, v2_state.uploadProtocolVersion(), msg.task_id) catch |err| switch (err) {
+            error.ExecRefusalBusy => {},
+            else => return err,
         },
-        .terminal => {
-            const args = try TerminalTaskArgs.init(allocator, cfg, msg);
-            errdefer args.deinit(allocator);
-            const thread = try std.Thread.spawn(.{ .stack_size = thread_stacks.terminal_worker_stack_size }, runTerminalTask, .{ allocator, args });
-            thread.detach();
-        },
-        .message, .event => {},
-        .unknown => {},
+        .terminal, .message, .event, .unknown => {},
     }
-}
-
-const TerminalTaskArgs = struct {
-    cfg: config.Config,
-    request_id: []const u8,
-
-    fn init(allocator: std.mem.Allocator, cfg: config.Config, msg: ServerMessage) !TerminalTaskArgs {
-        return .{
-            .cfg = cfg,
-            .request_id = try allocator.dupe(u8, msg.request_id),
-        };
-    }
-
-    fn deinit(self: TerminalTaskArgs, allocator: std.mem.Allocator) void {
-        allocator.free(self.request_id);
-    }
-};
-
-fn runTerminalTask(allocator: std.mem.Allocator, args: TerminalTaskArgs) void {
-    defer args.deinit(allocator);
-    terminal.startSession(allocator, args.cfg, args.request_id) catch |err| {
-        var stdout_buf: [4096]u8 = undefined;
-        var stdout = compat.fileWriter(std.Io.File.stdout(), &stdout_buf);
-        defer stdout.flush() catch {};
-        stdout.print("Terminal session failed: {s}\n", .{@errorName(err)}) catch {};
-    };
 }
 
 const PingTaskArgs = struct {
@@ -440,34 +404,33 @@ fn runPingTask(allocator: std.mem.Allocator, args: PingTaskArgs) void {
     }
 }
 
-const ExecTaskArgs = struct {
-    cfg: config.Config,
-    protocol_version: i32,
-    task_id: []const u8,
-    command: []const u8,
+// A broken or hostile panel can send legacy tasks even without an advertised
+// capability. Bound the workers used to send compatibility receipts.
+var exec_refusals_in_flight: std.atomic.Value(usize) = .init(0);
+const max_exec_refusals = 4;
 
-    fn init(allocator: std.mem.Allocator, cfg: config.Config, protocol_version: i32, msg: ServerMessage) !ExecTaskArgs {
-        return .{
-            .cfg = cfg,
-            .protocol_version = protocol_version,
-            .task_id = try allocator.dupe(u8, msg.task_id),
-            .command = try allocator.dupe(u8, msg.command),
-        };
+fn queueExecRefusal(allocator: std.mem.Allocator, cfg: config.Config, version: i32, id: []const u8) !void {
+    if (id.len == 0) return;
+    var count = exec_refusals_in_flight.load(.monotonic);
+    while (true) {
+        if (count >= max_exec_refusals) return error.ExecRefusalBusy;
+        count = exec_refusals_in_flight.cmpxchgWeak(count, count + 1, .monotonic, .monotonic) orelse break;
     }
+    errdefer _ = exec_refusals_in_flight.fetchSub(1, .monotonic);
+    const task_id = try allocator.dupe(u8, id);
+    errdefer allocator.free(task_id);
+    const thread = try std.Thread.spawn(.{ .stack_size = thread_stacks.http_worker_stack_size }, runExecRefusal, .{ allocator, cfg, version, task_id });
+    thread.detach();
+}
 
-    fn deinit(self: ExecTaskArgs, allocator: std.mem.Allocator) void {
-        allocator.free(self.task_id);
-        allocator.free(self.command);
-    }
-};
-
-fn runExecTask(allocator: std.mem.Allocator, args: ExecTaskArgs) void {
-    defer args.deinit(allocator);
-    task.uploadExecResult(allocator, args.cfg, args.protocol_version, args.task_id, args.command) catch |err| {
+fn runExecRefusal(allocator: std.mem.Allocator, cfg: config.Config, version: i32, task_id: []const u8) void {
+    defer _ = exec_refusals_in_flight.fetchSub(1, .monotonic);
+    defer allocator.free(task_id);
+    task.uploadExecRefusal(allocator, cfg, version, task_id) catch |err| {
         var stdout_buf: [4096]u8 = undefined;
         var stdout = compat.fileWriter(std.Io.File.stdout(), &stdout_buf);
         defer stdout.flush() catch {};
-        stdout.print("Failed to upload task result: {s}\n", .{@errorName(err)}) catch {};
+        stdout.print("Failed to upload disabled task result: {s}\n", .{@errorName(err)}) catch {};
     };
 }
 
@@ -494,7 +457,7 @@ fn postV2PullOnce(allocator: std.mem.Allocator, cfg: config.Config) !void {
     const request_id = try std.fmt.allocPrint(allocator, "pull-{d}", .{compat.nanoTimestamp()});
     defer allocator.free(request_id);
     const request = try v2.allocPullRequest(allocator, request_id, .{
-        .capabilities = &.{ "exec", "ping", "message", "event", "terminal" },
+        .capabilities = &.{ "ping", "message", "event" },
         .ack_event_ids = ack_ids,
     });
     defer allocator.free(request);
@@ -561,13 +524,10 @@ fn processV2Event(allocator: std.mem.Allocator, conn: ?*ws_client.Client, cfg: c
     if (event_id.len != 0 and !markV2EventSeen(event_id)) return true;
     if (method.len == 0) return false;
     if (std.mem.eql(u8, method, v2.MethodAgentExec)) {
-        const p = parseV2ExecParams(allocator, params) catch return false;
-        const args = ExecTaskArgs{ .cfg = cfg, .protocol_version = 2, .task_id = p.task_id, .command = p.command };
-        const thread = std.Thread.spawn(.{}, runExecTask, .{ allocator, args }) catch {
-            args.deinit(allocator);
-            return false;
-        };
-        thread.detach();
+        const object = expectV2Object(params) catch return false;
+        const value = object.get("task_id") orelse return false;
+        if (value != .string) return false;
+        queueExecRefusal(allocator, cfg, 2, value.string) catch return false;
         return true;
     }
     if (std.mem.eql(u8, method, v2.MethodAgentPing)) {
@@ -581,35 +541,19 @@ fn processV2Event(allocator: std.mem.Allocator, conn: ?*ws_client.Client, cfg: c
             .ping_type = p.ping_type,
             .ping_target = p.ping_target,
         };
-        const thread = std.Thread.spawn(.{ .stack_size = thread_stacks.tls_worker_stack_size }, runPingTask, .{ allocator, args }) catch {
+        const thread = std.Thread.spawn(.{ .stack_size = if (conn == null) thread_stacks.http_worker_stack_size else thread_stacks.tls_worker_stack_size }, runPingTask, .{ allocator, args }) catch {
             args.deinit(allocator);
             return false;
         };
         thread.detach();
         return true;
     }
-    if (std.mem.eql(u8, method, v2.MethodAgentTerminal)) {
-        const request_id = parseV2TerminalRequestId(allocator, params) catch return false;
-        const args = TerminalTaskArgs{ .cfg = cfg, .request_id = request_id };
-        const thread = std.Thread.spawn(.{ .stack_size = thread_stacks.terminal_worker_stack_size }, runTerminalTask, .{ allocator, args }) catch {
-            args.deinit(allocator);
-            return false;
-        };
-        thread.detach();
-        return true;
-    }
+    // Consume old terminal events without opening a connection or a shell.
+    if (std.mem.eql(u8, method, v2.MethodAgentTerminal)) return true;
     if (std.mem.eql(u8, method, v2.MethodAgentMessage) or std.mem.eql(u8, method, v2.MethodAgentEvent)) {
         return true;
     }
     return false;
-}
-
-fn parseV2ExecParams(allocator: std.mem.Allocator, params: ?std.json.Value) !struct { task_id: []const u8, command: []const u8 } {
-    const object = try expectV2Object(params);
-    return .{
-        .task_id = try dupJsonString(allocator, object, "task_id"),
-        .command = try dupJsonString(allocator, object, "command"),
-    };
 }
 
 fn parseV2PingParams(allocator: std.mem.Allocator, params: ?std.json.Value) !struct { ping_task_id: u64, ping_type: []const u8, ping_target: []const u8 } {
@@ -619,11 +563,6 @@ fn parseV2PingParams(allocator: std.mem.Allocator, params: ?std.json.Value) !str
         .ping_type = try dupJsonString(allocator, object, "ping_type"),
         .ping_target = try dupJsonString(allocator, object, "ping_target"),
     };
-}
-
-fn parseV2TerminalRequestId(allocator: std.mem.Allocator, params: ?std.json.Value) ![]const u8 {
-    const object = try expectV2Object(params);
-    return dupJsonString(allocator, object, "request_id");
 }
 
 fn expectV2Object(params: ?std.json.Value) !std.json.ObjectMap {

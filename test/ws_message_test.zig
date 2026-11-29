@@ -13,7 +13,6 @@ test "websocket exec and ping messages parse" {
     defer exec.deinit(std.testing.allocator);
     try std.testing.expectEqual(report_ws.ServerMessageKind.exec, exec.kind);
     try std.testing.expectEqualStrings("t1", exec.task_id);
-    try std.testing.expectEqualStrings("id", exec.command);
 
     const ping = try report_ws.parseServerMessage(std.testing.allocator, "{\"message\":\"ping\",\"ping_task_id\":7,\"ping_type\":\"tcp\",\"ping_target\":\"example.com:443\"}");
     defer ping.deinit(std.testing.allocator);
@@ -45,9 +44,7 @@ test "websocket message parses into caller arena without owned field frees" {
     try std.testing.expect(!msg.owns_fields);
     try std.testing.expectEqual(report_ws.ServerMessageKind.exec, msg.kind);
     try std.testing.expectEqualStrings("t2", msg.task_id);
-    try std.testing.expectEqualStrings("uname -a", msg.command);
     try std.testing.expect(sliceInside(bytes, msg.task_id));
-    try std.testing.expect(sliceInside(bytes, msg.command));
 
     try std.testing.expect(arena.reset(.retain_capacity));
 }
@@ -86,6 +83,17 @@ test "v2 websocket terminal message parses from params" {
     defer msg.deinit(std.testing.allocator);
     try std.testing.expectEqual(report_ws.ServerMessageKind.terminal, msg.kind);
     try std.testing.expectEqualStrings("term-v2", msg.request_id);
+}
+
+test "v2 websocket task ignores command text and keeps its receipt ID" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const msg = try report_ws.parseServerMessageLeaky(
+        arena.allocator(),
+        "{\"jsonrpc\":\"2.0\",\"method\":\"agent.exec\",\"params\":{\"command\":\"ignored text\",\"task_id\":\"task-1\"}}",
+    );
+    try std.testing.expectEqual(report_ws.ServerMessageKind.exec, msg.kind);
+    try std.testing.expectEqualStrings("task-1", msg.task_id);
 }
 
 fn sliceInside(container: []const u8, slice: []const u8) bool {

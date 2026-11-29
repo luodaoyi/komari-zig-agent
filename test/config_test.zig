@@ -11,7 +11,6 @@ test "defaults match Go agent" {
     try std.testing.expect(!cfg.disable_compression);
     try std.testing.expectEqualStrings("", cfg.prefer_ip_version);
     try std.testing.expect(!cfg.disable_auto_update);
-    try std.testing.expect(!cfg.disable_web_ssh);
     try std.testing.expect(!cfg.debug_log);
 }
 
@@ -80,7 +79,6 @@ test "full go-compatible cli flags parse" {
 
     try std.testing.expectEqualStrings("discover-key", cfg.auto_discovery_key);
     try std.testing.expect(cfg.disable_auto_update);
-    try std.testing.expect(cfg.disable_web_ssh);
     try std.testing.expectEqual(@as(i32, 30), cfg.info_report_interval);
     try std.testing.expectEqual(@as(i32, 2), cfg.protocol_version);
     try std.testing.expect(cfg.disable_compression);
@@ -162,7 +160,6 @@ test "go-style equals bool cli flags parse" {
     const cfg = try config.parseArgs(arena.allocator(), &args);
 
     try std.testing.expect(cfg.disable_auto_update);
-    try std.testing.expect(cfg.disable_web_ssh);
     try std.testing.expect(cfg.ignore_unsafe_cert);
     try std.testing.expect(cfg.memory_include_cache);
     try std.testing.expect(cfg.memory_report_raw_used);
@@ -192,7 +189,6 @@ test "go-style equals bool cli flags parse false values" {
     const cfg = try config.parseArgs(arena.allocator(), &args);
 
     try std.testing.expect(!cfg.disable_auto_update);
-    try std.testing.expect(!cfg.disable_web_ssh);
     try std.testing.expect(!cfg.ignore_unsafe_cert);
     try std.testing.expect(!cfg.memory_include_cache);
     try std.testing.expect(!cfg.memory_report_raw_used);
@@ -298,7 +294,6 @@ test "json config keys parse" {
     try std.testing.expectEqualStrings("json-token", cfg.token);
     try std.testing.expectEqualStrings("https://json.example", cfg.endpoint);
     try std.testing.expect(cfg.disable_auto_update);
-    try std.testing.expect(cfg.disable_web_ssh);
     try std.testing.expectEqual(@as(f64, 3.5), cfg.interval);
     try std.testing.expectEqual(@as(i32, 9), cfg.max_retries);
     try std.testing.expectEqual(@as(i32, 12), cfg.reconnect_interval);
