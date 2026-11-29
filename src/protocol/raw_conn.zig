@@ -29,16 +29,20 @@ pub const freebsd_ca_cert_dir_paths = [_][]const u8{
     "/usr/local/share/certs",
 };
 
+pub const TlsBuffers = struct {
+    read_buf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined,
+    write_buf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined,
+};
+
 pub const RawConn = struct {
     allocator: std.mem.Allocator,
     stream: net.Stream,
     stream_reader: net.Stream.Reader,
     stream_writer: net.Stream.Writer,
     tls_client: ?std.crypto.tls.Client = null,
+    tls_bufs: ?*TlsBuffers = null,
     socket_read_buf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined,
     socket_write_buf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined,
-    tls_read_buf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined,
-    tls_write_buf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined,
     closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     pub fn connect(
@@ -118,17 +122,19 @@ pub const RawConn = struct {
     pub fn startTls(self: *RawConn, tls_host: []const u8, ignore_unsafe_cert: bool) !void {
         if (self.tls_client != null) return error.TlsAlreadyStarted;
         if (std.http.Client.disable_tls) return error.TlsInitializationFailed;
+        const tls_bufs = try self.allocator.create(TlsBuffers);
+        errdefer self.allocator.destroy(tls_bufs);
+        var random_buffer: [std.crypto.tls.Client.Options.entropy_len]u8 = undefined;
+        std.Options.debug_io.random(&random_buffer);
         if (ignore_unsafe_cert) {
-            var random_buffer: [std.crypto.tls.Client.Options.entropy_len]u8 = undefined;
-            std.Options.debug_io.random(&random_buffer);
             self.tls_client = std.crypto.tls.Client.init(
                 &self.stream_reader.interface,
                 &self.stream_writer.interface,
                 .{
                     .host = .{ .explicit = tls_host },
                     .ca = .{ .no_verification = {} },
-                    .read_buffer = self.tls_read_buf[0..],
-                    .write_buffer = self.tls_write_buf[0..],
+                    .read_buffer = tls_bufs.read_buf[0..],
+                    .write_buffer = tls_bufs.write_buf[0..],
                     .entropy = &random_buffer,
                     .realtime_now = std.Io.Timestamp.now(std.Options.debug_io, .real),
                     .allow_truncation_attacks = true,
@@ -138,8 +144,6 @@ pub const RawConn = struct {
                 return err;
             };
         } else {
-            var random_buffer: [std.crypto.tls.Client.Options.entropy_len]u8 = undefined;
-            std.Options.debug_io.random(&random_buffer);
             var ca_bundle = loadCaBundle() catch |err| {
                 debug.log("tls ca bundle load failed host={s}: {s}", .{ tls_host, @errorName(err) });
                 return err;
@@ -157,8 +161,8 @@ pub const RawConn = struct {
                         .lock = &ca_bundle_lock,
                         .bundle = &ca_bundle,
                     } },
-                    .read_buffer = self.tls_read_buf[0..],
-                    .write_buffer = self.tls_write_buf[0..],
+                    .read_buffer = tls_bufs.read_buf[0..],
+                    .write_buffer = tls_bufs.write_buf[0..],
                     .entropy = &random_buffer,
                     .realtime_now = std.Io.Timestamp.now(std.Options.debug_io, .real),
                     .allow_truncation_attacks = true,
@@ -168,6 +172,7 @@ pub const RawConn = struct {
                 return err;
             };
         }
+        self.tls_bufs = tls_bufs;
     }
 
     pub fn shutdown(self: *RawConn) void {
@@ -175,13 +180,9 @@ pub const RawConn = struct {
         net.close(self.stream);
     }
 
-    /// Wake the terminal reader/writer without releasing their live fd.
-    pub fn interrupt(self: *RawConn) void {
-        self.stream.shutdown(std.Options.debug_io, .both) catch {};
-    }
-
     pub fn close(self: *RawConn) void {
         self.shutdown();
+        if (self.tls_bufs) |tls_bufs| self.allocator.destroy(tls_bufs);
         self.allocator.destroy(self);
     }
 
@@ -290,16 +291,6 @@ pub fn resolveAddresses(
     custom_dns: []const u8,
 ) ![]net.Address {
     return dns.resolveHost(allocator, host, port, custom_dns);
-}
-
-pub fn resolveAddressesUntil(
-    allocator: std.mem.Allocator,
-    host: []const u8,
-    port: u16,
-    custom_dns: []const u8,
-    deadline_ms: i64,
-) ![]net.Address {
-    return dns.resolveHostUntil(allocator, host, port, custom_dns, deadline_ms);
 }
 
 pub fn familyMatches(addr: net.Address, family: AddressFamily) bool {

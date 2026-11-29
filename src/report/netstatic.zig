@@ -142,12 +142,6 @@ pub fn setNewConfig(new_cfg: NetStaticConfig) !void {
     try saveToFileLocked(rt);
 }
 
-pub fn applyMonthlyTotals(allocator: std.mem.Allocator, total_up: u64, total_down: u64, reset_day: i32) Totals {
-    _ = total_up;
-    _ = total_down;
-    return applyMonthlyTotalsFiltered(allocator, reset_day, "", "");
-}
-
 pub fn applyMonthlyTotalsFiltered(allocator: std.mem.Allocator, reset_day: i32, include_nics: []const u8, exclude_nics: []const u8) Totals {
     if (reset_day < 1 or reset_day > 31) return .{ .up = 0, .down = 0 };
     startOrContinue() catch {};
@@ -657,10 +651,6 @@ pub fn lastResetDate(reset_day: i32, now: i64) i64 {
     }
     const prev_reset_date = actualResetDate(prev_year, prev_month, reset_day);
     return utcTimestamp(prev_reset_date.year, prev_reset_date.month, prev_reset_date.day) catch now;
-}
-
-pub fn writeEmptyStore(allocator: std.mem.Allocator) ![]const u8 {
-    return std.fmt.allocPrint(allocator, "{{\"interfaces\":{{}},\"config\":{{\"data_preserve_day\":31,\"detect_interval\":2,\"save_interval\":600,\"nics\":[]}}}}", .{});
 }
 
 pub const CivilDate = struct {

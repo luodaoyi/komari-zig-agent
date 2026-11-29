@@ -85,14 +85,8 @@ pub const waitPid = posix.waitPid;
 pub const setsid = posix.setsid;
 
 pub const RunOutputResult = process.RunOutputResult;
-pub const WindowsProcessHandles = process.WindowsProcessHandles;
-pub const WindowsPipedChild = process.WindowsPipedChild;
 pub const runOutputIgnoreStderr = process.runOutputIgnoreStderr;
 pub const runOutputWindows = process.runOutputWindows;
-pub const spawnWindowsPiped = process.spawnWindowsPiped;
-pub const waitWindowsProcess = process.waitWindowsProcess;
-pub const terminateWindowsProcess = process.terminateWindowsProcess;
-pub const closeWindowsProcessHandles = process.closeWindowsProcessHandles;
 pub const runIgnoreOutput = process.runIgnoreOutput;
 
 pub const sleep = time.sleep;

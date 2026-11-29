@@ -38,30 +38,23 @@ pub const ServerMessage = struct {
 };
 
 pub fn parseServerMessage(allocator: std.mem.Allocator, bytes: []const u8) !ServerMessage {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return .{};
-    const object = parsed.value.object;
-
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const raw = try parseServerMessageLeaky(arena.allocator(), bytes);
     var msg = ServerMessage{
-        .message = try dupeString(allocator, object, "message"),
-        .jsonrpc = try dupeString(allocator, object, "jsonrpc"),
-        .method = try dupeString(allocator, object, "method"),
-        .event_id = try dupeString(allocator, object, "id"),
-        .request_id = try dupeString(allocator, object, "request_id"),
-        .task_id = try dupeString(allocator, object, "task_id"),
-        .ping_task_id = pingTaskIdValue(object),
-        .ping_type = try dupeString(allocator, object, "ping_type"),
-        .ping_target = try dupeString(allocator, object, "ping_target"),
+        .kind = raw.kind,
+        .ping_task_id = raw.ping_task_id,
+        .owns_fields = true,
     };
     errdefer msg.deinit(allocator);
-    if (msg.jsonrpc.len != 0 and std.mem.eql(u8, msg.jsonrpc, v2.Version)) {
-        if (object.get("params")) |params_value| {
-            if (params_value == .object) try fillFromV2ParamsOwned(allocator, &msg, params_value.object);
-        }
-    }
-
-    classify(&msg);
+    msg.message = try dupeNonEmpty(allocator, raw.message);
+    msg.jsonrpc = try dupeNonEmpty(allocator, raw.jsonrpc);
+    msg.method = try dupeNonEmpty(allocator, raw.method);
+    msg.event_id = try dupeNonEmpty(allocator, raw.event_id);
+    msg.request_id = try dupeNonEmpty(allocator, raw.request_id);
+    msg.task_id = try dupeNonEmpty(allocator, raw.task_id);
+    msg.ping_type = try dupeNonEmpty(allocator, raw.ping_type);
+    msg.ping_target = try dupeNonEmpty(allocator, raw.ping_target);
     return msg;
 }
 
@@ -121,11 +114,9 @@ pub fn parseServerMessageLeaky(allocator: std.mem.Allocator, bytes: []const u8) 
     return msg;
 }
 
-fn dupeString(allocator: std.mem.Allocator, object: std.json.ObjectMap, key: []const u8) ![]const u8 {
-    if (object.get(key)) |value| {
-        if (value == .string) return allocator.dupe(u8, value.string);
-    }
-    return "";
+fn dupeNonEmpty(allocator: std.mem.Allocator, value: []const u8) ![]const u8 {
+    if (value.len == 0) return "";
+    return allocator.dupe(u8, value);
 }
 
 fn readStringValueLeaky(allocator: std.mem.Allocator, scanner: *std.json.Scanner) ![]const u8 {
@@ -155,26 +146,6 @@ fn readU64Value(allocator: std.mem.Allocator, scanner: *std.json.Scanner) !u64 {
     return std.fmt.parseInt(u64, text, 10) catch 0;
 }
 
-fn intValue(object: std.json.ObjectMap, key: []const u8) u64 {
-    if (object.get(key)) |value| {
-        return switch (value) {
-            .integer => |n| @intCast(n),
-            .string => |text| std.fmt.parseInt(u64, text, 10) catch 0,
-            else => 0,
-        };
-    }
-    return 0;
-}
-
-fn pingTaskIdValue(object: std.json.ObjectMap) u64 {
-    const direct = intValue(object, "ping_task_id");
-    if (direct != 0) return direct;
-    if (object.get("message")) |message| {
-        if (message == .string and std.mem.eql(u8, message.string, "ping")) return intValue(object, "task_id");
-    }
-    return 0;
-}
-
 fn classify(msg: *ServerMessage) void {
     if (msg.jsonrpc.len != 0 and std.mem.eql(u8, msg.jsonrpc, v2.Version)) {
         if (std.mem.eql(u8, msg.method, v2.MethodAgentTerminal)) {
@@ -197,28 +168,6 @@ fn classify(msg: *ServerMessage) void {
     } else if (std.mem.eql(u8, msg.message, "ping") or msg.ping_task_id != 0 or msg.ping_type.len != 0 or msg.ping_target.len != 0) {
         msg.kind = .ping;
     }
-}
-
-fn fillFromV2ParamsOwned(allocator: std.mem.Allocator, msg: *ServerMessage, object: std.json.ObjectMap) !void {
-    if (msg.request_id.len == 0) msg.request_id = try dupeObjectString(allocator, object, "request_id");
-    if (msg.task_id.len == 0) msg.task_id = try dupeObjectString(allocator, object, "task_id");
-    if (msg.ping_task_id == 0) msg.ping_task_id = intValue(object, "ping_task_id");
-    if (msg.ping_type.len == 0) msg.ping_type = try dupeObjectString(allocator, object, "ping_type");
-    if (msg.ping_target.len == 0) msg.ping_target = try dupeObjectString(allocator, object, "ping_target");
-}
-
-fn stringValue(object: std.json.ObjectMap, key: []const u8) []const u8 {
-    if (object.get(key)) |value| {
-        if (value == .string) return value.string;
-    }
-    return "";
-}
-
-fn dupeObjectString(allocator: std.mem.Allocator, object: std.json.ObjectMap, key: []const u8) ![]const u8 {
-    if (object.get(key)) |value| {
-        if (value == .string) return allocator.dupe(u8, value.string);
-    }
-    return "";
 }
 
 fn readV2ParamsLeaky(allocator: std.mem.Allocator, scanner: *std.json.Scanner, msg: *ServerMessage) !void {

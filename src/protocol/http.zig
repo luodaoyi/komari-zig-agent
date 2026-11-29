@@ -261,32 +261,6 @@ pub fn postJsonReadAuthHeaders(
     return requestReadWithFamilyHeaders(allocator, ascii_url, "POST", payload, "application/json", cfg, dashboardAddressFamily(cfg), "komari-zig-agent", headers);
 }
 
-pub fn getRead(allocator: std.mem.Allocator, url: []const u8) ![]u8 {
-    const ascii_url = try idna.convertUrlToAscii(allocator, url);
-    defer allocator.free(ascii_url);
-
-    var client = std.http.Client{ .allocator = allocator };
-    defer client.deinit();
-    var proxy_arena = std.heap.ArenaAllocator.init(allocator);
-    defer proxy_arena.deinit();
-    try initDefaultProxiesForUrl(allocator, &client, proxy_arena.allocator(), ascii_url);
-    var response_writer = BoundedResponseWriter.init(allocator, max_response_body_bytes);
-    defer response_writer.deinit();
-    const result = client.fetch(.{
-        .location = .{ .url = ascii_url },
-        .method = .GET,
-        .headers = .{ .user_agent = .{ .override = "komari-zig-agent" } },
-        .response_writer = &response_writer.writer,
-        .keep_alive = false,
-    }) catch |err| {
-        if (response_writer.too_large) return error.HttpResponseTooLarge;
-        return err;
-    };
-    const code = @intFromEnum(result.status);
-    if (code != 200) return error.HttpStatusNotOk;
-    return response_writer.toOwnedSlice();
-}
-
 pub fn getReadCfg(allocator: std.mem.Allocator, url: []const u8, cfg: anytype) ![]u8 {
     const ascii_url = try idna.convertUrlToAscii(allocator, url);
     defer allocator.free(ascii_url);
@@ -376,21 +350,6 @@ pub fn cloudflareHeaders(cfg: anytype, out: *[2]std.http.Header) []const std.htt
     return out[0..2];
 }
 
-fn postHeaders(cfg: anytype, authorization: []const u8, out: *[3]std.http.Header) []const std.http.Header {
-    var len: usize = 0;
-    if (authorization.len != 0) {
-        out[len] = .{ .name = "Authorization", .value = authorization };
-        len += 1;
-    }
-    if (cfg.cf_access_client_id.len != 0 and cfg.cf_access_client_secret.len != 0) {
-        out[len] = .{ .name = "CF-Access-Client-Id", .value = cfg.cf_access_client_id };
-        len += 1;
-        out[len] = .{ .name = "CF-Access-Client-Secret", .value = cfg.cf_access_client_secret };
-        len += 1;
-    }
-    return out[0..len];
-}
-
 pub fn dashboardAddressFamily(cfg: anytype) raw_conn.AddressFamily {
     if (@hasField(@TypeOf(cfg), "prefer_ip_version")) {
         const prefer = @field(cfg, "prefer_ip_version");
@@ -405,8 +364,9 @@ pub fn maybeGzip(allocator: std.mem.Allocator, payload: []const u8, enabled: boo
 
     var out = try std.Io.Writer.Allocating.initCapacity(allocator, payload.len + 64);
     errdefer out.deinit();
-    var deflate_buf: [flate.max_window_len * 2]u8 = undefined;
-    var gzip = try flate.Compress.init(&out.writer, deflate_buf[0..], .gzip, .default);
+    const deflate_buf = try allocator.alloc(u8, flate.max_window_len * 2);
+    defer allocator.free(deflate_buf);
+    var gzip = try flate.Compress.init(&out.writer, deflate_buf, .gzip, .default);
     try gzip.writer.writeAll(payload);
     try gzip.finish();
     return .{ .body = try out.toOwnedSlice(), .compressed = true };
@@ -455,20 +415,6 @@ pub fn proxyEnvForScheme(scheme: []const u8, env: ProxyEnv) ?[]const u8 {
 pub fn proxyEnvForRequest(scheme: []const u8, host: []const u8, port: u16, env: ProxyEnv) ?[]const u8 {
     if (noProxyMatchesEnv(host, port, env)) return null;
     return proxyEnvForScheme(scheme, env);
-}
-
-pub fn initDefaultProxiesForUrl(
-    allocator: std.mem.Allocator,
-    client: *std.http.Client,
-    proxy_allocator: std.mem.Allocator,
-    url: []const u8,
-) !void {
-    const uri = try std.Uri.parse(url);
-    const host = try uriHost(allocator, uri);
-    defer allocator.free(host);
-    const port: u16 = uri.port orelse defaultPort(uri.scheme);
-    if (try noProxyMatchesProcess(allocator, host, port)) return;
-    try client.initDefaultProxies(proxy_allocator);
 }
 
 pub fn connectRawHttp(
@@ -971,7 +917,7 @@ fn readHttpBodyToFileSha256OrRedirect(allocator: std.mem.Allocator, file: std.Io
 
 fn readFixedToFileSha256(file: std.Io.File, reader: *std.Io.Reader, len: usize, hasher: *std.crypto.hash.sha2.Sha256) !void {
     var remaining = len;
-    var buf: [32 * 1024]u8 = undefined;
+    var buf: [16 * 1024]u8 = undefined;
     while (remaining != 0) {
         const n = @min(remaining, buf.len);
         try reader.readSliceAll(buf[0..n]);
@@ -983,7 +929,7 @@ fn readFixedToFileSha256(file: std.Io.File, reader: *std.Io.Reader, len: usize, 
 
 fn readUntilEndToFileSha256(file: std.Io.File, reader: *std.Io.Reader, hasher: *std.crypto.hash.sha2.Sha256) !void {
     var total: usize = 0;
-    var buf: [32 * 1024]u8 = undefined;
+    var buf: [16 * 1024]u8 = undefined;
     while (true) {
         const n = try reader.readSliceShort(&buf);
         if (n == 0) break;

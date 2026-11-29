@@ -589,11 +589,9 @@ fn extractPciGpuName(allocator: std.mem.Allocator, line: []const u8) ![]const u8
 }
 
 fn isVirtualGpuName(name: []const u8) bool {
-    const lower_buf = std.ascii.allocLowerString(std.heap.page_allocator, name) catch return false;
-    defer std.heap.page_allocator.free(lower_buf);
     const blocked = [_][]const u8{ "1111", "cirrus logic", "virtio", "vmware", "qxl", "hyper-v" };
     for (&blocked) |needle| {
-        if (std.mem.indexOf(u8, lower_buf, needle) != null) return true;
+        if (std.ascii.indexOfIgnoreCase(name, needle) != null) return true;
     }
     return false;
 }

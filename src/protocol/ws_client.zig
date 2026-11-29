@@ -28,10 +28,7 @@ pub const Frame = struct {
 };
 
 pub const Client = struct {
-    http_client: ?std.http.Client = null,
-    request: ?std.http.Client.Request = null,
     raw: ?*raw_conn.RawConn = null,
-    proxy_arena: ?std.heap.ArenaAllocator = null,
     read_pool: FrameBufferPool = .{},
     write_mutex: compat.Mutex = .{},
     refs: std.atomic.Value(usize) = std.atomic.Value(usize).init(1),
@@ -53,18 +50,9 @@ pub const Client = struct {
     pub fn shutdown(self: *Client) void {
         if (self.closed.swap(true, .acq_rel)) return;
         if (self.raw) |raw| raw.shutdown();
-        if (self.request) |*request| {
-            if (request.connection) |conn| conn.closing = true;
-        }
     }
 
     fn deinit(self: *Client, allocator: std.mem.Allocator) void {
-        if (self.request) |*request| {
-            if (request.connection) |conn| conn.closing = true;
-            request.deinit();
-        }
-        if (self.http_client) |*client| client.deinit();
-        if (self.proxy_arena) |*arena| arena.deinit();
         self.read_pool.deinit(allocator);
         if (self.raw) |raw| raw.close();
         allocator.destroy(self);
@@ -72,10 +60,6 @@ pub const Client = struct {
 
     pub fn writeText(self: *Client, payload: []const u8) !void {
         try self.writeFrame(0x1, payload);
-    }
-
-    pub fn writeBinary(self: *Client, payload: []const u8) !void {
-        try self.writeFrame(0x2, payload);
     }
 
     pub fn writePing(self: *Client) !void {
@@ -90,29 +74,15 @@ pub const Client = struct {
         self.write_mutex.lock();
         defer self.write_mutex.unlock();
         if (self.closed.load(.acquire)) return error.WebSocketClosed;
-        if (self.raw) |raw| {
-            try writeMaskedFrame(raw.writer(), opcode, payload);
-            try raw.flush();
-            return;
-        }
-        const req = self.request orelse return error.WebSocketClosed;
-        const conn = req.connection orelse return error.WebSocketClosed;
-        try writeMaskedFrame(conn.writer(), opcode, payload);
-        try conn.flush();
+        const raw = self.raw orelse return error.WebSocketClosed;
+        try writeMaskedFrame(raw.writer(), opcode, payload);
+        try raw.flush();
     }
 
     pub fn readFrame(self: *Client, allocator: std.mem.Allocator) !Frame {
         if (self.closed.load(.acquire)) return error.WebSocketClosed;
-        if (self.raw) |raw| return readFrameFromReader(self, allocator, raw.reader());
-        const req = self.request orelse return error.WebSocketClosed;
-        const conn = req.connection orelse return error.WebSocketClosed;
-        return readFrameFromReader(self, allocator, conn.reader());
-    }
-
-    pub fn readText(self: *Client, allocator: std.mem.Allocator) ![]const u8 {
-        const frame = try self.readTextFrame(allocator);
-        defer frame.deinit(self, allocator);
-        return allocator.dupe(u8, frame.payload);
+        const raw = self.raw orelse return error.WebSocketClosed;
+        return readFrameFromReader(self, allocator, raw.reader());
     }
 
     pub fn readTextFrame(self: *Client, allocator: std.mem.Allocator) !Frame {
@@ -148,7 +118,7 @@ pub const Client = struct {
     }
 };
 
-const read_pool_capacity = 64 * 1024;
+const read_pool_capacity = 4 * 1024;
 
 const FrameBufferPool = struct {
     buffer: ?[]u8 = null,

@@ -15,13 +15,14 @@ const v2_state = @import("protocol/v2_state.zig");
 const update = @import("update.zig");
 const version = @import("version.zig");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const compat = @import("compat");
 const runtime = @import("runtime");
 const thread_stacks = @import("thread_stacks.zig");
 
 /// Agent entrypoint that wires config, reporting, updates, and shutdown.
 pub const std_options: std.Options = .{
-    .enable_segfault_handler = !(builtin.os.tag == .freebsd and builtin.cpu.arch == .x86),
+    .enable_segfault_handler = build_options.crash_trace,
     .unexpected_error_tracing = false,
 };
 
@@ -142,7 +143,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
     try stdout.writeAll("shutting down gracefully...\n");
 }
-
 
 fn refreshAutoDiscoveryAfterUnauthorized(
     config_allocator: std.mem.Allocator,

@@ -325,7 +325,7 @@ fn readerLoop(allocator: std.mem.Allocator, conn: *ws_client.Client, cfg: config
     var msg_arena = std.heap.ArenaAllocator.init(allocator);
     defer msg_arena.deinit();
     while (true) {
-        _ = msg_arena.reset(.retain_capacity);
+        _ = msg_arena.reset(.{ .retain_with_limit = 8 * 1024 });
         const frame = conn.readTextFrame(allocator) catch |err| {
             conn.shutdown();
             stdout.print("WebSocket read failed: {s}\n", .{@errorName(err)}) catch {};
@@ -346,9 +346,10 @@ fn handleServerMessage(allocator: std.mem.Allocator, conn: *ws_client.Client, cf
     switch (msg.kind) {
         .ping => {
             const args = try PingTaskArgs.init(allocator, conn, cfg, v2_state.uploadProtocolVersion(), msg);
-            errdefer args.deinit(allocator);
-            const thread = try std.Thread.spawn(.{ .stack_size = thread_stacks.tls_worker_stack_size }, runPingTask, .{ allocator, args });
-            thread.detach();
+            queuePingTask(allocator, args, thread_stacks.tls_worker_stack_size) catch |err| {
+                args.deinit(allocator);
+                if (err != error.PingBusy) return err;
+            };
         },
         .exec => queueExecRefusal(allocator, cfg, v2_state.uploadProtocolVersion(), msg.task_id) catch |err| switch (err) {
             error.ExecRefusalBusy => {},
@@ -368,13 +369,17 @@ const PingTaskArgs = struct {
 
     fn init(allocator: std.mem.Allocator, conn: ?*ws_client.Client, cfg: config.Config, protocol_version: i32, msg: ServerMessage) !PingTaskArgs {
         if (conn) |ws| ws.acquire();
+        errdefer if (conn) |ws| ws.release(allocator);
+        const ping_type = try allocator.dupe(u8, msg.ping_type);
+        errdefer allocator.free(ping_type);
+        const ping_target = try allocator.dupe(u8, msg.ping_target);
         return .{
             .conn = conn,
             .cfg = cfg,
             .protocol_version = protocol_version,
             .ping_task_id = msg.ping_task_id,
-            .ping_type = try allocator.dupe(u8, msg.ping_type),
-            .ping_target = try allocator.dupe(u8, msg.ping_target),
+            .ping_type = ping_type,
+            .ping_target = ping_target,
         };
     }
 
@@ -385,22 +390,38 @@ const PingTaskArgs = struct {
     }
 };
 
+var ping_tasks_in_flight: std.atomic.Value(usize) = .init(0);
+const max_ping_tasks = 16;
+
+fn queuePingTask(allocator: std.mem.Allocator, args: PingTaskArgs, stack_size: usize) !void {
+    var count = ping_tasks_in_flight.load(.monotonic);
+    while (true) {
+        if (count >= max_ping_tasks) return error.PingBusy;
+        count = ping_tasks_in_flight.cmpxchgWeak(count, count + 1, .monotonic, .monotonic) orelse break;
+    }
+    errdefer _ = ping_tasks_in_flight.fetchSub(1, .monotonic);
+    const thread = try std.Thread.spawn(.{ .stack_size = stack_size }, runPingTask, .{ allocator, args });
+    thread.detach();
+}
+
 fn runPingTask(allocator: std.mem.Allocator, args: PingTaskArgs) void {
+    defer _ = ping_tasks_in_flight.fetchSub(1, .monotonic);
     defer args.deinit(allocator);
-    const value = ping.measure(allocator, args.ping_type, args.ping_target, args.cfg.custom_dns);
-    const finished = task.utcNow(allocator) catch return;
-    defer allocator.free(finished);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const value = ping.measure(scratch, args.ping_type, args.ping_target, args.cfg.custom_dns);
+    const finished = task.utcNow(scratch) catch return;
     const payload = if (args.protocol_version >= 2)
-        v2.allocPingResultNotification(allocator, args.ping_task_id, args.ping_type, value, finished) catch return
+        v2.allocPingResultNotification(scratch, args.ping_task_id, args.ping_type, value, finished) catch return
     else
-        ping.allocPingResultJson(allocator, args.ping_task_id, args.ping_type, value, finished) catch return;
-    defer allocator.free(payload);
+        ping.allocPingResultJson(scratch, args.ping_task_id, args.ping_type, value, finished) catch return;
     if (args.conn) |conn| {
         conn.writeText(payload) catch {};
         return;
     }
     if (args.protocol_version >= 2) {
-        postV2Payload(allocator, args.cfg, payload) catch {};
+        postV2Payload(scratch, args.cfg, payload) catch {};
     }
 }
 
@@ -545,11 +566,12 @@ fn processV2Event(allocator: std.mem.Allocator, conn: ?*ws_client.Client, cfg: c
             .ping_type = p.ping_type,
             .ping_target = p.ping_target,
         };
-        const thread = std.Thread.spawn(.{ .stack_size = if (conn == null) thread_stacks.http_worker_stack_size else thread_stacks.tls_worker_stack_size }, runPingTask, .{ allocator, args }) catch {
+        const stack_size = if (conn == null) thread_stacks.http_worker_stack_size else thread_stacks.tls_worker_stack_size;
+        queuePingTask(allocator, args, stack_size) catch {
             args.deinit(allocator);
+            forgetV2EventSeen(event_id);
             return false;
         };
-        thread.detach();
         return true;
     }
     // Consume old terminal events without opening a connection or a shell.
@@ -640,6 +662,8 @@ fn addV2AckEventID(allocator: std.mem.Allocator, id: []const u8) !void {
     try v2_ack_event_ids.append(std.heap.page_allocator, try std.heap.page_allocator.dupe(u8, id));
 }
 
+const max_v2_seen_event_ids: usize = 256;
+
 fn markV2EventSeen(id: []const u8) bool {
     if (id.len == 0) return true;
     v2_ack_mutex.lock();
@@ -648,6 +672,9 @@ fn markV2EventSeen(id: []const u8) bool {
         if (std.mem.eql(u8, item, id)) return false;
     }
     const dup = std.heap.page_allocator.dupe(u8, id) catch return true;
+    if (v2_seen_event_ids.items.len >= max_v2_seen_event_ids) {
+        std.heap.page_allocator.free(v2_seen_event_ids.orderedRemove(0));
+    }
     v2_seen_event_ids.append(std.heap.page_allocator, dup) catch {
         std.heap.page_allocator.free(dup);
         return true;
@@ -675,6 +702,22 @@ test "unadmitted v2 event can be retried without losing other dedup entries" {
     try std.testing.expect(!markV2EventSeen("accepted"));
     try std.testing.expect(markV2EventSeen("retry"));
     try std.testing.expect(!markV2EventSeen("retry"));
+}
+
+test "v2 seen event id cache evicts oldest entries past capacity" {
+    resetV2ResponseTracking();
+    defer resetV2ResponseTracking();
+    var buf: [32]u8 = undefined;
+    var i: usize = 0;
+    while (i < max_v2_seen_event_ids) : (i += 1) {
+        const id = try std.fmt.bufPrint(&buf, "ev-{d}", .{i});
+        try std.testing.expect(markV2EventSeen(id));
+    }
+    try std.testing.expect(!markV2EventSeen("ev-0"));
+    try std.testing.expect(markV2EventSeen("ev-next"));
+    try std.testing.expect(!markV2EventSeen("ev-1"));
+    try std.testing.expect(!markV2EventSeen("ev-next"));
+    try std.testing.expect(markV2EventSeen("ev-0"));
 }
 
 fn resetV2ResponseTracking() void {
