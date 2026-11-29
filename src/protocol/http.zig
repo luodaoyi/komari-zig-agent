@@ -947,7 +947,7 @@ fn readHeader(allocator: std.mem.Allocator, reader: *std.Io.Reader) ![]u8 {
         const b = try reader.takeByte();
         try out.append(allocator, b);
         if (std.mem.endsWith(u8, out.items, "\r\n\r\n")) break;
-        if (out.items.len > 1024 * 1024) return error.HttpResponseTooLarge;
+        if (out.items.len > 64 * 1024) return error.HttpResponseTooLarge;
     }
     return out.toOwnedSlice(allocator);
 }

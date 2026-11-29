@@ -70,7 +70,6 @@ test "websocket small incoming frames reuse client read pool" {
     try std.testing.expectEqualStrings("bye", second.payload);
 }
 
-
 test "websocket accept digest is derived from nonce" {
     const accept = try ws_client.expectedAcceptForTest(std.testing.allocator, "dGhlIHNhbXBsZSBub25jZQ==");
     defer std.testing.allocator.free(accept);
@@ -86,4 +85,17 @@ test "websocket writer masks payload with non-fixed frame mask" {
     try std.testing.expectEqual(@as(u8, 0x81), frame[0]);
     try std.testing.expectEqual(@as(u8, 0x80 | 5), frame[1]);
     try std.testing.expect(frame[4] != 1 or frame[5] != 2 or frame[6] != 3 or frame[7] != 4);
+}
+
+test "websocket reader rejects oversized frames" {
+    const client = try std.testing.allocator.create(ws_client.Client);
+    client.* = .{};
+    defer client.close(std.testing.allocator);
+
+    var header: [10]u8 = .{ 0x81, 127, 0, 0, 0, 0, 0, 0, 0, 0 };
+    std.mem.writeInt(u64, header[2..10], ws_client.max_frame_payload_bytes + 1, .big);
+    try std.testing.expectError(
+        error.WebSocketPayloadTooLarge,
+        ws_client.readFrameFromBytesForTest(client, std.testing.allocator, &header),
+    );
 }

@@ -50,7 +50,7 @@ pub fn invalidateAndRegister(allocator: std.mem.Allocator, cfg: *config.Config) 
 pub fn save(allocator: std.mem.Allocator, value: AutoDiscoveryConfig) !void {
     const path = try configPath(allocator);
     defer allocator.free(path);
-    var file = try compat.createFileAbsolute(path, .{ .truncate = true });
+    var file = try compat.createFileAbsolute(path, .{ .truncate = true, .permissions = compat.private_file_permissions });
     defer file.close(std.Options.debug_io);
     var buf: [4096]u8 = undefined;
     var writer = compat.fileWriter(file, &buf);

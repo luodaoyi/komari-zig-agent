@@ -199,9 +199,11 @@ pub fn confirmPendingUpdate(allocator: std.mem.Allocator) !bool {
 }
 
 pub fn checkAndUpdate(allocator: std.mem.Allocator, cfg: config.Config) !void {
-    const release_url = try releaseApiUrl(allocator);
-    defer allocator.free(release_url);
-    const release = try downloadGithubUrlUnchecked(allocator, release_url, cfg);
+    const api = try releaseApiConfig(allocator);
+    defer allocator.free(api.url);
+    var update_cfg = cfg;
+    if (!api.custom) update_cfg.ignore_unsafe_cert = false;
+    const release = try downloadGithubUrlUnchecked(allocator, api.url, update_cfg);
     defer allocator.free(release);
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, release, .{});
     defer parsed.deinit();
@@ -213,18 +215,21 @@ pub fn checkAndUpdate(allocator: std.mem.Allocator, cfg: config.Config) !void {
     defer allocator.free(wanted);
     const asset = findAsset(parsed.value.object, wanted) orelse return;
     const sums_url = findAssetUrl(parsed.value.object, "SHA256SUMS");
-    try downloadAndReplace(allocator, asset.url, cfg, tag, wanted, asset.digest, sums_url);
+    try downloadAndReplace(allocator, asset.url, update_cfg, tag, wanted, asset.digest, sums_url);
 }
 
-fn releaseApiUrl(allocator: std.mem.Allocator) ![]const u8 {
+fn releaseApiConfig(allocator: std.mem.Allocator) !struct { url: []const u8, custom: bool } {
     if (compat.getEnvVarOwned(allocator, "KOMARI_RELEASE_API_URL")) |value| {
-        if (value.len != 0) return value;
+        if (value.len != 0) return .{ .url = value, .custom = true };
         allocator.free(value);
     } else |err| switch (err) {
         error.EnvironmentVariableMissing => {},
         else => return err,
     }
-    return allocator.dupe(u8, "https://api.github.com/repos/" ++ repo ++ "/releases/latest");
+    return .{
+        .url = try allocator.dupe(u8, "https://api.github.com/repos/" ++ repo ++ "/releases/latest"),
+        .custom = false,
+    };
 }
 
 fn releaseApiUrlFromEnvValue(allocator: std.mem.Allocator, value: []const u8) ![]const u8 {

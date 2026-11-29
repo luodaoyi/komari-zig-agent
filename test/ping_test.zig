@@ -116,3 +116,12 @@ test "windows icmp ping can probe loopback" {
     const latency = ping.measure(std.testing.allocator, "icmp", "127.0.0.1", "");
     try std.testing.expect(latency >= 0);
 }
+
+test "http ping target validation rejects header injection and non-http schemes" {
+    try std.testing.expectError(error.InvalidUrl, ping.validateHttpPingTargetForTest(std.testing.allocator, "http://127.0.0.1:80/a HTTP/1.1\r\nX-Test: 1"));
+    try std.testing.expectError(error.InvalidUrl, ping.validateHttpPingTargetForTest(std.testing.allocator, "127.0.0.1\r\nHost: evil"));
+    try std.testing.expectError(error.InvalidUrl, ping.validateHttpPingTargetForTest(std.testing.allocator, "file:///etc/passwd"));
+    try std.testing.expectError(error.InvalidUrl, ping.validateHttpPingTargetForTest(std.testing.allocator, "gopher://127.0.0.1:6379/_INFO"));
+    try ping.validateHttpPingTargetForTest(std.testing.allocator, "https://example.com:8443/health?ok=1");
+    try ping.validateHttpPingTargetForTest(std.testing.allocator, "example.com/status");
+}

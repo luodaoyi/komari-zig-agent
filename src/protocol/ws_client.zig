@@ -119,6 +119,7 @@ pub const Client = struct {
 };
 
 const read_pool_capacity = 4 * 1024;
+pub const max_frame_payload_bytes: usize = 256 * 1024;
 
 const FrameBufferPool = struct {
     buffer: ?[]u8 = null,
@@ -266,8 +267,8 @@ fn readFrameFromReader(client: *Client, allocator: std.mem.Allocator, reader: an
         var tmp: [8]u8 = undefined;
         for (&tmp) |*b| b.* = try reader.takeByte();
         len = std.mem.readInt(u64, &tmp, .big);
-        if (len > 16 * 1024 * 1024) return error.WebSocketPayloadTooLarge;
     }
+    if (len > max_frame_payload_bytes) return error.WebSocketPayloadTooLarge;
     var mask: [4]u8 = .{ 0, 0, 0, 0 };
     if (masked) {
         for (&mask) |*m| m.* = try reader.takeByte();

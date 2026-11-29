@@ -7,7 +7,7 @@ const net = @import("net");
 const compat = @import("compat");
 
 /// Ping task implementations for ICMP, TCP, and HTTP probes.
-const ping_connect_timeout_ms: u64 = 30_000;
+const ping_connect_timeout_ms: u64 = 10_000;
 
 pub const TcpTarget = struct {
     host: []const u8,
@@ -201,6 +201,7 @@ fn icmpPingWindows(allocator: std.mem.Allocator, addr: net.Address) !i64 {
     const work_allocator = std.heap.page_allocator;
     const target = try formatIcmpTarget(allocator, addr);
     defer allocator.free(target);
+    if (!isSafeIpLiteral(target)) return error.InvalidTarget;
 
     const script = try std.fmt.allocPrint(
         work_allocator,
@@ -366,9 +367,11 @@ pub fn parseTcpTarget(target: []const u8) !TcpTarget {
 }
 
 pub fn normalizeHttpTarget(allocator: std.mem.Allocator, target: []const u8) ![]const u8 {
+    if (!isSafeHttpHeaderValue(target)) return error.InvalidUrl;
     if (std.mem.startsWith(u8, target, "http://") or std.mem.startsWith(u8, target, "https://")) {
         return allocator.dupe(u8, target);
     }
+    if (std.mem.indexOf(u8, target, "://") != null) return error.InvalidUrl;
     return std.fmt.allocPrint(allocator, "http://{s}", .{target});
 }
 
@@ -380,7 +383,7 @@ fn tcpPing(allocator: std.mem.Allocator, target: []const u8, custom_dns: []const
     const start = compat.milliTimestamp();
     var last_err: ?anyerror = null;
     for (addrs) |addr| {
-        const stream = net.connect(addr) catch |err| {
+        const stream = net.connectWithTimeout(addr, ping_connect_timeout_ms) catch |err| {
             last_err = err;
             continue;
         };
@@ -416,28 +419,90 @@ fn formatIcmpTarget(allocator: std.mem.Allocator, addr: net.Address) ![]const u8
     return allocator.dupe(u8, formatted);
 }
 
-fn httpPing(allocator: std.mem.Allocator, target: []const u8, custom_dns: []const u8) !i64 {
+const ParsedHttpPing = struct {
+    host: []const u8,
+    host_header: []const u8,
+    path: []const u8,
+    port: u16,
+    use_tls: bool,
+
+    fn deinit(self: ParsedHttpPing, allocator: std.mem.Allocator) void {
+        allocator.free(self.host);
+        allocator.free(self.host_header);
+        allocator.free(self.path);
+    }
+};
+
+fn isSafeHttpHeaderValue(value: []const u8) bool {
+    if (value.len == 0) return false;
+    for (value) |b| {
+        if (b < 0x21 or b >= 0x7f) return false;
+    }
+    return true;
+}
+
+fn isSafeIpLiteral(value: []const u8) bool {
+    if (value.len == 0) return false;
+    for (value) |b| {
+        if (!std.ascii.isHex(b) and b != '.' and b != ':') return false;
+    }
+    return true;
+}
+
+fn parseHttpPingTarget(allocator: std.mem.Allocator, target: []const u8) !ParsedHttpPing {
     const url = try normalizeHttpTarget(allocator, target);
     defer allocator.free(url);
     const uri = try std.Uri.parse(url);
+    if (!std.mem.eql(u8, uri.scheme, "http") and !std.mem.eql(u8, uri.scheme, "https")) {
+        return error.InvalidUrl;
+    }
     const host_component = uri.host orelse return error.InvalidUrl;
     const host_raw = switch (host_component) {
         .raw => |raw| raw,
         .percent_encoded => |raw| raw,
     };
     const host = std.mem.trim(u8, host_raw, "[]");
+    if (!isSafeHttpHeaderValue(host)) return error.InvalidUrl;
     const use_tls = std.mem.eql(u8, uri.scheme, "https");
-    const port: u16 = uri.port orelse if (use_tls) @as(u16, 443) else @as(u16, 80);
-    const addrs = try dns.resolveHost(allocator, host, port, custom_dns);
-    defer allocator.free(addrs);
+    const default_port: u16 = if (use_tls) 443 else 80;
+    const port: u16 = uri.port orelse default_port;
     const path = try uriPathQuery(allocator, uri);
-    defer allocator.free(path);
+    errdefer allocator.free(path);
+    if (!isSafeHttpHeaderValue(path)) return error.InvalidUrl;
+
+    const host_copy = try allocator.dupe(u8, host);
+    errdefer allocator.free(host_copy);
+    const is_ipv6 = std.mem.indexOfScalar(u8, host, ':') != null;
+    const host_header = if (port == default_port) blk: {
+        break :blk if (is_ipv6) try std.fmt.allocPrint(allocator, "[{s}]", .{host}) else try allocator.dupe(u8, host);
+    } else blk: {
+        break :blk if (is_ipv6) try std.fmt.allocPrint(allocator, "[{s}]:{d}", .{ host, port }) else try std.fmt.allocPrint(allocator, "{s}:{d}", .{ host, port });
+    };
+    return .{
+        .host = host_copy,
+        .host_header = host_header,
+        .path = path,
+        .port = port,
+        .use_tls = use_tls,
+    };
+}
+
+pub fn validateHttpPingTargetForTest(allocator: std.mem.Allocator, target: []const u8) !void {
+    const parsed = try parseHttpPingTarget(allocator, target);
+    parsed.deinit(allocator);
+}
+
+fn httpPing(allocator: std.mem.Allocator, target: []const u8, custom_dns: []const u8) !i64 {
+    const parsed = try parseHttpPingTarget(allocator, target);
+    defer parsed.deinit(allocator);
+    const addrs = try dns.resolveHost(allocator, parsed.host, parsed.port, custom_dns);
+    defer allocator.free(addrs);
 
     const start = compat.milliTimestamp();
     for (addrs) |addr| {
-        var conn = raw_conn.RawConn.connectResolved(allocator, addr, host, use_tls, false, ping_connect_timeout_ms) catch continue;
+        var conn = raw_conn.RawConn.connectResolved(allocator, addr, parsed.host, parsed.use_tls, false, ping_connect_timeout_ms) catch continue;
         defer conn.close();
-        const request = try std.fmt.allocPrint(allocator, "GET {s} HTTP/1.1\r\nHost: {s}\r\nUser-Agent: komari-zig-agent\r\nConnection: close\r\n\r\n", .{ path, host_raw });
+        const request = try std.fmt.allocPrint(allocator, "GET {s} HTTP/1.1\r\nHost: {s}\r\nUser-Agent: komari-zig-agent\r\nConnection: close\r\n\r\n", .{ parsed.path, parsed.host_header });
         defer allocator.free(request);
         try conn.writer().writeAll(request);
         try conn.flush();
