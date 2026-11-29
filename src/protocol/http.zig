@@ -321,7 +321,6 @@ pub fn formatHostHeader(allocator: std.mem.Allocator, host: []const u8, port: u1
     return std.fmt.allocPrint(allocator, "{s}:{d}", .{ host, port });
 }
 
-
 pub fn basicInfoUrl(allocator: std.mem.Allocator, endpoint: []const u8, token: []const u8) ![]const u8 {
     const raw = try std.fmt.allocPrint(allocator, "{s}/api/clients/uploadBasicInfo?token={s}", .{ trimEndpoint(endpoint), token });
     defer allocator.free(raw);
@@ -359,14 +358,6 @@ pub fn reportWsUrlForProtocol(allocator: std.mem.Allocator, endpoint: []const u8
         try std.fmt.allocPrint(allocator, "{s}/api/clients/v2/rpc?token={s}", .{ trimEndpoint(base), token })
     else
         try std.fmt.allocPrint(allocator, "{s}/api/clients/report?token={s}", .{ trimEndpoint(base), token });
-    defer allocator.free(raw);
-    return idna.convertUrlToAscii(allocator, raw);
-}
-
-pub fn terminalWsUrl(allocator: std.mem.Allocator, endpoint: []const u8, token: []const u8, id: []const u8) ![]const u8 {
-    const base = try wsEndpoint(allocator, endpoint);
-    defer allocator.free(base);
-    const raw = try std.fmt.allocPrint(allocator, "{s}/api/clients/terminal?token={s}&id={s}", .{ trimEndpoint(base), token, id });
     defer allocator.free(raw);
     return idna.convertUrlToAscii(allocator, raw);
 }

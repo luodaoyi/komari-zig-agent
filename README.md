@@ -1,6 +1,6 @@
 # komari-zig-agent
 
-Zig 版 `komari-agent`，目标是直接替换原 Go agent，并保持 Komari 现有协议、上报字段、任务、Ping、Web SSH、自更新等行为兼容。
+Zig 版 `komari-agent`，目标是直接替换原 Go agent，并保持 Komari 现有协议、上报字段、Ping、自更新等监控行为兼容。
 
 ## 项目看板
 
@@ -28,7 +28,7 @@ Zig 版 `komari-agent`，目标是直接替换原 Go agent，并保持 Komari �
 
 ## 状态
 
-- 历史兼容基线：官方 Go agent `1.2.60` 的启动参数、配置来源、BasicInfo、Report WebSocket、任务执行、Ping、Web SSH、自动发现、代理、自定义 DNS/IP、自更新、安装和替换脚本均已实现；继续保留可选 Cloudflare Access 凭据支持。
+- 历史兼容基线：官方 Go agent `1.2.60` 的启动参数、配置来源、BasicInfo、Report WebSocket、Ping、自动发现、代理、自定义 DNS/IP、自更新、安装和替换脚本均已实现；继续保留可选 Cloudflare Access 凭据支持。
 - 既有上游增量：已吸收 `Snapshot-2607270914` 的非 root systemd user 安装和 Windows NVIDIA 详细 GPU 指标，并继续支持更早加入的 Linux `loong64` 构建与安装。
 - NVIDIA 温度保留小数：启用 GPU 上报前，服务端需先升级至 `1.6.2` 或其他已包含浮点温度支持的版本（上游 `komari-monitor/komari#710`）。旧版整数解码器无法接收小数温度，可能拒绝整份报告；请先升级服务端，暂不能升级时保持 GPU 上报关闭。整数温度仍输出整数 JSON；负数、不可用或非有限温度按 `0` 回退。暂不支持自动协商服务端能力，升级本 agent 不会升级服务端。
 - 支持系统：Linux、FreeBSD、macOS、Windows；Linux 覆盖 Debian/Ubuntu/Kali、Fedora/CentOS Stream/Rocky/Alma、OpenWrt、Raspberry Pi OS profile、Synology DSM profile。
@@ -53,15 +53,17 @@ Zig 版 `komari-agent`，目标是直接替换原 Go agent，并保持 Komari �
 
 先升级服务端，再升级/启用 GPU 上报。旧版服务端可能拒绝包含小数温度的整份报告；不能升级服务端时保持 GPU 上报关闭。整数温度和异常值回退 `0` 保留整数 JSON token，但这不代表小数报告兼容旧服务端。当前未自动协商服务端 GPU 能力。
 
-Linux Agent 连接支持终端恢复协议的 Komari 服务端（正式版 1.6.2 起）时，Web SSH 在暂时断线后会尝试连接回同一个终端会话，不会新开 shell。恢复必须复用原 `request_id`，断线会话保留窗口为 5 分钟；主动退出或收到服务端明确拒绝后不会再重连。其他平台和旧服务端仍可使用原有 Web SSH，不承诺断线后恢复同一会话。
+### 远程控制安全边界
 
-本项目不计划支持远程文件浏览、上传、下载或管理；Web SSH 不受此限制。本页的 `1.2.60` 是历史功能基线，下方 `1.2.13` 是历史性能测试版本，均不是当前上游最新版本声明。
+当前源码已移除面板 Web SSH 和远程命令执行，所有平台都不提供重新开启的选项。旧面板仍可接收监控上报和发起 Ping；旧的终端请求不会建立连接，旧的命令请求只会收到禁用结果，不会执行。已有服务里的 `--disable-web-ssh` 及旧配置可保留，均不会改变这一行为。这不影响机器上由管理员单独配置的系统 SSH 服务。
+
+**v0.1.56 及更早的已发布二进制仍可能支持远程控制。** 单纯更改本仓库源码不会改变已经运行的 Agent；请使用发行说明明确标注已移除远程控制的版本。项目仍不提供远程文件浏览、上传、下载或管理。本页的 `1.2.60` 是历史功能基线，下方 `1.2.13` 是历史性能测试版本，均不是当前上游最新版本声明。
 
 ## 相较官方 Go Agent 的特点
 
 - 资源占用：下方保留与 Go Agent 1.2.13 的历史测量供参考；未据此宣称 v0.1.55 相比 Go Agent 1.6.20 的体积或性能优势。
 - 更快上报：Linux 热路径主要读 `/proc` 与原生 syscall；FreeBSD/macOS 已去除采样中的固定 1 秒阻塞；上报间隔不再被采样等待拖长。
-- 更稳运行：WebSocket 写入加锁并分块 mask；服务端任务设并发上限，避免 ping、exec、terminal 任务过多压垮 agent。
+- 更稳运行：WebSocket 写入加锁并分块 mask；不接受服务端终端连接或远程执行命令。
 - 更安全更新：安装、替换、纯二进制更新、自更新均校验 SHA256；自更新流式落盘后校验，下载或校验失败不覆盖原二进制。安装/替换/update-binary 脚本不保留原二进制备份，也不自动回滚；替换后启动失败需要人工处理。
 - 更适合国内网络：安装、替换、纯二进制更新、自更新支持 GitHub 代理池，可显式指定代理，减少国内机器拉取失败。
 - 更广兼容：保持官方 Go agent 参数和 Komari 协议兼容，同时发布 Linux 11 架构及 Windows、FreeBSD、macOS 资产。
@@ -95,14 +97,14 @@ Linux Agent 连接支持终端恢复协议的 Komari 服务端（正式版 1.6.2
 - 上报 JSON、月流量采样、`/proc` 热路径已尽量改为栈缓冲，减少重复堆申请。
 - 二进制体积明显小，适合 OpenWrt、小内存 VPS、低端 ARM/MIPS 设备。
 
-## 首次安装（固定 v0.1.56）
+## 首次安装
 
-将示例中的面板地址和 Token 替换为自己的值。已装 Go Agent 或 Zig Agent 时，请使用下面的替换或更新命令。
+先从 [Releases](https://github.com/luodaoyi/komari-zig-agent/releases) 选择明确标注已移除远程控制的版本，用该发布对应的完整提交 SHA 和 tag 替换示例里的 `RELEASE_COMMIT` 与 `RELEASE_TAG`。将面板地址和 Token 替换为自己的值。已装 Go Agent 或 Zig Agent 时，请使用下面的替换或更新命令。
 
 Linux（系统服务）：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/luodaoyi/komari-zig-agent/1a390cf507cc6924993b8faadfa49df3809a15a4/install.sh | sudo sh -s -- --install-version v0.1.56 -e 'https://komari.example.com' -t 'YOUR_AGENT_TOKEN'
+curl -fsSL https://raw.githubusercontent.com/luodaoyi/komari-zig-agent/RELEASE_COMMIT/install.sh | sudo sh -s -- --install-version RELEASE_TAG -e 'https://komari.example.com' -t 'YOUR_AGENT_TOKEN'
 ```
 
 Windows（管理员 PowerShell）：
@@ -110,8 +112,8 @@ Windows（管理员 PowerShell）：
 先用 `Get-ExecutionPolicy -List` 查看各作用域的策略。即使以管理员身份运行，生效的策略为 `Restricted` 时也不能执行 `.ps1`。仅在本机及组织策略允许时继续；若脚本被阻止，请停止并联系组织 IT 获取批准的安装方式，不要降低或绕过策略。
 
 ```powershell
-Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/luodaoyi/komari-zig-agent/1a390cf507cc6924993b8faadfa49df3809a15a4/install.ps1' -OutFile '.\install.ps1'
-.\install.ps1 --install-version v0.1.56 -e 'https://komari.example.com' -t 'YOUR_AGENT_TOKEN'
+Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/luodaoyi/komari-zig-agent/RELEASE_COMMIT/install.ps1' -OutFile '.\install.ps1'
+.\install.ps1 --install-version RELEASE_TAG -e 'https://komari.example.com' -t 'YOUR_AGENT_TOKEN'
 ```
 
 ## 一键替换原 Go Agent
@@ -119,16 +121,16 @@ Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/luodaoyi/komari-zig-ag
 已经装了默认服务名为 `komari-agent` 的官方 Go Agent？直接执行下面一条命令即可替换为 Zig 版。原有的面板地址、Token 和上报间隔都会保留，无需重新配置。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/luodaoyi/komari-zig-agent/1a390cf507cc6924993b8faadfa49df3809a15a4/replace.sh | sudo sh -s -- --version v0.1.56
+curl -fsSL https://raw.githubusercontent.com/luodaoyi/komari-zig-agent/RELEASE_COMMIT/replace.sh | sudo sh -s -- --version RELEASE_TAG
 ```
 
 国内网络无法访问 GitHub 时，使用 jsDelivr CDN：
 
 ```sh
-curl -fsSL https://cdn.jsdelivr.net/gh/luodaoyi/komari-zig-agent@1a390cf507cc6924993b8faadfa49df3809a15a4/replace.sh | sudo sh -s -- --version v0.1.56
+curl -fsSL https://cdn.jsdelivr.net/gh/luodaoyi/komari-zig-agent@RELEASE_COMMIT/replace.sh | sudo sh -s -- --version RELEASE_TAG
 ```
 
-上述命令将脚本固定到 v0.1.56 对应的不可变提交，并通过 `--version v0.1.56` 固定二进制版本；不是下载 latest。启用 GPU 上报前请先满足上述服务端版本要求。
+上述命令将脚本固定到所选 Release 对应的不可变提交，并通过 `--version RELEASE_TAG` 固定二进制版本；不是下载 latest。启用 GPU 上报前请先满足上述服务端版本要求。
 
 脚本会自动识别 CPU 架构，下载匹配的 Release，校验 `SHA256SUMS` 并执行二进制预检，替换后重启原服务。不备份原 Agent，也不自动回滚：下载、校验或预检失败时原 Agent 保持不变；替换后启动或健康检查失败则报错退出，保留新二进制。
 
@@ -136,15 +138,15 @@ curl -fsSL https://cdn.jsdelivr.net/gh/luodaoyi/komari-zig-agent@1a390cf507cc692
 
 > 适用于 Linux 和 OpenWrt 的已有 Go Agent 安装。自定义服务名、Windows、首次安装、指定版本或自定义路径等高级场景，请查看脚本参数或 GitHub Release。
 
-## 更新已有 Zig Agent（固定 v0.1.56）
+## 更新已有 Zig Agent（固定版本）
 
 适用于 Linux 上默认服务名 `komari-agent` 的既有安装；保留原面板地址、Token 和启动配置，更新二进制后重启服务。自定义服务名/路径时可传 `--service` / `--binary`。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/luodaoyi/komari-zig-agent/1a390cf507cc6924993b8faadfa49df3809a15a4/update-binary.sh | sudo sh -s -- --version v0.1.56
+curl -fsSL https://raw.githubusercontent.com/luodaoyi/komari-zig-agent/RELEASE_COMMIT/update-binary.sh | sudo sh -s -- --version RELEASE_TAG
 ```
 
-脚本源码和目标二进制均固定在 v0.1.56；会校验 `SHA256SUMS`，但不备份、不自动回滚。此命令不升级服务端，启用 GPU 上报前仍需先升级至支持小数温度的服务端。
+脚本源码和目标二进制均固定在所选版本；会校验 `SHA256SUMS`，但不备份、不自动回滚。此命令不升级服务端，启用 GPU 上报前仍需先升级至支持小数温度的服务端。
 
 ## 自更新
 

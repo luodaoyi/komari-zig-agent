@@ -19,7 +19,6 @@ pub const ServerMessage = struct {
     event_id: []const u8 = "",
     request_id: []const u8 = "",
     task_id: []const u8 = "",
-    command: []const u8 = "",
     ping_task_id: u64 = 0,
     ping_type: []const u8 = "",
     ping_target: []const u8 = "",
@@ -33,7 +32,6 @@ pub const ServerMessage = struct {
         if (self.event_id.len != 0) allocator.free(self.event_id);
         if (self.request_id.len != 0) allocator.free(self.request_id);
         if (self.task_id.len != 0) allocator.free(self.task_id);
-        if (self.command.len != 0) allocator.free(self.command);
         if (self.ping_type.len != 0) allocator.free(self.ping_type);
         if (self.ping_target.len != 0) allocator.free(self.ping_target);
     }
@@ -52,7 +50,6 @@ pub fn parseServerMessage(allocator: std.mem.Allocator, bytes: []const u8) !Serv
         .event_id = try dupeString(allocator, object, "id"),
         .request_id = try dupeString(allocator, object, "request_id"),
         .task_id = try dupeString(allocator, object, "task_id"),
-        .command = try dupeString(allocator, object, "command"),
         .ping_task_id = pingTaskIdValue(object),
         .ping_type = try dupeString(allocator, object, "ping_type"),
         .ping_target = try dupeString(allocator, object, "ping_target"),
@@ -100,8 +97,6 @@ pub fn parseServerMessageLeaky(allocator: std.mem.Allocator, bytes: []const u8) 
             } else {
                 msg.task_id = try readStringValueLeaky(allocator, &scanner);
             }
-        } else if (std.mem.eql(u8, key, "command")) {
-            msg.command = try readStringValueLeaky(allocator, &scanner);
         } else if (std.mem.eql(u8, key, "ping_task_id")) {
             msg.ping_task_id = try readU64Value(allocator, &scanner);
         } else if (std.mem.eql(u8, key, "ping_type")) {
@@ -207,7 +202,6 @@ fn classify(msg: *ServerMessage) void {
 fn fillFromV2ParamsOwned(allocator: std.mem.Allocator, msg: *ServerMessage, object: std.json.ObjectMap) !void {
     if (msg.request_id.len == 0) msg.request_id = try dupeObjectString(allocator, object, "request_id");
     if (msg.task_id.len == 0) msg.task_id = try dupeObjectString(allocator, object, "task_id");
-    if (msg.command.len == 0) msg.command = try dupeObjectString(allocator, object, "command");
     if (msg.ping_task_id == 0) msg.ping_task_id = intValue(object, "ping_task_id");
     if (msg.ping_type.len == 0) msg.ping_type = try dupeObjectString(allocator, object, "ping_type");
     if (msg.ping_target.len == 0) msg.ping_target = try dupeObjectString(allocator, object, "ping_target");
@@ -249,8 +243,6 @@ fn readV2ParamsLeaky(allocator: std.mem.Allocator, scanner: *std.json.Scanner, m
             } else {
                 msg.task_id = try readStringValueLeaky(allocator, scanner);
             }
-        } else if (std.mem.eql(u8, key, "command")) {
-            msg.command = try readStringValueLeaky(allocator, scanner);
         } else if (std.mem.eql(u8, key, "ping_task_id")) {
             msg.ping_task_id = try readU64Value(allocator, scanner);
         } else if (std.mem.eql(u8, key, "ping_type")) {
