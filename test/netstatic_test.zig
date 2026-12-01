@@ -1,4 +1,5 @@
 const std = @import("std");
+const compat = @import("compat");
 const netstatic = @import("report_netstatic");
 
 test "last reset date returns current timestamp for invalid reset day" {
@@ -132,4 +133,21 @@ test "empty traffic history and disabled monthly resets return zero totals" {
     for ([_]i32{ 0, 32 }) |day| {
         try std.testing.expectEqual(empty, netstatic.applyMonthlyTotalsFiltered(allocator, day, "", ""));
     }
+}
+
+test "compat civil time floors timestamps before the Unix epoch" {
+    try std.testing.expectEqual(
+        compat.CivilDate{ .year = 1969, .month = 12, .day = 31 },
+        compat.civilFromTimestamp(-1),
+    );
+    try std.testing.expectEqual(
+        compat.CivilDate{ .year = 1970, .month = 1, .day = 1 },
+        compat.civilFromTimestamp(0),
+    );
+}
+
+test "compat trims only at the first UTF-16 NUL" {
+    try std.testing.expectEqual(@as(usize, 0), compat.utf16BufLen(&.{0}));
+    try std.testing.expectEqual(@as(usize, 2), compat.utf16BufLen(&.{ 0xd83d, 0xde00, 0, 'x' }));
+    try std.testing.expectEqual(@as(usize, 2), compat.utf16BufLen(&.{ 'a', 'b' }));
 }

@@ -1,4 +1,6 @@
 const std = @import("std");
+const platform_common = @import("src/platform/common.zig");
+const json_helpers = @import("test/json_test_helpers.zig");
 const basic_info = @import("src/protocol/basic_info.zig");
 const v2 = @import("src/protocol/v2.zig");
 const config = @import("src/config.zig");
@@ -39,9 +41,9 @@ test "basic info v2 upload sends rpc request and accepts response" {
 
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, request.body, .{});
     defer parsed.deinit();
-    const root = try expectObject(parsed.value);
-    try expectStringField(root, "jsonrpc", "2.0");
-    try expectStringField(root, "method", "agent.basicInfo");
+    const root = try json_helpers.expectObject(parsed.value);
+    try json_helpers.expectStringField(root, "jsonrpc", "2.0");
+    try json_helpers.expectStringField(root, "method", "agent.basicInfo");
 }
 
 test "basic info v2 upload gzips body by default" {
@@ -79,9 +81,9 @@ test "basic info v2 upload gzips body by default" {
 
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, decoded, .{});
     defer parsed.deinit();
-    const root = try expectObject(parsed.value);
-    try expectStringField(root, "jsonrpc", "2.0");
-    try expectStringField(root, "method", "agent.basicInfo");
+    const root = try json_helpers.expectObject(parsed.value);
+    try json_helpers.expectStringField(root, "jsonrpc", "2.0");
+    try json_helpers.expectStringField(root, "method", "agent.basicInfo");
 }
 
 test "basic info v2 rejects rpc error responses" {
@@ -209,17 +211,6 @@ fn sampleBasicInfo() basic_info.BasicInfo {
     };
 }
 
-fn expectObject(value: std.json.Value) !std.json.ObjectMap {
-    if (value != .object) return error.TestUnexpectedResult;
-    return value.object;
-}
-
-fn expectStringField(object: std.json.ObjectMap, key: []const u8, expected: []const u8) !void {
-    const value = object.get(key) orelse return error.TestUnexpectedResult;
-    if (value != .string) return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings(expected, value.string);
-}
-
 fn decompressGzip(allocator: std.mem.Allocator, compressed: []const u8) ![]u8 {
     var reader: std.Io.Reader = .fixed(compressed);
     var out = std.Io.Writer.Allocating.init(allocator);
@@ -272,8 +263,7 @@ test "v2 response parser distinguishes results, RPC errors and invalid input" {
 
     const result = try v2.parseResponse(allocator, "{\"jsonrpc\":\"2.0\",\"result\":{\"status\":\"ok\"}}");
     try std.testing.expectEqual(null, result.rpc_error);
-    try expectStringField(try expectObject(result.result orelse return error.TestUnexpectedResult),
-        "status", "ok");
+    try json_helpers.expectStringField(try json_helpers.expectObject(result.result orelse return error.TestUnexpectedResult), "status", "ok");
 
     const failure = try v2.parseResponse(allocator,
         \\{"jsonrpc":"2.0","error":{"code":-32000,"message":"request failed"}}
@@ -313,8 +303,8 @@ test "v2 event results parse arrays and reject invalid shapes" {
         for (result.events) |event| {
             try std.testing.expectEqualStrings("evt-1", event.id);
             try std.testing.expectEqualStrings("agent.ping", event.method);
-            const params = try expectObject(event.params orelse return error.TestUnexpectedResult);
-            try expectStringField(params, "host", "example.com");
+            const params = try json_helpers.expectObject(event.params orelse return error.TestUnexpectedResult);
+            try json_helpers.expectStringField(params, "host", "example.com");
         }
     }
     for ([_][]const u8{ "[]", "{\"events\":{}}" }) |json| {
@@ -322,4 +312,53 @@ test "v2 event results parse arrays and reject invalid shapes" {
         defer parsed.deinit();
         try std.testing.expectError(error.InvalidV2EventResult, v2.parseEventResult(allocator, parsed.value));
     }
+}
+
+test "platform df parser preserves Linux byte and BSD block units" {
+    const linux_df =
+        \\Filesystem       1-blocks   Used Available Capacity Mounted on
+        \\/dev/sda1           40960   8192     32768      20% /
+    ;
+    const bsd_df =
+        \\Filesystem     1024-blocks   Used Available Capacity Mounted on
+        \\/dev/ada0p2             40      8        32      20% /
+    ;
+    const expected: platform_common.DiskInfo = .{ .total = 40960, .used = 8192 };
+    try std.testing.expectEqual(expected, try platform_common.diskUsageFromDf(linux_df, 1));
+    try std.testing.expectEqual(expected, try platform_common.diskUsageFromDf(bsd_df, 1024));
+    try std.testing.expectError(error.BadDfOutput, platform_common.diskUsageFromDf("Filesystem\n/dev/sda1 40960", 1));
+}
+
+test "platform interface filters retain OS list rules and precedence" {
+    const include = platform_common.shouldIncludeNetworkInterface;
+    try std.testing.expect(include("eth0", "eth*", "eth0", .linux));
+    try std.testing.expect(!include("en0", "en*", "", .bsd));
+    try std.testing.expect(include("en0", " en0\r\n", "en0", .bsd));
+    try std.testing.expect(include("Ethernet 2", "Wi-Fi; Ethernet*", "", .windows));
+    try std.testing.expect(!include("Ethernet 2", "", "Wi-Fi; Ethernet*", .windows));
+    try std.testing.expect(!include("VETH0", "VETH0", "", .windows));
+    try std.testing.expect(!include("Adapter Loopback", "", "", .windows));
+    try std.testing.expect(include("VETH0", "", "", .linux));
+}
+
+test "platform network samples track only the collector's active inputs" {
+    var sample: platform_common.NetworkSample = .{
+        .total_up = 0,
+        .total_down = 0,
+        .timestamp_ms = 0,
+        .include_nics = "en0",
+        .exclude_nics = "en1",
+    };
+    var options: platform_common.SnapshotOptions = .{
+        .host_proc = "/host/proc",
+        .include_nics = "en0",
+        .exclude_nics = "en1",
+    };
+    try std.testing.expect(platform_common.networkSampleMatches(sample, options));
+    sample.host_proc = "";
+    try std.testing.expect(!platform_common.networkSampleMatches(sample, options));
+    sample.host_proc = options.host_proc;
+    try std.testing.expect(platform_common.networkSampleMatches(sample, options));
+    options.exclude_nics = "";
+    try std.testing.expect(!platform_common.networkSampleMatches(sample, options));
 }

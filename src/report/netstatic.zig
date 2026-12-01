@@ -228,7 +228,7 @@ fn sampleCounterMapLocked(rt: *Runtime, counters: *CounterMap) !void {
 
 fn sampleProcNetDevOnceLocked(rt: *Runtime) !void {
     var buf: [64 * 1024]u8 = undefined;
-    const bytes = readSmallFile("/proc/net/dev", &buf) orelse return;
+    const bytes = compat.readSmallFile("/proc/net/dev", &buf) orelse return;
     if (bytes.len == buf.len) {
         var counters = try readProcNetDev(rt.allocator);
         defer deinitCounterMap(&counters, rt.allocator);
@@ -342,15 +342,11 @@ fn readWindowsCounters(allocator: std.mem.Allocator) !CounterMap {
 }
 
 fn windowsInterfaceName(allocator: std.mem.Allocator, row: MIB_IF_ROW2) ![]const u8 {
-    const alias_end = utf16BufLen(&row.Alias);
+    const alias_end = compat.utf16BufLen(&row.Alias);
     if (alias_end != 0) return std.unicode.utf16LeToUtf8Alloc(allocator, row.Alias[0..alias_end]);
-    const desc_end = utf16BufLen(&row.Description);
+    const desc_end = compat.utf16BufLen(&row.Description);
     if (desc_end != 0) return std.unicode.utf16LeToUtf8Alloc(allocator, row.Description[0..desc_end]);
     return allocator.dupe(u8, "");
-}
-
-fn utf16BufLen(buf: []const u16) usize {
-    return std.mem.indexOfScalar(u16, buf, 0) orelse buf.len;
 }
 
 fn isWindowsLoopbackInterface(row: MIB_IF_ROW2, name: []const u8) bool {
@@ -590,25 +586,9 @@ fn shouldInclude(name: []const u8, include_nics: []const u8, exclude_nics: []con
         if (std.ascii.startsWithIgnoreCase(name, prefix)) return false;
     }
     if (std.ascii.indexOfIgnoreCase(name, "loopback") != null) return false;
-    if (include_nics.len != 0) return csvMatches(include_nics, name);
-    if (exclude_nics.len != 0 and csvMatches(exclude_nics, name)) return false;
+    if (include_nics.len != 0) return compat.csvMatches(include_nics, name, .comma_glob);
+    if (exclude_nics.len != 0 and compat.csvMatches(exclude_nics, name, .comma_glob)) return false;
     return true;
-}
-
-fn csvMatches(csv: []const u8, needle: []const u8) bool {
-    var it = std.mem.splitScalar(u8, csv, ',');
-    while (it.next()) |part| {
-        const trimmed = std.mem.trim(u8, part, " \t");
-        if (std.mem.eql(u8, trimmed, needle)) return true;
-        if (globMatch(trimmed, needle)) return true;
-    }
-    return false;
-}
-
-fn globMatch(pattern: []const u8, value: []const u8) bool {
-    if (std.mem.eql(u8, pattern, "*")) return true;
-    const star = std.mem.indexOfScalar(u8, pattern, '*') orelse return std.mem.eql(u8, pattern, value);
-    return std.mem.startsWith(u8, value, pattern[0..star]) and std.mem.endsWith(u8, value, pattern[star + 1 ..]);
 }
 
 fn deinitCounterMap(map: *CounterMap, allocator: std.mem.Allocator) void {
@@ -623,13 +603,6 @@ fn safeDelta(cur: u64, prev: u64) u64 {
 
 fn nowUnix() u64 {
     return @intCast(compat.unixTimestamp());
-}
-
-fn readSmallFile(path: []const u8, buf: []u8) ?[]const u8 {
-    const file = compat.openFile(path, .{}) catch return null;
-    defer file.close(std.Options.debug_io);
-    const n = compat.readAll(file, buf) catch return null;
-    return buf[0..n];
 }
 
 fn saveFilePath() []const u8 {
@@ -653,11 +626,8 @@ pub fn lastResetDate(reset_day: i32, now: i64) i64 {
     return utcTimestamp(prev_reset_date.year, prev_reset_date.month, prev_reset_date.day) catch now;
 }
 
-pub const CivilDate = struct {
-    year: i32,
-    month: i32,
-    day: i32,
-};
+pub const CivilDate = compat.CivilDate;
+pub const civilFromTimestamp = compat.civilFromTimestamp;
 
 pub fn utcTimestamp(year: i32, month: i32, day: i32) !i64 {
     const days = daysFromCivil(year, month, day);
@@ -689,10 +659,6 @@ fn isLeapYear(year: i32) bool {
     return @mod(year, 4) == 0 and (@mod(year, 100) != 0 or @mod(year, 400) == 0);
 }
 
-pub fn civilFromTimestamp(timestamp: i64) CivilDate {
-    return civilFromDays(@divFloor(timestamp, std.time.s_per_day));
-}
-
 fn daysFromCivil(year_raw: i32, month_raw: i32, day_raw: i32) i64 {
     var year = year_raw;
     const month = month_raw;
@@ -704,18 +670,4 @@ fn daysFromCivil(year_raw: i32, month_raw: i32, day_raw: i32) i64 {
     const doy = @divFloor(153 * mp + 2, 5) + day - 1;
     const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
     return @as(i64, era) * 146097 + doe - 719468;
-}
-
-fn civilFromDays(days_raw: i64) CivilDate {
-    const z = days_raw + 719468;
-    const era = @divFloor(z, 146097);
-    const doe: i32 = @intCast(z - era * 146097);
-    const yoe = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
-    var year: i32 = @intCast(yoe + era * 400);
-    const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
-    const mp = @divFloor(5 * doy + 2, 153);
-    const day = doy - @divFloor(153 * mp + 2, 5) + 1;
-    const month = mp + @as(i32, if (mp < 10) 3 else -9);
-    year += if (month <= 2) 1 else 0;
-    return .{ .year = year, .month = month, .day = day };
 }

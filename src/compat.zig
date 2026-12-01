@@ -67,12 +67,14 @@ pub const readLinkAbsolute = fs.readLinkAbsolute;
 pub const FileWriter = fs.FileWriter;
 pub const fileWriter = fs.fileWriter;
 pub const readAll = fs.readAll;
+pub const readSmallFile = fs.readSmallFile;
 
 /// Decode errno from a raw `std.os.linux.*` syscall return value.
 /// `std.posix.errno` always reports `.SUCCESS` for those, because its `rc == -1`
 /// test can never hold for a `usize`. See `compat/posix.zig` for the full story.
 pub const rawErrno = posix.rawErrno;
 pub const closeFd = posix.closeFd;
+pub const writeFdOnce = posix.writeFdOnce;
 pub const pipe = posix.pipe;
 pub const socket = posix.socket;
 pub const sendTo = posix.sendTo;
@@ -100,5 +102,11 @@ pub const sleep = time.sleep;
 pub const unixTimestamp = time.unixTimestamp;
 pub const milliTimestamp = time.milliTimestamp;
 pub const nanoTimestamp = time.nanoTimestamp;
+pub const CivilDate = time.CivilDate;
+pub const civilFromTimestamp = time.civilFromTimestamp;
 
 pub const appendPrint = format.appendPrint;
+pub const NicListSyntax = format.NicListSyntax;
+pub const csvMatches = format.csvMatches;
+pub const globMatch = format.globMatch;
+pub const utf16BufLen = format.utf16BufLen;

@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_helpers = @import("json_test_helpers.zig");
 const builtin = @import("builtin");
 const config = @import("config");
 const local_http = @import("local_http.zig");
@@ -147,11 +148,11 @@ test "uploadExecResult posts disabled and empty-command results over v2 RPC" {
 
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, request.body, .{});
         defer parsed.deinit();
-        const root = try expectObject(parsed.value);
-        try expectStringField(root, "jsonrpc", "2.0");
-        try expectStringField(root, "method", "agent.taskResult");
+        const root = try json_helpers.expectObject(parsed.value);
+        try json_helpers.expectStringField(root, "jsonrpc", "2.0");
+        try json_helpers.expectStringField(root, "method", "agent.taskResult");
         try std.testing.expect(root.get("id") == null);
-        try expectTaskResultFields(try expectObjectValue(root, "params"), row.output, row.exit_code);
+        try expectTaskResultFields(try json_helpers.expectObjectValue(root, "params"), row.output, row.exit_code);
     }
 }
 
@@ -209,32 +210,16 @@ fn expectLegacyTaskResultRequest(request: local_http.RecordedRequest) !void {
 
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, request.body, .{});
     defer parsed.deinit();
-    try expectTaskResultFields(try expectObject(parsed.value), "Remote control is disabled.", -1);
+    try expectTaskResultFields(try json_helpers.expectObject(parsed.value), "Remote control is disabled.", -1);
 }
 
 fn expectTaskResultFields(object: std.json.ObjectMap, output: []const u8, exit_code: i64) !void {
-    try expectStringField(object, "task_id", "task-1");
-    try expectStringField(object, "result", output);
+    try json_helpers.expectStringField(object, "task_id", "task-1");
+    try json_helpers.expectStringField(object, "result", output);
     try expectIntField(object, "exit_code", exit_code);
     const finished_at = object.get("finished_at") orelse return error.TestUnexpectedResult;
     if (finished_at != .string) return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.endsWith(u8, finished_at.string, "Z"));
-}
-
-fn expectObject(value: std.json.Value) !std.json.ObjectMap {
-    if (value != .object) return error.TestUnexpectedResult;
-    return value.object;
-}
-
-fn expectObjectValue(object: std.json.ObjectMap, key: []const u8) !std.json.ObjectMap {
-    const value = object.get(key) orelse return error.TestUnexpectedResult;
-    return expectObject(value);
-}
-
-fn expectStringField(object: std.json.ObjectMap, key: []const u8, expected: []const u8) !void {
-    const value = object.get(key) orelse return error.TestUnexpectedResult;
-    if (value != .string) return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings(expected, value.string);
 }
 
 fn expectIntField(object: std.json.ObjectMap, key: []const u8, expected: i64) !void {
