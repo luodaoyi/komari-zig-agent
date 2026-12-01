@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import socketserver
@@ -21,13 +22,20 @@ TOKEN = "business-token"
 DISCOVERY_KEY = "business-discovery-key"
 CF_ID = "business-cf-id"
 CF_SECRET = "business-cf-secret"
+TERMINAL_RECONNECT_IDS = ("term-recover", "term-reject", "term-stall", "term-backpressure")
 
 
 class State:
-    def __init__(self, token=TOKEN, expect_cf=False, check_remote_control=True, ping_tasks=None):
+    def __init__(self, token=TOKEN, expect_cf=False, exec_enabled=True, terminal=False, ping_tasks=None, terminal_reconnect=False):
         self.token = token
         self.expect_cf = expect_cf
-        self.check_remote_control = check_remote_control
+        self.exec_enabled = exec_enabled
+        self.terminal_enabled = terminal or terminal_reconnect
+        self.terminal_reconnect = terminal_reconnect
+        self.terminal_attempts = {}
+        self.terminal_done_at = {}
+        self.terminal_shell_pids = {}
+        self.terminal_stall_closed_at = None
         self.ping_tasks = ping_tasks if ping_tasks is not None else [{
             "task_id": 77,
             "ping_type": "tcp",
@@ -41,6 +49,7 @@ class State:
         self.report_seen = threading.Event()
         self.exec_seen = threading.Event()
         self.ping_seen = threading.Event()
+        self.terminal_seen = threading.Event()
         self.ws_seen = threading.Event()
         self.task_sent = False
         self.uploads = 0
@@ -89,8 +98,7 @@ def make_handler(state):
             if parsed.path == "/api/clients/report":
                 self.handle_report(parsed)
             elif parsed.path == "/api/clients/terminal":
-                set_error(state, "agent attempted to open a disabled terminal connection")
-                self.send_plain(410, b"terminal removed")
+                self.handle_terminal(parsed)
             elif parsed.path == "/probe-ok":
                 self.send_plain(200, b"ok")
             else:
@@ -145,12 +153,12 @@ def make_handler(state):
                 return
             try:
                 payload = json.loads(self.read_body().decode("utf-8"))
-                if payload.get("task_id") != "exec-disabled":
+                if payload.get("task_id") != "exec-success":
                     raise ValueError("bad task_id")
-                if payload.get("exit_code") != -1:
+                if payload.get("exit_code") != 0:
                     raise ValueError(f"bad exit_code {payload.get('exit_code')}: {payload.get('result', '')[:200]}")
-                if payload.get("result") != "Remote control is disabled.":
-                    raise ValueError("missing the remote-control refusal")
+                if "e2e-exec-ok" not in payload.get("result", ""):
+                    raise ValueError("missing exec output")
                 if not payload.get("finished_at"):
                     raise ValueError("missing finished_at")
             except Exception as exc:
@@ -171,23 +179,12 @@ def make_handler(state):
             if not self.upgrade_ws():
                 return
             state.ws_seen.set()
-            deadline = time.monotonic() + 25
+            # Keep the report session alive throughout the slow-upgrade/backoff case.
+            deadline = time.monotonic() + (45 if state.terminal_reconnect else 25)
             pending_frames = bytearray()
             sent = False
             while time.monotonic() < deadline:
                 if not sent:
-                    if state.check_remote_control:
-                        # The command field is inert fixture text. Refusal must not
-                        # depend on a disable flag or stop subsequent monitoring.
-                        write_ws_frame(self.connection, 0x1, json.dumps({
-                            "message": "terminal",
-                            "request_id": "term-disabled",
-                        }).encode())
-                        write_ws_frame(self.connection, 0x1, json.dumps({
-                            "message": "exec",
-                            "task_id": "exec-disabled",
-                            "command": "nonempty fixture data, not a command",
-                        }).encode())
                     for ping_task in state.ping_tasks:
                         write_ws_frame(self.connection, 0x1, json.dumps({
                             "message": "ping",
@@ -195,6 +192,20 @@ def make_handler(state):
                             "ping_type": ping_task["ping_type"],
                             "ping_target": ping_task["ping_target"],
                         }).encode())
+                    if state.exec_enabled:
+                        exec_cmd = "[Console]::Out.Write('e2e-exec-ok')" if os.name == "nt" else "printf e2e-exec-ok"
+                        write_ws_frame(self.connection, 0x1, json.dumps({
+                            "message": "exec",
+                            "task_id": "exec-success",
+                            "command": exec_cmd,
+                        }).encode())
+                    if state.terminal_enabled:
+                        ids = TERMINAL_RECONNECT_IDS if state.terminal_reconnect else ("term-business",)
+                        for request_id in ids:
+                            write_ws_frame(self.connection, 0x1, json.dumps({
+                                "message": "terminal",
+                                "request_id": request_id,
+                            }).encode())
                     state.task_sent = True
                     sent = True
                 try:
@@ -242,9 +253,207 @@ def make_handler(state):
         def done(self):
             if not state.report_seen.is_set() or not state.ping_seen.is_set():
                 return False
-            if state.check_remote_control and not state.exec_seen.is_set():
+            if state.exec_enabled and not state.exec_seen.is_set():
+                return False
+            if state.terminal_enabled and not state.terminal_seen.is_set():
                 return False
             return True
+
+        def handle_terminal(self, parsed):
+            if parse_qs(parsed.query).get("token", [""])[0] != state.token:
+                set_error(state, "bad terminal token")
+                self.send_plain(403, b"bad token")
+                return
+            request_id = parse_qs(parsed.query).get("id", [""])[0]
+            if state.terminal_reconnect:
+                self.handle_reconnect_terminal(request_id)
+                return
+            if request_id != "term-business":
+                set_error(state, "bad terminal id")
+                self.send_plain(403, b"bad terminal id")
+                return
+            if not self.upgrade_ws():
+                return
+            write_ws_frame(self.connection, 0x1, json.dumps({"type": "resize", "cols": 100, "rows": 30}).encode())
+            time.sleep(2.0)
+            write_ws_frame(self.connection, 0x1, json.dumps({"type": "input", "input": "printf terminal-e2e-ok\r\nexit\r\n"}).encode())
+            deadline = time.monotonic() + 15
+            pending_frames = bytearray()
+            seen = bytearray()
+            while time.monotonic() < deadline:
+                try:
+                    opcode, payload = read_ws_frame(self.connection, 1.0, pending_frames)
+                except TimeoutError:
+                    continue
+                except Exception as exc:
+                    set_error(state, f"terminal ws read failed: {exc}")
+                    return
+                if opcode == 0x8:
+                    return
+                if opcode in (0x1, 0x2):
+                    seen.extend(payload)
+                    if b"terminal-e2e-ok" in seen:
+                        state.terminal_seen.set()
+                        write_ws_frame(self.connection, 0x8, b"")
+                        return
+            set_error(state, f"terminal output missing: {seen[-200:]!r}")
+
+        def handle_reconnect_terminal(self, request_id):
+            if request_id not in TERMINAL_RECONNECT_IDS:
+                set_error(state, f"unexpected terminal request ID: {request_id!r}")
+                self.send_plain(403, b"bad terminal id")
+                return
+            with state.lock:
+                attempt = state.terminal_attempts.get(request_id, 0) + 1
+                state.terminal_attempts[request_id] = attempt
+            allowed_attempts = 1 if request_id == "term-backpressure" else 2
+            if attempt > allowed_attempts:
+                set_error(state, f"{request_id} opened terminal WS {attempt} times; expected {allowed_attempts}")
+                self.send_plain(403, b"unexpected retry")
+                return
+            try:
+                if attempt == 1 and request_id == "term-stall":
+                    self.close_connection = True
+                    self.connection.sendall(b"HTTP/1.1 101 Switching Protocols\r\nX-Stalled: ")
+                    started = time.monotonic()
+                    self.connection.settimeout(1)
+                    while time.monotonic() - started < 12:
+                        try:
+                            # Keep each individual read live without finishing the headers.
+                            self.connection.sendall(b"x")
+                            if not self.connection.recv(1):
+                                break
+                            raise AssertionError("unexpected client data before WebSocket upgrade")
+                        except (BrokenPipeError, ConnectionResetError):
+                            break
+                        except socket.timeout:
+                            continue
+                    else:
+                        raise AssertionError("incomplete WebSocket upgrade outlived setup deadline")
+                    elapsed = time.monotonic() - started
+                    if not 7 <= elapsed <= 12:
+                        raise AssertionError(f"stalled upgrade closed at unexpected {elapsed:.2f}s")
+                    with state.lock:
+                        state.terminal_stall_closed_at = time.monotonic()
+                    return
+                if request_id == "term-stall":
+                    with state.lock:
+                        closed = state.terminal_stall_closed_at
+                    if closed is None or time.monotonic() - closed < 13:
+                        raise AssertionError("WebSocket upgrade retried before failed-dial backoff")
+                if attempt == 2 and request_id == "term-reject":
+                    self.close_connection = True
+                    self.send_plain(403, b"terminal authorization revoked")
+                    with state.lock:
+                        state.terminal_done_at[request_id] = time.monotonic()
+                    return
+                if not self.upgrade_ws():
+                    raise AssertionError("missing WebSocket key")
+
+                def control(kind, **kwargs):
+                    write_ws_frame(self.connection, 0x1, json.dumps({"type": kind, **kwargs}).encode())
+
+                pending_frames = bytearray()
+
+                def wait_for(label, predicate, timeout=6, output=None):
+                    deadline = time.monotonic() + timeout
+                    if output is None:
+                        output = bytearray()
+                    while time.monotonic() < deadline:
+                        try:
+                            opcode, payload = read_ws_frame(self.connection, max(0.001, deadline - time.monotonic()), pending_frames)
+                        except TimeoutError:
+                            break
+                        if opcode == 0x9:
+                            write_ws_frame(self.connection, 0xA, payload)
+                            continue
+                        if opcode == 0x2:
+                            output.extend(payload)
+                        matched = predicate(opcode, payload, output)
+                        if matched:
+                            return matched
+                    raise AssertionError(f"{label} missing; PTY tail={output[-200:]!r}")
+
+                def wait_for_shell():
+                    control("resize", cols=100, rows=30)
+                    # An interactive shell may change the line discipline and flush
+                    # its initial stdin. Prove readiness before making a state change.
+                    output = bytearray()
+                    for probe in range(8):
+                        control("input", input="\rprintf 'SHELL_%s\\n' ready\r")
+                        try:
+                            wait_for("shell startup marker",
+                                     lambda op, payload, output: b"SHELL_ready" in output, timeout=0.75, output=output)
+                            break
+                        except AssertionError:
+                            if probe == 7:
+                                raise
+
+                def wait_for_close(label, timeout=6):
+                    try:
+                        wait_for(label, lambda op, payload, output: op == 0x8, timeout)
+                    except EOFError:
+                        pass  # Clean TCP EOF is also an acceptable close.
+
+                if request_id == "term-stall":
+                    wait_for_shell()
+                    control("terminate")
+                    wait_for_close("socket close after successful retry")
+                    with state.lock:
+                        state.terminal_done_at[request_id] = time.monotonic()
+                    return
+
+                if request_id == "term-backpressure":
+                    wait_for_shell()
+                    control("input", input="stty raw -echo; printf 'BLOCK_%s_%s\\n' ready \"$$\"; exec sleep 20\r")
+                    blocked = wait_for("non-reading terminal program", lambda op, payload, output: re.search(rb"BLOCK_ready_(\d+)\r?\n", output))
+                    pid = int(blocked.group(1))
+                    started = time.monotonic()
+                    write_ws_frame(self.connection, 0x2, b"x" * (256 * 1024))
+                    wait_for_close("socket close after terminal backpressure", timeout=8)
+                    while os.path.exists(f"/proc/{pid}/stat"):
+                        if time.monotonic() - started > 10:
+                            raise AssertionError(f"terminal program {pid} survived backpressure")
+                        time.sleep(0.05)
+                    with state.lock:
+                        state.terminal_shell_pids[request_id] = pid
+                        state.terminal_done_at[request_id] = time.monotonic()
+                    return
+
+                if attempt == 1:
+                    wait_for_shell()
+                    # Markers are constructed by the shell, so terminal echo cannot satisfy them.
+                    control("input", input="export KOMARI_E2E_RESUME=retained; printf 'FIRST_%s_%s\\n' \"$KOMARI_E2E_RESUME\" \"$$\"\r")
+                    shell = wait_for("original shell state", lambda op, payload, output: re.search(rb"FIRST_retained_(\d+)\r?\n", output))
+                    with state.lock:
+                        state.terminal_shell_pids[request_id] = int(shell.group(1))
+                    if request_id == "term-recover":
+                        control("abort")
+                        # A WebSocket ping after abort proves the same connection is still live.
+                        write_ws_frame(self.connection, 0x9, b"after-abort")
+                        wait_for("pong after abort", lambda op, payload, output: op == 0xA and payload == b"after-abort")
+                        control("heartbeat", id="terminal-rtt")
+                        wait_for("heartbeat echo", lambda op, payload, output: op == 0x1 and
+                                 json.loads(payload) == {"type": "heartbeat", "id": "terminal-rtt"})
+                    # Drop the TCP connection, deliberately without a WebSocket close frame.
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    return
+
+                control("ready")
+                write_ws_frame(self.connection, 0x2, b"printf 'SECOND_%s_%s\\n' \"$KOMARI_E2E_RESUME\" \"$$\"\r")
+                resumed = wait_for("resumed shell state", lambda op, payload, output: re.search(rb"SECOND_([^_\r\n]*)_(\d+)\r?\n", output))
+                with state.lock:
+                    original_pid = state.terminal_shell_pids[request_id]
+                resumed_pid = int(resumed.group(2))
+                if resumed.group(1) != b"retained" or resumed_pid != original_pid:
+                    raise AssertionError(f"PTY did not resume original shell; before={original_pid}, "
+                                         f"after={resumed_pid}, value={resumed.group(1)!r}")
+                control("terminate")
+                wait_for_close("WebSocket close after terminate")
+                with state.lock:
+                    state.terminal_done_at[request_id] = time.monotonic()
+            except Exception as exc:
+                set_error(state, f"{request_id} attempt {attempt}: {exc}")
 
         def upgrade_ws(self):
             key = self.headers.get("Sec-WebSocket-Key")
@@ -416,9 +625,10 @@ def wait_for_output_contains(proc, output, needle, deadline):
 
 
 def run_panel_e2e(args):
-    check_remote_control = not args.no_exec
-    timeout = args.timeout if args.timeout is not None else 35
-    state = State(expect_cf=args.cf, check_remote_control=check_remote_control, ping_tasks=[])
+    exec_enabled = not args.no_exec
+    timeout = args.timeout if args.timeout is not None else (45 if args.terminal_reconnect else 35)
+    state = State(expect_cf=args.cf, exec_enabled=exec_enabled, terminal=args.terminal, ping_tasks=[],
+                  terminal_reconnect=args.terminal_reconnect)
     tcp = TcpAcceptServer(("127.0.0.1", 0), TcpAcceptHandler)
     threading.Thread(target=tcp.serve_forever, daemon=True).start()
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
@@ -486,29 +696,43 @@ def run_panel_e2e(args):
     ]
     if custom_dns:
         cmd += ["--custom-dns", custom_dns]
+    if exec_enabled or state.terminal_enabled:
+        cmd += ["--enable-web-ssh"]
     if args.cf:
         cmd += ["--cf-access-client-id", CF_ID, "--cf-access-client-secret", CF_SECRET]
 
     output = []
+    terminal_home = tempfile.TemporaryDirectory(prefix="komari-terminal-e2e-") if args.terminal_reconnect else None
+    if terminal_home is not None:
+        env["HOME"] = terminal_home.name
+        env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1"
     proc = None
     try:
         proc, deadline = run_agent(cmd, env, timeout, output)
-        done_at = None
         while time.monotonic() < deadline:
             needed = [state.upload_seen, state.report_seen, state.ping_seen]
             if args.autodiscovery:
                 needed.append(state.register_seen)
-            if check_remote_control:
+            if exec_enabled:
                 needed.append(state.exec_seen)
+            if state.terminal_enabled:
+                needed.append(state.terminal_seen)
+            if args.terminal_reconnect:
+                # Observe longer than upstream's 15-second failed-dial retry.
+                with state.lock:
+                    done = state.terminal_done_at
+                    observed = ("term-recover", "term-reject", "term-backpressure")
+                    if len(done) == len(TERMINAL_RECONNECT_IDS) and time.monotonic() - max(done[key] for key in observed) >= 17:
+                        if sys.platform.startswith("linux"):
+                            for request_id, pid in state.terminal_shell_pids.items():
+                                if os.path.exists(f"/proc/{pid}/stat"):
+                                    raise AssertionError(f"{request_id} shell {pid} survived terminal teardown")
+                        state.terminal_seen.set()
             if state.error:
                 raise RuntimeError(f"{state.error}\n{''.join(output[-120:])}")
             if all(e.is_set() for e in needed):
-                # Leave the loopback listener up briefly to catch a late terminal dial.
-                if done_at is None:
-                    done_at = time.monotonic()
-                if not check_remote_control or time.monotonic() - done_at >= 0.5:
-                    print("mock komari business e2e ok")
-                    return 0
+                print("mock komari business e2e ok")
+                return 0
             if proc.poll() is not None:
                 raise RuntimeError(f"agent exited early: {proc.returncode}\n{''.join(output[-120:])}")
             time.sleep(0.05)
@@ -516,7 +740,7 @@ def run_panel_e2e(args):
         raise RuntimeError(
             f"timeout; uploads={state.uploads} reports={state.reports} task_sent={state.task_sent} "
             f"ping_seen={len(state.ping_results)}/{len(state.expected_ping)} missing={missing} "
-            f"exec_refusal={state.exec_seen.is_set()}\n"
+            f"terminal_attempts={state.terminal_attempts} terminal_done={list(state.terminal_done_at)}\n"
             f"{''.join(output[-120:])}"
         )
     except Exception as exc:
@@ -525,6 +749,8 @@ def run_panel_e2e(args):
     finally:
         if proc is not None:
             terminate(proc)
+        if terminal_home is not None:
+            terminal_home.cleanup()
         server.shutdown()
         server.server_close()
         tcp.shutdown()
@@ -595,7 +821,7 @@ def run_self_update_e2e(args):
                 raise RuntimeError(f"updated binary preflight failed: {second.returncode}\n{second.stdout}")
             tcp = TcpAcceptServer(("127.0.0.1", 0), TcpAcceptHandler)
             threading.Thread(target=tcp.serve_forever, daemon=True).start()
-            confirm_state = State(token=TOKEN, check_remote_control=False, ping_tasks=[{
+            confirm_state = State(token=TOKEN, exec_enabled=False, ping_tasks=[{
                 "task_id": 77,
                 "ping_type": "tcp",
                 "ping_target": f"127.0.0.1:{tcp.server_address[1]}",
@@ -676,6 +902,9 @@ def main():
     panel.add_argument("--protocol-version", type=int, default=1)
     panel.add_argument("--timeout", type=float)
     panel.add_argument("--no-exec", action="store_true")
+    terminal = panel.add_mutually_exclusive_group()
+    terminal.add_argument("--terminal", action="store_true")
+    terminal.add_argument("--terminal-reconnect", action="store_true")
     panel.add_argument("--autodiscovery", action="store_true")
     panel.add_argument("--proxy", action="store_true")
     panel.add_argument("--cf", action="store_true")

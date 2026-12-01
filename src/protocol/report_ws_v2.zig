@@ -1,0 +1,527 @@
+//! HTTP v2 reporting and event tracking, with workers shared by both transports.
+
+const std = @import("std");
+const config = @import("../config.zig");
+const debug = @import("debug");
+const http = @import("http.zig");
+const ping = @import("ping.zig");
+const task = @import("task.zig");
+const terminal = @import("../terminal/terminal.zig");
+const update = @import("../update.zig");
+const v2 = @import("v2.zig");
+const v2_state = @import("v2_state.zig");
+const ws_client = @import("ws_client.zig");
+const compat = @import("compat");
+const thread_stacks = @import("../thread_stacks.zig");
+const ServerMessage = @import("ws_message.zig").ServerMessage;
+
+var v2_ack_mutex: compat.Mutex = .{};
+var v2_ack_event_ids: std.ArrayList([]const u8) = .empty;
+var v2_seen_event_ids: std.ArrayList([]const u8) = .empty;
+
+pub fn processV2ResponseBodyForTest(allocator: std.mem.Allocator, cfg: config.Config, body: []const u8) !void {
+    return processV2ResponseBody(allocator, cfg, body);
+}
+
+pub fn postReportPayload(allocator: std.mem.Allocator, cfg: config.Config, report_json: []const u8) !void {
+    const ack_ids = try snapshotV2AckEventIDs(allocator);
+    defer allocator.free(ack_ids);
+    const request_id = try std.fmt.allocPrint(allocator, "report-{d}", .{compat.nanoTimestamp()});
+    defer allocator.free(request_id);
+    const request = try v2.allocReportRequest(allocator, request_id, report_json, ack_ids);
+    defer allocator.free(request);
+    const body = try http.postV2Rpc(allocator, cfg, request);
+    defer allocator.free(body);
+    clearV2AckEventIDs(ack_ids);
+    try processV2ResponseBody(allocator, cfg, body);
+    v2_state.resetV2ProtocolFailures(2);
+}
+
+pub fn snapshotV2AckEventIDsForTest(allocator: std.mem.Allocator) ![]const []const u8 {
+    return snapshotV2AckEventIDs(allocator);
+}
+
+pub fn resetV2ResponseTrackingForTest() void {
+    resetV2ResponseTracking();
+}
+
+pub fn handleServerMessage(allocator: std.mem.Allocator, conn: *ws_client.Client, cfg: config.Config, msg: ServerMessage) !void {
+    if (msg.event_id.len != 0 and !markV2EventSeen(msg.event_id)) return;
+    switch (msg.kind) {
+        .ping => {
+            const args = PingTaskArgs.init(allocator, conn, cfg, v2_state.uploadProtocolVersion(), msg) catch |err| {
+                forgetV2EventSeen(msg.event_id);
+                return err;
+            };
+            queuePingTask(allocator, args, thread_stacks.tls_worker_stack_size) catch |err| {
+                args.deinit(allocator);
+                forgetV2EventSeen(msg.event_id);
+                if (err != error.PingBusy) return err;
+            };
+        },
+        .exec => {
+            const args = ExecTaskArgs.init(allocator, cfg, v2_state.uploadProtocolVersion(), msg) catch |err| {
+                forgetV2EventSeen(msg.event_id);
+                return err;
+            };
+            queueExecTask(allocator, args) catch |err| {
+                args.deinit(allocator);
+                forgetV2EventSeen(msg.event_id);
+                if (err != error.ExecBusy) return err;
+            };
+        },
+        .terminal => {
+            if (!http.isSafeTerminalRequestId(msg.request_id)) return;
+            const args = TerminalTaskArgs.init(allocator, cfg, msg) catch |err| {
+                forgetV2EventSeen(msg.event_id);
+                return err;
+            };
+            queueTerminalTask(allocator, args) catch |err| {
+                args.deinit(allocator);
+                forgetV2EventSeen(msg.event_id);
+                if (err != error.TerminalBusy) return err;
+            };
+        },
+        .message, .event, .unknown => {},
+    }
+}
+
+const TerminalTaskArgs = struct {
+    cfg: config.Config,
+    request_id: []const u8,
+
+    fn init(allocator: std.mem.Allocator, cfg: config.Config, msg: ServerMessage) !TerminalTaskArgs {
+        return .{
+            .cfg = cfg,
+            .request_id = try allocator.dupe(u8, msg.request_id),
+        };
+    }
+
+    fn deinit(self: TerminalTaskArgs, allocator: std.mem.Allocator) void {
+        allocator.free(self.request_id);
+    }
+};
+
+const WorkerGate = struct {
+    in_flight: std.atomic.Value(usize) = .init(0),
+    limit: usize,
+
+    fn acquire(self: *WorkerGate) bool {
+        var count = self.in_flight.load(.monotonic);
+        while (true) {
+            if (count >= self.limit) return false;
+            count = self.in_flight.cmpxchgWeak(count, count + 1, .monotonic, .monotonic) orelse return true;
+        }
+    }
+
+    fn release(self: *WorkerGate) void {
+        _ = self.in_flight.fetchSub(1, .monotonic);
+    }
+};
+
+fn logWorkerError(comptime label: []const u8, err: anyerror) void {
+    var stdout_buf: [4096]u8 = undefined;
+    var stdout = compat.fileWriter(std.Io.File.stdout(), &stdout_buf);
+    defer stdout.flush() catch {};
+    stdout.print(label ++ ": {s}\n", .{@errorName(err)}) catch {};
+}
+
+var terminal_gate: WorkerGate = .{ .limit = 16 };
+
+fn queueTerminalTask(allocator: std.mem.Allocator, args: TerminalTaskArgs) !void {
+    if (!terminal_gate.acquire()) return error.TerminalBusy;
+    errdefer terminal_gate.release();
+    const thread = try std.Thread.spawn(.{ .stack_size = thread_stacks.terminal_worker_stack_size }, runTerminalTask, .{ allocator, args });
+    thread.detach();
+}
+
+fn runTerminalTask(allocator: std.mem.Allocator, args: TerminalTaskArgs) void {
+    defer terminal_gate.release();
+    defer args.deinit(allocator);
+    terminal.startSession(allocator, args.cfg, args.request_id) catch |err| {
+        logWorkerError("Terminal session failed", err);
+    };
+}
+
+const PingTaskArgs = struct {
+    conn: ?*ws_client.Client,
+    cfg: config.Config,
+    protocol_version: i32,
+    ping_task_id: u64,
+    ping_type: []const u8,
+    ping_target: []const u8,
+
+    fn init(allocator: std.mem.Allocator, conn: ?*ws_client.Client, cfg: config.Config, protocol_version: i32, msg: ServerMessage) !PingTaskArgs {
+        if (conn) |ws| ws.acquire();
+        errdefer if (conn) |ws| ws.release(allocator);
+        const ping_type = try allocator.dupe(u8, msg.ping_type);
+        errdefer allocator.free(ping_type);
+        const ping_target = try allocator.dupe(u8, msg.ping_target);
+        return .{
+            .conn = conn,
+            .cfg = cfg,
+            .protocol_version = protocol_version,
+            .ping_task_id = msg.ping_task_id,
+            .ping_type = ping_type,
+            .ping_target = ping_target,
+        };
+    }
+
+    fn deinit(self: PingTaskArgs, allocator: std.mem.Allocator) void {
+        allocator.free(self.ping_type);
+        allocator.free(self.ping_target);
+        if (self.conn) |conn| conn.release(allocator);
+    }
+};
+
+var ping_gate: WorkerGate = .{ .limit = 16 };
+
+fn queuePingTask(allocator: std.mem.Allocator, args: PingTaskArgs, stack_size: usize) !void {
+    if (!ping_gate.acquire()) return error.PingBusy;
+    errdefer ping_gate.release();
+    const thread = try std.Thread.spawn(.{ .stack_size = stack_size }, runPingTask, .{ allocator, args });
+    thread.detach();
+}
+
+fn runPingTask(allocator: std.mem.Allocator, args: PingTaskArgs) void {
+    defer ping_gate.release();
+    defer args.deinit(allocator);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const value = ping.measure(scratch, args.ping_type, args.ping_target, args.cfg.custom_dns);
+    const finished = task.utcNow(scratch) catch return;
+    const payload = if (args.protocol_version >= 2)
+        v2.allocPingResultNotification(scratch, args.ping_task_id, args.ping_type, value, finished) catch return
+    else
+        ping.allocPingResultJson(scratch, args.ping_task_id, args.ping_type, value, finished) catch return;
+    if (args.conn) |conn| {
+        conn.writeText(payload) catch {};
+        return;
+    }
+    if (args.protocol_version >= 2) {
+        if (http.postV2Rpc(scratch, args.cfg, payload)) |response| {
+            scratch.free(response);
+        } else |_| {}
+    }
+}
+
+const ExecTaskArgs = struct {
+    cfg: config.Config,
+    protocol_version: i32,
+    task_id: []const u8,
+    command: []const u8,
+
+    fn init(allocator: std.mem.Allocator, cfg: config.Config, protocol_version: i32, msg: ServerMessage) !ExecTaskArgs {
+        const task_id = try allocator.dupe(u8, msg.task_id);
+        errdefer allocator.free(task_id);
+        const command = if (cfg.disable_web_ssh) "" else try allocator.dupe(u8, msg.command);
+        return .{
+            .cfg = cfg,
+            .protocol_version = protocol_version,
+            .task_id = task_id,
+            .command = command,
+        };
+    }
+
+    fn deinit(self: ExecTaskArgs, allocator: std.mem.Allocator) void {
+        allocator.free(self.task_id);
+        if (self.command.len != 0) allocator.free(self.command);
+    }
+};
+
+var exec_gate: WorkerGate = .{ .limit = 4 };
+
+fn queueExecTask(allocator: std.mem.Allocator, args: ExecTaskArgs) !void {
+    if (!exec_gate.acquire()) return error.ExecBusy;
+    errdefer exec_gate.release();
+    const thread = try std.Thread.spawn(.{ .stack_size = thread_stacks.http_worker_stack_size }, runExecTask, .{ allocator, args });
+    thread.detach();
+}
+
+fn runExecTask(allocator: std.mem.Allocator, args: ExecTaskArgs) void {
+    defer exec_gate.release();
+    defer args.deinit(allocator);
+    task.uploadExecResult(allocator, args.cfg, args.protocol_version, args.task_id, args.command) catch |err| {
+        logWorkerError("Failed to upload task result", err);
+    };
+}
+
+pub fn postV2PullOnce(allocator: std.mem.Allocator, cfg: config.Config) !void {
+    const ack_ids = try snapshotV2AckEventIDs(allocator);
+    defer allocator.free(ack_ids);
+    const request_id = try std.fmt.allocPrint(allocator, "pull-{d}", .{compat.nanoTimestamp()});
+    defer allocator.free(request_id);
+    const capabilities: []const []const u8 = if (cfg.disable_web_ssh)
+        &.{ "ping", "message", "event" }
+    else
+        &.{ "exec", "ping", "message", "event", "terminal" };
+    const request = try v2.allocPullRequest(allocator, request_id, .{
+        .capabilities = capabilities,
+        .ack_event_ids = ack_ids,
+    });
+    defer allocator.free(request);
+    const body = try http.postV2Rpc(allocator, cfg, request);
+    defer allocator.free(body);
+    clearV2AckEventIDs(ack_ids);
+    try processV2ResponseBody(allocator, cfg, body);
+    v2_state.resetV2ProtocolFailures(2);
+}
+
+fn processV2ResponseBody(allocator: std.mem.Allocator, cfg: config.Config, body: []const u8) !void {
+    if (body.len == 0) return;
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidV2Response;
+    const object = parsed.value.object;
+    const jsonrpc = object.get("jsonrpc") orelse return error.InvalidV2Response;
+    if (jsonrpc != .string or !std.mem.eql(u8, jsonrpc.string, v2.Version)) return error.InvalidV2Response;
+    if (object.get("error")) |err_value| {
+        if (err_value != .object) return error.InvalidV2Response;
+        return error.InvalidV2Response;
+    }
+    if (object.get("result")) |result_value| {
+        if (result_value != .object) return error.InvalidV2EventResult;
+        const result = result_value.object;
+        if (result.get("events")) |events_value| {
+            if (events_value != .array) return error.InvalidV2EventResult;
+            for (events_value.array.items) |item| {
+                if (item != .object) continue;
+                const event = item.object;
+                const event_id = if (event.get("id")) |id_value| if (id_value == .string) id_value.string else "" else "";
+                const method = if (event.get("method")) |method_value| if (method_value == .string) method_value.string else "" else "";
+                const params = event.get("params");
+                if (processV2Event(allocator, null, cfg, method, params, event_id)) {
+                    try addV2AckEventID(allocator, event_id);
+                }
+            }
+        }
+    }
+    v2_state.resetV2ProtocolFailures(2);
+}
+
+fn processV2Event(allocator: std.mem.Allocator, conn: ?*ws_client.Client, cfg: config.Config, method: []const u8, params: ?std.json.Value, event_id: []const u8) bool {
+    if (method.len == 0) return false;
+    if (std.mem.eql(u8, method, v2.MethodAgentExec)) {
+        const object = expectV2Object(params) catch return false;
+        const task_id = dupJsonString(allocator, object, "task_id") catch return false;
+        const command = if (cfg.disable_web_ssh) "" else dupJsonString(allocator, object, "command") catch {
+            allocator.free(task_id);
+            return false;
+        };
+        const args = ExecTaskArgs{ .cfg = cfg, .protocol_version = 2, .task_id = task_id, .command = command };
+        if (event_id.len != 0 and !markV2EventSeen(event_id)) {
+            args.deinit(allocator);
+            return true;
+        }
+        queueExecTask(allocator, args) catch {
+            args.deinit(allocator);
+            forgetV2EventSeen(event_id);
+            return false;
+        };
+        return true;
+    }
+    if (std.mem.eql(u8, method, v2.MethodAgentPing)) {
+        const p = parseV2PingParams(allocator, params) catch return false;
+        if (event_id.len != 0 and !markV2EventSeen(event_id)) {
+            allocator.free(p.ping_type);
+            allocator.free(p.ping_target);
+            return true;
+        }
+        if (conn) |ws| ws.acquire();
+        const args = PingTaskArgs{
+            .conn = conn,
+            .cfg = cfg,
+            .protocol_version = 2,
+            .ping_task_id = p.ping_task_id,
+            .ping_type = p.ping_type,
+            .ping_target = p.ping_target,
+        };
+        const stack_size = if (conn == null) thread_stacks.http_worker_stack_size else thread_stacks.tls_worker_stack_size;
+        queuePingTask(allocator, args, stack_size) catch {
+            args.deinit(allocator);
+            forgetV2EventSeen(event_id);
+            return false;
+        };
+        return true;
+    }
+    if (std.mem.eql(u8, method, v2.MethodAgentTerminal)) {
+        const object = expectV2Object(params) catch return false;
+        const raw_id = borrowJsonString(object, "request_id");
+        if (!http.isSafeTerminalRequestId(raw_id)) {
+            if (event_id.len != 0) _ = markV2EventSeen(event_id);
+            return true;
+        }
+        if (event_id.len != 0 and !markV2EventSeen(event_id)) return true;
+        const request_id = allocator.dupe(u8, raw_id) catch {
+            forgetV2EventSeen(event_id);
+            return false;
+        };
+        const args = TerminalTaskArgs{ .cfg = cfg, .request_id = request_id };
+        queueTerminalTask(allocator, args) catch {
+            args.deinit(allocator);
+            forgetV2EventSeen(event_id);
+            return false;
+        };
+        return true;
+    }
+    if (std.mem.eql(u8, method, v2.MethodAgentMessage) or std.mem.eql(u8, method, v2.MethodAgentEvent)) {
+        if (event_id.len != 0) _ = markV2EventSeen(event_id);
+        return true;
+    }
+    return false;
+}
+
+fn borrowJsonString(object: std.json.ObjectMap, key: []const u8) []const u8 {
+    if (object.get(key)) |value| {
+        if (value == .string) return value.string;
+    }
+    return "";
+}
+
+fn parseV2PingParams(allocator: std.mem.Allocator, params: ?std.json.Value) !struct { ping_task_id: u64, ping_type: []const u8, ping_target: []const u8 } {
+    const object = try expectV2Object(params);
+    return .{
+        .ping_task_id = jsonInt(object, "ping_task_id"),
+        .ping_type = try dupJsonString(allocator, object, "ping_type"),
+        .ping_target = try dupJsonString(allocator, object, "ping_target"),
+    };
+}
+
+fn expectV2Object(params: ?std.json.Value) !std.json.ObjectMap {
+    const value = params orelse return error.InvalidV2EventResult;
+    if (value != .object) return error.InvalidV2EventResult;
+    return value.object;
+}
+
+fn dupJsonString(allocator: std.mem.Allocator, object: std.json.ObjectMap, key: []const u8) ![]const u8 {
+    if (object.get(key)) |value| {
+        if (value == .string) return allocator.dupe(u8, value.string);
+    }
+    return allocator.dupe(u8, "");
+}
+
+fn jsonInt(object: std.json.ObjectMap, key: []const u8) u64 {
+    if (object.get(key)) |value| {
+        return switch (value) {
+            .integer => |n| @intCast(n),
+            .string => |text| std.fmt.parseInt(u64, text, 10) catch 0,
+            else => 0,
+        };
+    }
+    return 0;
+}
+
+fn snapshotV2AckEventIDs(allocator: std.mem.Allocator) ![]const []const u8 {
+    v2_ack_mutex.lock();
+    defer v2_ack_mutex.unlock();
+    var out: std.ArrayList([]const u8) = .empty;
+    for (v2_ack_event_ids.items) |item| try out.append(allocator, item);
+    return out.toOwnedSlice(allocator);
+}
+
+fn clearV2AckEventIDs(sent: []const []const u8) void {
+    if (sent.len == 0) return;
+    v2_ack_mutex.lock();
+    defer v2_ack_mutex.unlock();
+    var removed: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (removed.items) |item| std.heap.page_allocator.free(item);
+        removed.deinit(std.heap.page_allocator);
+    }
+    var i: usize = 0;
+    while (i < v2_ack_event_ids.items.len) {
+        const current = v2_ack_event_ids.items[i];
+        var matched = false;
+        for (sent) |value| {
+            if (std.mem.eql(u8, current, value)) {
+                matched = true;
+                break;
+            }
+        }
+        if (matched) {
+            removed.append(std.heap.page_allocator, current) catch {};
+            _ = v2_ack_event_ids.orderedRemove(i);
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn addV2AckEventID(allocator: std.mem.Allocator, id: []const u8) !void {
+    _ = allocator;
+    if (id.len == 0) return;
+    v2_ack_mutex.lock();
+    defer v2_ack_mutex.unlock();
+    for (v2_ack_event_ids.items) |item| {
+        if (std.mem.eql(u8, item, id)) return;
+    }
+    try v2_ack_event_ids.append(std.heap.page_allocator, try std.heap.page_allocator.dupe(u8, id));
+}
+
+const max_v2_seen_event_ids: usize = 256;
+
+fn markV2EventSeen(id: []const u8) bool {
+    if (id.len == 0) return true;
+    v2_ack_mutex.lock();
+    defer v2_ack_mutex.unlock();
+    for (v2_seen_event_ids.items) |item| {
+        if (std.mem.eql(u8, item, id)) return false;
+    }
+    const dup = std.heap.page_allocator.dupe(u8, id) catch return true;
+    if (v2_seen_event_ids.items.len >= max_v2_seen_event_ids) {
+        std.heap.page_allocator.free(v2_seen_event_ids.orderedRemove(0));
+    }
+    v2_seen_event_ids.append(std.heap.page_allocator, dup) catch {
+        std.heap.page_allocator.free(dup);
+        return true;
+    };
+    return true;
+}
+
+fn forgetV2EventSeen(id: []const u8) void {
+    if (id.len == 0) return;
+    v2_ack_mutex.lock();
+    defer v2_ack_mutex.unlock();
+    for (v2_seen_event_ids.items, 0..) |item, index| {
+        if (!std.mem.eql(u8, item, id)) continue;
+        std.heap.page_allocator.free(v2_seen_event_ids.swapRemove(index));
+        return;
+    }
+}
+
+test "unadmitted v2 event can be retried without losing other dedup entries" {
+    resetV2ResponseTracking();
+    defer resetV2ResponseTracking();
+    try std.testing.expect(markV2EventSeen("accepted"));
+    try std.testing.expect(markV2EventSeen("retry"));
+    forgetV2EventSeen("retry");
+    try std.testing.expect(!markV2EventSeen("accepted"));
+    try std.testing.expect(markV2EventSeen("retry"));
+    try std.testing.expect(!markV2EventSeen("retry"));
+}
+
+test "v2 seen event id cache evicts oldest entries past capacity" {
+    resetV2ResponseTracking();
+    defer resetV2ResponseTracking();
+    var buf: [32]u8 = undefined;
+    var i: usize = 0;
+    while (i < max_v2_seen_event_ids) : (i += 1) {
+        const id = try std.fmt.bufPrint(&buf, "ev-{d}", .{i});
+        try std.testing.expect(markV2EventSeen(id));
+    }
+    try std.testing.expect(!markV2EventSeen("ev-0"));
+    try std.testing.expect(markV2EventSeen("ev-next"));
+    try std.testing.expect(!markV2EventSeen("ev-1"));
+    try std.testing.expect(!markV2EventSeen("ev-next"));
+    try std.testing.expect(markV2EventSeen("ev-0"));
+}
+
+fn resetV2ResponseTracking() void {
+    v2_ack_mutex.lock();
+    defer v2_ack_mutex.unlock();
+    for (v2_ack_event_ids.items) |item| std.heap.page_allocator.free(item);
+    v2_ack_event_ids.clearRetainingCapacity();
+    for (v2_seen_event_ids.items) |item| std.heap.page_allocator.free(item);
+    v2_seen_event_ids.clearRetainingCapacity();
+}

@@ -30,15 +30,50 @@ const builtin = @import("builtin");
 ///
 /// 反之，走 `std.c.*` 的调用返回的是有符号类型，`rc == -1` 成立，
 /// 继续用 `std.posix.errno` 即可。
-pub fn rawErrno(rc: usize) std.posix.E {
-    return std.os.linux.errno(rc);
-}
+pub const rawErrno = std.os.linux.errno;
 
 pub fn closeFd(fd: std.posix.fd_t) void {
     if (builtin.os.tag == .linux) {
         _ = std.os.linux.close(fd);
     } else {
         _ = std.c.close(fd);
+    }
+}
+
+pub fn pipe() ![2]std.posix.fd_t {
+    var fds: [2]i32 = undefined;
+    if (builtin.os.tag == .linux) {
+        const rc = std.os.linux.pipe2(&fds, .{ .CLOEXEC = true });
+        return switch (rawErrno(rc)) {
+            .SUCCESS => .{ fds[0], fds[1] },
+            .MFILE => error.ProcessFdQuotaExceeded,
+            .NFILE => error.SystemFdQuotaExceeded,
+            else => |err| std.posix.unexpectedErrno(err),
+        };
+    }
+    const rc = std.c.pipe(&fds);
+    switch (std.posix.errno(rc)) {
+        .SUCCESS => {},
+        .MFILE => return error.ProcessFdQuotaExceeded,
+        .NFILE => return error.SystemFdQuotaExceeded,
+        else => |err| return std.posix.unexpectedErrno(err),
+    }
+    errdefer {
+        closeFd(fds[0]);
+        closeFd(fds[1]);
+    }
+    for (fds) |fd| {
+        const frc = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC));
+        if (frc < 0) return std.posix.unexpectedErrno(std.posix.errno(frc));
+    }
+    return .{ fds[0], fds[1] };
+}
+
+pub fn killChild(pid: std.posix.pid_t) void {
+    if (builtin.os.tag == .linux) {
+        _ = std.os.linux.kill(pid, std.os.linux.SIG.KILL);
+    } else {
+        _ = std.c.kill(pid, std.c.SIG.KILL);
     }
 }
 
@@ -87,4 +122,106 @@ pub fn recvFrom(fd: std.posix.fd_t, buf: []u8) !usize {
         .SUCCESS => @intCast(rc),
         else => |err| std.posix.unexpectedErrno(err),
     };
+}
+
+pub fn fork() !std.posix.pid_t {
+    if (builtin.os.tag == .linux) {
+        const rc = std.os.linux.fork();
+        return switch (rawErrno(rc)) {
+            .SUCCESS => @intCast(rc),
+            else => |err| std.posix.unexpectedErrno(err),
+        };
+    }
+    const rc = std.c.fork();
+    return switch (std.posix.errno(rc)) {
+        .SUCCESS => @intCast(rc),
+        else => |err| std.posix.unexpectedErrno(err),
+    };
+}
+
+pub fn dup2(old_fd: std.posix.fd_t, new_fd: std.posix.fd_t) !void {
+    if (builtin.os.tag == .linux) {
+        const rc = std.os.linux.dup2(old_fd, new_fd);
+        return switch (rawErrno(rc)) {
+            .SUCCESS => {},
+            else => |err| std.posix.unexpectedErrno(err),
+        };
+    }
+    const rc = std.c.dup2(old_fd, new_fd);
+    return switch (std.posix.errno(rc)) {
+        .SUCCESS => {},
+        else => |err| std.posix.unexpectedErrno(err),
+    };
+}
+
+pub fn execveZ(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) !void {
+    if (builtin.os.tag == .linux) {
+        const rc = std.os.linux.execve(path, argv, envp);
+        return switch (rawErrno(rc)) {
+            .SUCCESS => unreachable,
+            else => |err| std.posix.unexpectedErrno(err),
+        };
+    }
+    const rc = std.c.execve(path, argv, envp);
+    return switch (std.posix.errno(rc)) {
+        .SUCCESS => unreachable,
+        else => |err| std.posix.unexpectedErrno(err),
+    };
+}
+
+pub const WaitPidResult = struct {
+    pid: std.posix.pid_t,
+    status: u32,
+};
+
+pub fn waitPid(pid: std.posix.pid_t, flags: u32) !WaitPidResult {
+    if (builtin.os.tag == .linux) {
+        var status: u32 = 0;
+        const rc = std.os.linux.waitpid(pid, &status, flags);
+        return switch (rawErrno(rc)) {
+            .SUCCESS => .{ .pid = @intCast(rc), .status = status },
+            else => |err| std.posix.unexpectedErrno(err),
+        };
+    }
+    var status: c_int = 0;
+    const rc = std.c.waitpid(pid, &status, @intCast(flags));
+    return switch (std.posix.errno(rc)) {
+        .SUCCESS => .{ .pid = @intCast(rc), .status = @intCast(status) },
+        else => |err| std.posix.unexpectedErrno(err),
+    };
+}
+
+pub fn setsid() !std.posix.pid_t {
+    if (builtin.os.tag == .linux) {
+        const rc = std.os.linux.setsid();
+        return switch (rawErrno(rc)) {
+            .SUCCESS => @intCast(rc),
+            else => |err| std.posix.unexpectedErrno(err),
+        };
+    }
+    const rc = std.c.setsid();
+    return switch (std.posix.errno(rc)) {
+        .SUCCESS => @intCast(rc),
+        else => |err| std.posix.unexpectedErrno(err),
+    };
+}
+
+pub fn writeFdOnce(fd: std.posix.fd_t, bytes: []const u8) !usize {
+    if (comptime builtin.os.tag == .linux and !builtin.link_libc) {
+        const rc = std.os.linux.write(@intCast(fd), bytes.ptr, bytes.len);
+        return switch (rawErrno(rc)) {
+            .SUCCESS => rc,
+            .INTR => error.Interrupted,
+            .AGAIN => error.WouldBlock,
+            else => error.WriteFailed,
+        };
+    }
+    const rc = std.c.write(@intCast(fd), bytes.ptr, bytes.len);
+    if (rc < 0) {
+        const err = @as(std.posix.E, @enumFromInt(std.c._errno().*));
+        if (err == .INTR) return error.Interrupted;
+        if (err == .AGAIN) return error.WouldBlock;
+        return error.WriteFailed;
+    }
+    return @intCast(rc);
 }

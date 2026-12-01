@@ -18,16 +18,16 @@ test "endpoint helpers trim slash and place token query" {
         try http.taskResultUrl(allocator, "https://panel.example/", "tok"),
     );
     try std.testing.expectEqualStrings(
-        "https://panel.example/api/clients/v2/rpc?token=tok",
-        try http.v2RpcUrl(allocator, "https://panel.example/", "tok"),
+        "https://xn--bcher-kva.example:8443/api/clients/v2/rpc?token=tok",
+        try http.v2RpcUrl(allocator, "https://bücher.example:8443/", "tok"),
     );
     try std.testing.expectEqualStrings(
         "https://panel.example/api/clients/register?name=host%20one",
         try http.registerUrl(allocator, "https://panel.example/", "host one"),
     );
     try std.testing.expectEqualStrings(
-        "https://panel.example/api/clients/register?name=a%2Fb%3Fc%3Dd",
-        try http.registerUrl(allocator, "https://panel.example/", "a/b?c=d"),
+        "https://xn--bcher-kva.example/api/clients/register?name=a%2Fb%3Fc%3Dd",
+        try http.registerUrl(allocator, "https://bücher.example/", "a/b?c=d"),
     );
 }
 
@@ -36,18 +36,143 @@ test "websocket helpers convert scheme" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    try std.testing.expectEqualStrings(
-        "wss://panel.example/api/clients/report?token=tok",
-        try http.reportWsUrl(allocator, "https://panel.example/", "tok"),
-    );
-    try std.testing.expectEqualStrings(
-        "wss://panel.example/api/clients/v2/rpc?token=tok",
-        try http.reportWsUrlForProtocol(allocator, "https://panel.example/", "tok", 2),
-    );
+    const cases = [_]struct { i32, []const u8 }{
+        .{ 1, "wss://panel.example/api/clients/report?token=tok" },
+        .{ 2, "wss://panel.example/api/clients/v2/rpc?token=tok" },
+    };
+    for (cases) |row| {
+        const url = try http.reportWsUrlForProtocol(allocator, "https://panel.example/", "tok", row[0]);
+        try std.testing.expectEqualStrings(row[1], url);
+    }
     try std.testing.expectEqualStrings(
         "wspanel.example/api/clients/report?token=tok",
         try http.reportWsUrl(allocator, "panel.example/", "tok"),
     );
+}
+
+test "terminal websocket IDs are restricted to unreserved ASCII" {
+    const allocator = std.testing.allocator;
+    const endpoint = "http://bücher.example/";
+    const expected_prefix = "ws://xn--bcher-kva.example/api/clients/terminal?token=tok&id=";
+    const cases = [_]struct { []const u8, bool }{
+        .{ "a", true },
+        .{ "a" ** 256, true },
+        .{ "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~", true },
+        .{ "", false },
+        .{ "a" ** 257, false },
+        .{ "a/b", false },
+        .{ "a\\b", false },
+        .{ "a?b", false },
+        .{ "a&b", false },
+        .{ "a#b", false },
+        .{ "a b", false },
+        .{ "a%b", false },
+        .{ "a\r\nb", false },
+    };
+    for (cases) |row| {
+        const id, const safe = row;
+        try std.testing.expectEqual(safe, http.isSafeTerminalRequestId(id));
+        const result = http.terminalWsUrl(allocator, endpoint, "tok", id);
+        if (safe) {
+            const url = try result;
+            defer allocator.free(url);
+            try std.testing.expect(std.mem.startsWith(u8, url, expected_prefix));
+            try std.testing.expectEqualStrings(id, url[expected_prefix.len..]);
+        } else {
+            try std.testing.expectError(error.InvalidTerminalRequestId, result);
+        }
+    }
+}
+
+test "process proxy lookup always bypasses loopback" {
+    for ([_][]const u8{ "localhost", "127.0.0.1", "::1" }) |host| {
+        const proxy = try http.processProxyUrl(std.testing.allocator, "https", host, 443);
+        defer if (proxy) |value| std.testing.allocator.free(value);
+        try std.testing.expectEqual(null, proxy);
+    }
+}
+
+test "maybeGzip preserves disabled payloads and round-trips enabled payloads" {
+    const allocator = std.testing.allocator;
+    const payload = "{\"method\":\"agent.test\"}";
+    for ([_]bool{ false, true }) |enabled| {
+        const encoded = try http.maybeGzip(allocator, payload, enabled);
+        defer allocator.free(encoded.body);
+        try std.testing.expectEqual(enabled, encoded.compressed);
+        if (enabled) {
+            try expectGzipPayload(payload, encoded.body);
+        } else {
+            try std.testing.expectEqualStrings(payload, encoded.body);
+        }
+    }
+}
+
+fn expectGzipPayload(expected: []const u8, encoded: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const flate = std.compress.flate;
+    var window: [flate.max_window_len]u8 = undefined;
+    var input = std.Io.Reader.fixed(encoded);
+    var gzip = flate.Decompress.init(&input, .gzip, &window);
+    const decoded = try gzip.reader.allocRemaining(allocator, .limited(expected.len + 1));
+    defer allocator.free(decoded);
+    try std.testing.expectEqualStrings(expected, decoded);
+}
+
+test "v2 RPC sends configured compression and Cloudflare headers" {
+    const allocator = std.testing.allocator;
+    const payload = "{\"method\":\"agent.test\"}";
+    const ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+    const rejected = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    var server = try local_http.Server.start(allocator, &.{ ok, rejected });
+    defer if (!server.joined) server.join() catch unreachable;
+    const endpoint = try server.url(allocator, "");
+    defer allocator.free(endpoint);
+    var cfg = config.Config{
+        .endpoint = endpoint,
+        .token = "tok",
+        .cf_access_client_id = "test-id",
+        .cf_access_client_secret = "test-only",
+        .max_retries = 0,
+    };
+
+    const body = try http.postV2Rpc(allocator, cfg, payload);
+    defer allocator.free(body);
+    cfg.disable_compression = true;
+    const rejected_result = http.postV2Rpc(allocator, cfg, payload);
+
+    var completed = try server.finish();
+    defer completed.deinit();
+    try std.testing.expectEqualStrings("{}", body);
+    try std.testing.expectError(error.HttpStatusNotOk, rejected_result);
+    try std.testing.expectEqual(2, completed.requests.len);
+    for (completed.requests) |request| {
+        try std.testing.expectEqualStrings(
+            "POST /api/clients/v2/rpc?token=tok HTTP/1.1",
+            request.requestLine(),
+        );
+        try std.testing.expectEqualStrings("test-id", request.header("CF-Access-Client-Id").?);
+        try std.testing.expectEqualStrings("test-only", request.header("CF-Access-Client-Secret").?);
+    }
+    const compressed, const plain = completed.requests[0..2].*;
+    try std.testing.expectEqualStrings("gzip", compressed.header("Content-Encoding").?);
+    try expectGzipPayload(payload, compressed.body);
+    try std.testing.expectEqual(null, plain.header("Content-Encoding"));
+    try std.testing.expectEqualStrings(payload, plain.body);
+}
+
+test "http rejects response headers larger than 64 KiB" {
+    const allocator = std.testing.allocator;
+    const response = "HTTP/1.1 200 OK\r\nX-Large: " ++ "a" ** (64 * 1024) ++
+        "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    var server = try local_http.Server.start(allocator, &.{response});
+    defer if (!server.joined) server.join() catch unreachable;
+    const url = try server.url(allocator, "/");
+    defer allocator.free(url);
+    try std.testing.expectError(
+        error.HttpResponseTooLarge,
+        http.getReadCfg(allocator, url, config.Config{ .max_retries = 0 }),
+    );
+    try server.join();
 }
 
 test "dashboard address family follows prefer ip version" {
@@ -336,4 +461,49 @@ test "http client rotates to next address after non-200 status" {
     const body = try http.requestReadViaAddressesForTest(std.testing.allocator, &addrs, "/", "127.0.0.1", 5_000);
     defer std.testing.allocator.free(body);
     try std.testing.expectEqualStrings("ok", body);
+}
+
+test "HTTP request target preserves encoded query without a fragment" {
+    const allocator = std.testing.allocator;
+    const uri = try std.Uri.parse("https://example.com?key=a%2Fb#section");
+    const path = try http.uriPathQuery(allocator, uri);
+    defer allocator.free(path);
+    try std.testing.expectEqualStrings("/?key=a%2Fb", path);
+}
+
+test "HTTP proxy bypass requires a domain boundary" {
+    const env: http.ProxyEnv = .{
+        .https_proxy = "http://proxy.example:8080",
+        .no_proxy = "example.com",
+    };
+    try std.testing.expect(http.proxyEnvForRequest("https", "api.example.com", 443, env) == null);
+    try std.testing.expectEqualStrings(env.https_proxy.?, http.proxyEnvForRequest("https", "notexample.com", 443, env).?);
+}
+
+test "HTTP streaming response rejects truncated chunk data" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "body", .{});
+    defer file.close(std.testing.io);
+    try std.testing.expectError(error.EndOfStream, http.writeResponseToFileSha256ForTest(
+        std.testing.allocator,
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhi",
+        file,
+    ));
+}
+
+test "single-address HTTP test hook releases rejected redirect responses" {
+    const allocator = std.testing.allocator;
+    var server = try local_http.Server.start(allocator, &.{
+        "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    });
+    defer server.join() catch {};
+    const addr = try net.parseIp("127.0.0.1", server.ctx.listener.socket.address.getPort());
+    try std.testing.expectError(error.HttpStatusNotOk, http.requestReadViaAddressesForTest(
+        allocator,
+        &.{addr},
+        "/",
+        "127.0.0.1",
+        5_000,
+    ));
 }

@@ -30,25 +30,102 @@ test "websocket url parser rejects invalid forms" {
     try std.testing.expectError(error.InvalidCharacter, ws_client.parseUrl("ws://panel.example:not-a-port/path"));
 }
 
-test "websocket masked writer handles extended payload in chunks" {
-    const payload = try std.testing.allocator.alloc(u8, 9000);
-    defer std.testing.allocator.free(payload);
-    for (payload, 0..) |*b, i| b.* = @intCast(i & 0xff);
+test "websocket masked writer handles length boundaries and chunked payloads" {
+    var payload: [9000]u8 = undefined;
+    for (&payload, 0..) |*byte, index| byte.* = @truncate(index);
 
-    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer out.deinit();
-    try ws_client.writeMaskedFrameForTest(&out.writer, 0x2, payload);
-    const frame = out.written();
+    const cases = [_]struct { len: usize, header: []const u8 }{
+        .{ .len = 0, .header = "\x82\x80" },
+        .{ .len = 125, .header = "\x82\xfd" },
+        .{ .len = 126, .header = "\x82\xfe\x00\x7e" },
+        .{ .len = payload.len, .header = "\x82\xfe\x23\x28" },
+    };
+    for (cases) |case| {
+        var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer out.deinit();
+        try ws_client.writeMaskedFrameForTest(&out.writer, 0x2, payload[0..case.len]);
+        const frame = out.written();
+        const payload_start = case.header.len + 4;
+        try std.testing.expectEqual(payload_start + case.len, frame.len);
+        try std.testing.expectEqualSlices(u8, case.header, frame[0..case.header.len]);
+        const mask = frame[case.header.len..payload_start];
+        for (payload[0..case.len], frame[payload_start..], 0..) |plain, masked, index| {
+            try std.testing.expectEqual(plain, masked ^ mask[index % mask.len]);
+        }
+    }
+}
 
-    try std.testing.expectEqual(@as(u8, 0x82), frame[0]);
-    try std.testing.expectEqual(@as(u8, 0x80 | 126), frame[1]);
-    const len = (@as(usize, frame[2]) << 8) | frame[3];
-    try std.testing.expectEqual(payload.len, len);
-    try std.testing.expect(frame[4] != 1 or frame[5] != 2 or frame[6] != 3 or frame[7] != 4);
-    try std.testing.expectEqual(payload.len + 8, frame.len);
+test "websocket reader decodes extended and masked frames and rejects truncation" {
+    const allocator = std.testing.allocator;
+    const client = try allocator.create(ws_client.Client);
+    client.* = .{};
+    defer client.close(allocator);
 
-    for (payload, 0..) |b, i| {
-        try std.testing.expectEqual(b, frame[8 + i] ^ frame[4 + (i & 3)]);
+    const cases = [_]struct {
+        bytes: []const u8,
+        payload: []const u8,
+        pooled: bool = true,
+    }{
+        .{ .bytes = "\x82\x7e\x00\x7e" ++ "a" ** 126, .payload = "a" ** 126 },
+        .{
+            .bytes = "\x82\x7f\x00\x00\x00\x00\x00\x00\x00\x7f" ++ "b" ** 127,
+            .payload = "b" ** 127,
+        },
+        .{
+            .bytes = "\x82\x7e\x10\x01" ++ "c" ** 4097,
+            .payload = "c" ** 4097,
+            .pooled = false,
+        },
+        .{ .bytes = "\x82\x85\x01\x02\x03\x04igohn", .payload = "hello" },
+    };
+    for (cases) |case| {
+        const header_len = case.bytes.len - case.payload.len;
+        for (0..header_len) |len| {
+            try std.testing.expectError(
+                error.EndOfStream,
+                ws_client.readFrameFromBytesForTest(client, allocator, case.bytes[0..len]),
+            );
+        }
+        try std.testing.expectError(
+            error.EndOfStream,
+            ws_client.readFrameFromBytesForTest(client, allocator, case.bytes[0 .. case.bytes.len - 1]),
+        );
+        const frame = try ws_client.readFrameFromBytesForTest(client, allocator, case.bytes);
+        defer frame.deinit(client, allocator);
+        try std.testing.expectEqual(@as(u8, 2), frame.opcode);
+        try std.testing.expectEqual(case.pooled, frame.pooled);
+        try std.testing.expectEqualSlices(u8, case.payload, frame.payload);
+    }
+}
+
+test "websocket client retains references until the final release" {
+    const allocator = std.testing.allocator;
+    const client = try allocator.create(ws_client.Client);
+    client.* = .{};
+    defer client.release(allocator);
+
+    {
+        client.acquire();
+        defer client.release(allocator);
+        try std.testing.expectEqual(@as(usize, 2), client.refs.load(.monotonic));
+    }
+    try std.testing.expectEqual(@as(usize, 1), client.refs.load(.monotonic));
+}
+
+test "websocket write stall uses the inclusive timeout across tick wrap" {
+    var client: ws_client.Client = .{};
+    const wrap = @as(i64, 1) << 32;
+    const cases = [_]struct { started: u32, now_ms: i64, stalled: bool }{
+        .{ .started = 0, .now_ms = 110, .stalled = false },
+        .{ .started = 101, .now_ms = 109, .stalled = false },
+        .{ .started = 101, .now_ms = 110, .stalled = true },
+        .{ .started = 101, .now_ms = 111, .stalled = true },
+        .{ .started = std.math.maxInt(u32) - 4, .now_ms = wrap + 3, .stalled = false },
+        .{ .started = std.math.maxInt(u32) - 4, .now_ms = wrap + 5, .stalled = true },
+    };
+    for (cases) |case| {
+        client.write_started_tick.store(case.started, .release);
+        try std.testing.expectEqual(case.stalled, client.writeStalled(case.now_ms, 10));
     }
 }
 
@@ -98,4 +175,18 @@ test "websocket reader rejects oversized frames" {
         error.WebSocketPayloadTooLarge,
         ws_client.readFrameFromBytesForTest(client, std.testing.allocator, &header),
     );
+}
+
+test "WebSocket handshake handles CRLF and rejects truncated or oversized lines" {
+    const allocator = std.testing.allocator;
+    const nonce = "dGhlIHNhbXBsZSBub25jZQ==";
+    const headers = "HTTP/1.1 101 Switching Protocols\r\n" ++
+        "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n";
+    try ws_client.readHandshakeForTest(allocator, headers ++ "\r\n", nonce);
+    try std.testing.expectError(error.EndOfStream, ws_client.readHandshakeForTest(allocator, headers, nonce));
+    try std.testing.expectError(error.LineTooLong, ws_client.readHandshakeForTest(
+        allocator,
+        headers ++ "X-Test: " ++ ("a" ** 1024) ++ "\r\n\r\n",
+        nonce,
+    ));
 }

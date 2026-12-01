@@ -165,3 +165,77 @@ test "ca bundle loader loads file and still scans dir with distinct CAs" {
     );
     try std.testing.expect(both.map.count() > file_only_count);
 }
+
+test "IP parsers preserve address bytes and reject invalid literals" {
+    const cases = [_]struct {
+        host: []const u8,
+        literal: []const u8,
+        expected: net.Address,
+    }{
+        .{
+            .host = "192.0.2.1",
+            .literal = "192.0.2.1:65535",
+            .expected = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 1 }, .port = 65535 } },
+        },
+        .{
+            .host = "2001:db8::1",
+            .literal = "[2001:db8::1]:443",
+            .expected = .{ .ip6 = .{
+                .bytes = [_]u8{ 0x20, 1, 0x0d, 0xb8 } ++ [_]u8{0} ** 11 ++ .{1},
+                .port = 443,
+            } },
+        },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.expected, try net.parseIp(case.host, case.expected.getPort()));
+        try std.testing.expectEqual(case.expected, try net.parseIpAndPort(case.literal));
+    }
+    for ([_][]const u8{ "192.0.2.256", "2001:db8::g" }) |text| {
+        try std.testing.expectError(error.ParseFailed, net.parseIp(text, 80));
+    }
+    const invalid_literals = [_]struct { text: []const u8, expected: anyerror }{
+        .{ .text = "192.0.2.1:65536", .expected = error.InvalidPort },
+        .{ .text = "[2001:db8::1]:https", .expected = error.InvalidPort },
+        .{ .text = "2001:db8::1:443", .expected = error.InvalidAddress },
+    };
+    for (invalid_literals) |case| {
+        try std.testing.expectError(case.expected, net.parseIpAndPort(case.text));
+    }
+}
+
+test "IP constructors and socket addresses round trip" {
+    const ipv4 = [_]u8{ 192, 0, 2, 1 };
+    const ipv6 = [_]u8{ 0xfe, 0x80 } ++ [_]u8{0} ** 13 ++ .{1};
+    const cases = [_]struct { address: net.Address, family: std.posix.sa_family_t, port: u16 }{
+        .{ .address = net.initIp4(ipv4, 0x1234), .family = std.posix.AF.INET, .port = 0x1234 },
+        .{ .address = net.initIp6(ipv6, 443, 0x12345, 7), .family = std.posix.AF.INET6, .port = 443 },
+    };
+    for (cases) |case| {
+        const address = case.address;
+        const socket_address = net.sockAddr(address);
+        try std.testing.expectEqual(case.family, net.family(address));
+        try std.testing.expectEqual(case.family, socket_address.ptr().family);
+        try std.testing.expectEqual(case.family == std.posix.AF.INET, net.isIpv4(address));
+        try std.testing.expectEqual(case.family == std.posix.AF.INET6, net.isIpv6(address));
+        try std.testing.expectEqual(case.port, net.getPort(address));
+
+        switch (address) {
+            .ip4 => |ip| {
+                const native: *const std.posix.sockaddr.in = @ptrCast(&socket_address.storage);
+                try std.testing.expectEqual(@sizeOf(std.posix.sockaddr.in), socket_address.len);
+                try std.testing.expectEqual(ipv4, ip.bytes);
+                try std.testing.expectEqual(ipv4, @as([4]u8, @bitCast(native.addr)));
+                try std.testing.expectEqual(case.port, std.mem.bigToNative(u16, native.port));
+            },
+            .ip6 => |ip| {
+                const native: *const std.posix.sockaddr.in6 = @ptrCast(&socket_address.storage);
+                try std.testing.expectEqual(@sizeOf(std.posix.sockaddr.in6), socket_address.len);
+                try std.testing.expectEqual(ipv6, ip.bytes);
+                try std.testing.expectEqual(ipv6, native.addr);
+                try std.testing.expectEqual(case.port, std.mem.bigToNative(u16, native.port));
+                try std.testing.expectEqual(@as(u32, 0x12345), native.flowinfo);
+                try std.testing.expectEqual(@as(u32, 7), native.scope_id);
+            },
+        }
+    }
+}

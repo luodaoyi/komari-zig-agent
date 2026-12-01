@@ -39,6 +39,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const zigpty_module = createZigptyModule(b, target, optimize, null);
+    const exe_zigpty_module = createZigptyModule(b, target, optimize, crash_trace_options);
 
     const exe_runtime = createExeModule(b, "src/runtime.zig", target, optimize, crash_trace_options);
     const exe_compat = createExeModule(b, "src/compat.zig", target, optimize, crash_trace_options);
@@ -52,11 +54,13 @@ pub fn build(b: *std.Build) void {
     });
     exe.root_module.addOptions("build_options", opts);
     exe.root_module.addImport("runtime", exe_runtime);
+    if (exe_zigpty_module) |mod| exe.root_module.addImport("zigpty", mod);
     addCompatImports(exe.root_module, exe_compat, exe_net);
     exe.root_module.addImport("debug", exe_debug);
     if (target.result.os.tag == .linux or target.result.os.tag == .freebsd or target.result.os.tag == .macos) {
         exe.root_module.linkSystemLibrary("c", .{});
     }
+    linkPtyUtilIfNeeded(exe.root_module, target);
     if (target.result.os.tag == .windows) {
         exe.root_module.linkSystemLibrary("advapi32", .{});
         exe.root_module.linkSystemLibrary("iphlpapi", .{});
@@ -96,8 +100,10 @@ pub fn build(b: *std.Build) void {
         "test/cpu_proc_test.zig",
         "test/task_test.zig",
         "test/ping_test.zig",
+        "test/windows_process_test.zig",
         "test/ip_extract_test.zig",
         "test/coverage_test.zig",
+        "src/terminal_test.zig",
         "test/ws_message_test.zig",
         "test/v2_state_test.zig",
         "test/ws_client_test.zig",
@@ -109,10 +115,10 @@ pub fn build(b: *std.Build) void {
         "test/update_test.zig",
     };
     for (test_paths) |test_path| {
-        addTest(b, test_step, test_path, target, optimize, opts, version_module, compat_module, net_module, debug_module, coverage, coverage_dir);
+        addTest(b, test_step, test_path, target, optimize, opts, version_module, compat_module, net_module, debug_module, zigpty_module, coverage, coverage_dir);
     }
-    addStandaloneV2Test(b, test_step, "basic_info_v2_test.zig", target, optimize, opts, compat_module, net_module, debug_module);
-    addStandaloneV2Test(b, test_step, "report_ws_v2_test.zig", target, optimize, opts, compat_module, net_module, debug_module);
+    addStandaloneV2Test(b, test_step, "basic_info_v2_test.zig", target, optimize, opts, compat_module, net_module, debug_module, zigpty_module);
+    addStandaloneV2Test(b, test_step, "report_ws_v2_test.zig", target, optimize, opts, compat_module, net_module, debug_module, zigpty_module);
 }
 
 const CrashTraceOptions = struct {
@@ -156,6 +162,7 @@ fn addTest(
     compat_module: *std.Build.Module,
     net_module: *std.Build.Module,
     debug_module: *std.Build.Module,
+    zigpty_module: ?*std.Build.Module,
     coverage: bool,
     coverage_dir: []const u8,
 ) void {
@@ -167,6 +174,7 @@ fn addTest(
         }),
     });
     tests.root_module.addOptions("build_options", opts);
+    if (zigpty_module) |mod| tests.root_module.addImport("zigpty", mod);
     addCompatImports(tests.root_module, compat_module, net_module);
     tests.root_module.addImport("debug", debug_module);
     // Match the shipped binaries, which always link libc. Without this the suite runs
@@ -176,6 +184,7 @@ fn addTest(
     if (target.result.os.tag != .windows) {
         tests.root_module.link_libc = true;
     }
+    linkPtyUtilIfNeeded(tests.root_module, target);
     const report_netstatic = b.createModule(.{
         .root_source_file = b.path("src/report/netstatic.zig"),
         .target = target,
@@ -370,6 +379,7 @@ fn addStandaloneV2Test(
     compat_module: *std.Build.Module,
     net_module: *std.Build.Module,
     debug_module: *std.Build.Module,
+    zigpty_module: ?*std.Build.Module,
 ) void {
     const tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -379,6 +389,7 @@ fn addStandaloneV2Test(
         }),
     });
     tests.root_module.addOptions("build_options", opts);
+    if (zigpty_module) |mod| tests.root_module.addImport("zigpty", mod);
     addCompatImports(tests.root_module, compat_module, net_module);
     tests.root_module.addImport("debug", debug_module);
     const idna_module = b.createModule(.{
@@ -401,6 +412,7 @@ fn addStandaloneV2Test(
     });
     addCompatImports(report_netstatic, compat_module, net_module);
     tests.root_module.addImport("report_netstatic", report_netstatic);
+    linkPtyUtilIfNeeded(tests.root_module, target);
     if (target.result.os.tag == .windows) {
         tests.root_module.linkSystemLibrary("advapi32", .{});
         tests.root_module.linkSystemLibrary("iphlpapi", .{});
@@ -408,6 +420,34 @@ fn addStandaloneV2Test(
 
     const run_tests = b.addRunArtifact(tests);
     test_step.dependOn(&run_tests.step);
+}
+
+fn linkPtyUtilIfNeeded(module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+    if ((target.result.os.tag == .linux and !target.result.abi.isMusl()) or
+        target.result.os.tag == .freebsd)
+    {
+        module.linkSystemLibrary("util", .{});
+    }
+}
+
+fn createZigptyModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    crash_trace_options: ?CrashTraceOptions,
+) ?*std.Build.Module {
+    if (target.result.os.tag != .linux and target.result.os.tag != .macos) return null;
+    const mod = if (crash_trace_options) |ct|
+        createExeModule(b, "src/third_party/zigpty/lib.zig", target, optimize, ct)
+    else
+        b.createModule(.{
+            .root_source_file = b.path("src/third_party/zigpty/lib.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+    mod.link_libc = true;
+    linkPtyUtilIfNeeded(mod, target);
+    return mod;
 }
 
 fn isCoverageTest(test_path: []const u8) bool {

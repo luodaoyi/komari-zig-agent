@@ -1,3 +1,5 @@
+//! WebSocket report loop, protocol negotiation, and HTTP fallback.
+
 const std = @import("std");
 const config = @import("../config.zig");
 const debug = @import("debug");
@@ -5,8 +7,6 @@ const http = @import("http.zig");
 const common = @import("../platform/common.zig");
 const provider = @import("../platform/provider.zig");
 const report = @import("../report/report.zig");
-const ping = @import("ping.zig");
-const task = @import("task.zig");
 const update = @import("../update.zig");
 const v2 = @import("v2.zig");
 const v2_state = @import("v2_state.zig");
@@ -14,7 +14,8 @@ const ws_client = @import("ws_client.zig");
 const compat = @import("compat");
 const timing = @import("report_timing.zig");
 const thread_stacks = @import("../thread_stacks.zig");
-/// Report websocket loop and server task dispatch.
+const report_v2 = @import("report_ws_v2.zig");
+
 pub const ws_message = @import("ws_message.zig");
 
 pub const ServerMessageKind = ws_message.ServerMessageKind;
@@ -23,9 +24,11 @@ pub const parseServerMessage = ws_message.parseServerMessage;
 
 const report_stack_buffer_size = 4096;
 
-var v2_ack_mutex: compat.Mutex = .{};
-var v2_ack_event_ids: std.ArrayList([]const u8) = .empty;
-var v2_seen_event_ids: std.ArrayList([]const u8) = .empty;
+pub const processV2ResponseBodyForTest = report_v2.processV2ResponseBodyForTest;
+pub const postV2PullOnceForTest = report_v2.postV2PullOnce;
+pub const postV2ReportPayloadForTest = report_v2.postReportPayload;
+pub const snapshotV2AckEventIDsForTest = report_v2.snapshotV2AckEventIDsForTest;
+pub const resetV2ResponseTrackingForTest = report_v2.resetV2ResponseTrackingForTest;
 
 fn snapshotOptions(cfg: config.Config) common.SnapshotOptions {
     return .{
@@ -42,36 +45,6 @@ fn snapshotOptions(cfg: config.Config) common.SnapshotOptions {
 
 pub fn runOnce(allocator: std.mem.Allocator, cfg: config.Config) ![]const u8 {
     return report.allocReportJson(allocator, try provider.snapshotWithOptions(snapshotOptions(cfg)));
-}
-
-pub fn processV2ResponseBodyForTest(allocator: std.mem.Allocator, cfg: config.Config, body: []const u8) !void {
-    return processV2ResponseBody(allocator, cfg, body);
-}
-
-pub fn postV2PullOnceForTest(allocator: std.mem.Allocator, cfg: config.Config) !void {
-    return postV2PullOnce(allocator, cfg);
-}
-
-pub fn postV2ReportPayloadForTest(allocator: std.mem.Allocator, cfg: config.Config, report_json: []const u8) !void {
-    const ack_ids = try snapshotV2AckEventIDs(allocator);
-    defer allocator.free(ack_ids);
-    const request_id = try std.fmt.allocPrint(allocator, "report-{d}", .{compat.nanoTimestamp()});
-    defer allocator.free(request_id);
-    const request = try v2.allocReportRequest(allocator, request_id, report_json, ack_ids);
-    defer allocator.free(request);
-    const body = try postV2Request(allocator, cfg, request);
-    defer allocator.free(body);
-    clearV2AckEventIDs(ack_ids);
-    try processV2ResponseBody(allocator, cfg, body);
-    v2_state.resetV2ProtocolFailures(2);
-}
-
-pub fn snapshotV2AckEventIDsForTest(allocator: std.mem.Allocator) ![]const []const u8 {
-    return snapshotV2AckEventIDs(allocator);
-}
-
-pub fn resetV2ResponseTrackingForTest() void {
-    resetV2ResponseTracking();
 }
 
 pub fn initRequestedProtocolVersionForTest(version: i32) void {
@@ -271,7 +244,7 @@ fn runPostFallback(allocator: std.mem.Allocator, cfg: config.Config, stop_reques
         }
         if (@as(u64, @intCast(@max(now_ms - last_pull_ms, 0))) >= pull_interval_ms) {
             last_pull_ms = now_ms;
-            postV2PullOnce(allocator, cfg) catch |err| {
+            report_v2.postV2PullOnce(allocator, cfg) catch |err| {
                 if (v2_state.noteV2AttemptResult(2, err).fallback) {
                     v2_state.setConnectionProtocolVersion(1);
                     return err;
@@ -336,395 +309,14 @@ fn readerLoop(allocator: std.mem.Allocator, conn: *ws_client.Client, cfg: config
             stdout.print("Bad ws message: {s}\n", .{@errorName(err)}) catch {};
             continue;
         };
-        handleServerMessage(allocator, conn, cfg, msg) catch |err| {
+        report_v2.handleServerMessage(allocator, conn, cfg, msg) catch |err| {
             stdout.print("WS task failed: {s}\n", .{@errorName(err)}) catch {};
         };
     }
 }
 
-fn handleServerMessage(allocator: std.mem.Allocator, conn: *ws_client.Client, cfg: config.Config, msg: ServerMessage) !void {
-    switch (msg.kind) {
-        .ping => {
-            const args = try PingTaskArgs.init(allocator, conn, cfg, v2_state.uploadProtocolVersion(), msg);
-            queuePingTask(allocator, args, thread_stacks.tls_worker_stack_size) catch |err| {
-                args.deinit(allocator);
-                if (err != error.PingBusy) return err;
-            };
-        },
-        .exec => queueExecRefusal(allocator, cfg, v2_state.uploadProtocolVersion(), msg.task_id) catch |err| switch (err) {
-            error.ExecRefusalBusy => {},
-            else => return err,
-        },
-        .terminal, .message, .event, .unknown => {},
-    }
-}
-
-const PingTaskArgs = struct {
-    conn: ?*ws_client.Client,
-    cfg: config.Config,
-    protocol_version: i32,
-    ping_task_id: u64,
-    ping_type: []const u8,
-    ping_target: []const u8,
-
-    fn init(allocator: std.mem.Allocator, conn: ?*ws_client.Client, cfg: config.Config, protocol_version: i32, msg: ServerMessage) !PingTaskArgs {
-        if (conn) |ws| ws.acquire();
-        errdefer if (conn) |ws| ws.release(allocator);
-        const ping_type = try allocator.dupe(u8, msg.ping_type);
-        errdefer allocator.free(ping_type);
-        const ping_target = try allocator.dupe(u8, msg.ping_target);
-        return .{
-            .conn = conn,
-            .cfg = cfg,
-            .protocol_version = protocol_version,
-            .ping_task_id = msg.ping_task_id,
-            .ping_type = ping_type,
-            .ping_target = ping_target,
-        };
-    }
-
-    fn deinit(self: PingTaskArgs, allocator: std.mem.Allocator) void {
-        allocator.free(self.ping_type);
-        allocator.free(self.ping_target);
-        if (self.conn) |conn| conn.release(allocator);
-    }
-};
-
-var ping_tasks_in_flight: std.atomic.Value(usize) = .init(0);
-const max_ping_tasks = 16;
-
-fn queuePingTask(allocator: std.mem.Allocator, args: PingTaskArgs, stack_size: usize) !void {
-    var count = ping_tasks_in_flight.load(.monotonic);
-    while (true) {
-        if (count >= max_ping_tasks) return error.PingBusy;
-        count = ping_tasks_in_flight.cmpxchgWeak(count, count + 1, .monotonic, .monotonic) orelse break;
-    }
-    errdefer _ = ping_tasks_in_flight.fetchSub(1, .monotonic);
-    const thread = try std.Thread.spawn(.{ .stack_size = stack_size }, runPingTask, .{ allocator, args });
-    thread.detach();
-}
-
-fn runPingTask(allocator: std.mem.Allocator, args: PingTaskArgs) void {
-    defer _ = ping_tasks_in_flight.fetchSub(1, .monotonic);
-    defer args.deinit(allocator);
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const scratch = arena.allocator();
-    const value = ping.measure(scratch, args.ping_type, args.ping_target, args.cfg.custom_dns);
-    const finished = task.utcNow(scratch) catch return;
-    const payload = if (args.protocol_version >= 2)
-        v2.allocPingResultNotification(scratch, args.ping_task_id, args.ping_type, value, finished) catch return
-    else
-        ping.allocPingResultJson(scratch, args.ping_task_id, args.ping_type, value, finished) catch return;
-    if (args.conn) |conn| {
-        conn.writeText(payload) catch {};
-        return;
-    }
-    if (args.protocol_version >= 2) {
-        postV2Payload(scratch, args.cfg, payload) catch {};
-    }
-}
-
-// A broken or hostile panel can send legacy tasks even without an advertised
-// capability. Bound the workers used to send compatibility receipts.
-var exec_refusals_in_flight: std.atomic.Value(usize) = .init(0);
-const max_exec_refusals = 4;
-
-fn queueExecRefusal(allocator: std.mem.Allocator, cfg: config.Config, version: i32, id: []const u8) !void {
-    if (id.len == 0) return;
-    var count = exec_refusals_in_flight.load(.monotonic);
-    while (true) {
-        if (count >= max_exec_refusals) return error.ExecRefusalBusy;
-        count = exec_refusals_in_flight.cmpxchgWeak(count, count + 1, .monotonic, .monotonic) orelse break;
-    }
-    errdefer _ = exec_refusals_in_flight.fetchSub(1, .monotonic);
-    const task_id = try allocator.dupe(u8, id);
-    errdefer allocator.free(task_id);
-    const thread = try std.Thread.spawn(.{ .stack_size = thread_stacks.http_worker_stack_size }, runExecRefusal, .{ allocator, cfg, version, task_id });
-    thread.detach();
-}
-
-fn runExecRefusal(allocator: std.mem.Allocator, cfg: config.Config, version: i32, task_id: []const u8) void {
-    defer _ = exec_refusals_in_flight.fetchSub(1, .monotonic);
-    defer allocator.free(task_id);
-    task.uploadExecRefusal(allocator, cfg, version, task_id) catch |err| {
-        var stdout_buf: [4096]u8 = undefined;
-        var stdout = compat.fileWriter(std.Io.File.stdout(), &stdout_buf);
-        defer stdout.flush() catch {};
-        stdout.print("Failed to upload disabled task result: {s}\n", .{@errorName(err)}) catch {};
-    };
-}
-
 fn postV2ReportOnce(allocator: std.mem.Allocator, cfg: config.Config) !void {
-    const snap = try provider.snapshotWithOptions(snapshotOptions(cfg));
-    const payload = try report.allocReportJson(allocator, snap);
+    const payload = try runOnce(allocator, cfg);
     defer allocator.free(payload);
-    const ack_ids = try snapshotV2AckEventIDs(allocator);
-    defer allocator.free(ack_ids);
-    const request_id = try std.fmt.allocPrint(allocator, "report-{d}", .{compat.nanoTimestamp()});
-    defer allocator.free(request_id);
-    const request = try v2.allocReportRequest(allocator, request_id, payload, ack_ids);
-    defer allocator.free(request);
-    const body = try postV2Request(allocator, cfg, request);
-    defer allocator.free(body);
-    clearV2AckEventIDs(ack_ids);
-    try processV2ResponseBody(allocator, cfg, body);
-    v2_state.resetV2ProtocolFailures(2);
-}
-
-fn postV2PullOnce(allocator: std.mem.Allocator, cfg: config.Config) !void {
-    const ack_ids = try snapshotV2AckEventIDs(allocator);
-    defer allocator.free(ack_ids);
-    const request_id = try std.fmt.allocPrint(allocator, "pull-{d}", .{compat.nanoTimestamp()});
-    defer allocator.free(request_id);
-    const request = try v2.allocPullRequest(allocator, request_id, .{
-        .capabilities = &.{ "ping", "message", "event" },
-        .ack_event_ids = ack_ids,
-    });
-    defer allocator.free(request);
-    const body = try postV2Request(allocator, cfg, request);
-    defer allocator.free(body);
-    clearV2AckEventIDs(ack_ids);
-    try processV2ResponseBody(allocator, cfg, body);
-    v2_state.resetV2ProtocolFailures(2);
-}
-
-fn postV2Payload(allocator: std.mem.Allocator, cfg: config.Config, payload: []const u8) !void {
-    const body = try http.maybeGzip(allocator, payload, !cfg.disable_compression);
-    defer allocator.free(body.body);
-    var headers = http.Headers{};
-    if (body.compressed) headers.content_encoding = "gzip";
-    const url = try http.v2RpcUrl(allocator, cfg.endpoint, cfg.token);
-    defer allocator.free(url);
-    _ = try http.postJsonReadAuthHeaders(allocator, url, body.body, cfg, "", headers);
-}
-
-fn postV2Request(allocator: std.mem.Allocator, cfg: config.Config, payload: []const u8) ![]u8 {
-    const body = try http.maybeGzip(allocator, payload, !cfg.disable_compression);
-    defer allocator.free(body.body);
-    var headers = http.Headers{};
-    if (body.compressed) headers.content_encoding = "gzip";
-    const url = try http.v2RpcUrl(allocator, cfg.endpoint, cfg.token);
-    defer allocator.free(url);
-    return http.postJsonReadAuthHeaders(allocator, url, body.body, cfg, "", headers);
-}
-
-fn processV2ResponseBody(allocator: std.mem.Allocator, cfg: config.Config, body: []const u8) !void {
-    if (body.len == 0) return;
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidV2Response;
-    const object = parsed.value.object;
-    const jsonrpc = object.get("jsonrpc") orelse return error.InvalidV2Response;
-    if (jsonrpc != .string or !std.mem.eql(u8, jsonrpc.string, v2.Version)) return error.InvalidV2Response;
-    if (object.get("error")) |err_value| {
-        if (err_value != .object) return error.InvalidV2Response;
-        return error.InvalidV2Response;
-    }
-    if (object.get("result")) |result_value| {
-        if (result_value != .object) return error.InvalidV2EventResult;
-        const result = result_value.object;
-        if (result.get("events")) |events_value| {
-            if (events_value != .array) return error.InvalidV2EventResult;
-            for (events_value.array.items) |item| {
-                if (item != .object) continue;
-                const event = item.object;
-                const event_id = if (event.get("id")) |id_value| if (id_value == .string) id_value.string else "" else "";
-                const method = if (event.get("method")) |method_value| if (method_value == .string) method_value.string else "" else "";
-                const params = event.get("params");
-                if (processV2Event(allocator, null, cfg, method, params, event_id)) {
-                    try addV2AckEventID(allocator, event_id);
-                }
-            }
-        }
-    }
-    v2_state.resetV2ProtocolFailures(2);
-}
-
-fn processV2Event(allocator: std.mem.Allocator, conn: ?*ws_client.Client, cfg: config.Config, method: []const u8, params: ?std.json.Value, event_id: []const u8) bool {
-    if (event_id.len != 0 and !markV2EventSeen(event_id)) return true;
-    if (method.len == 0) return false;
-    if (std.mem.eql(u8, method, v2.MethodAgentExec)) {
-        const object = expectV2Object(params) catch return false;
-        const value = object.get("task_id") orelse return false;
-        if (value != .string) return false;
-        queueExecRefusal(allocator, cfg, 2, value.string) catch {
-            // The panel may retry when the bounded receipt queue has room.
-            forgetV2EventSeen(event_id);
-            return false;
-        };
-        return true;
-    }
-    if (std.mem.eql(u8, method, v2.MethodAgentPing)) {
-        const p = parseV2PingParams(allocator, params) catch return false;
-        if (conn) |ws| ws.acquire();
-        const args = PingTaskArgs{
-            .conn = conn,
-            .cfg = cfg,
-            .protocol_version = 2,
-            .ping_task_id = p.ping_task_id,
-            .ping_type = p.ping_type,
-            .ping_target = p.ping_target,
-        };
-        const stack_size = if (conn == null) thread_stacks.http_worker_stack_size else thread_stacks.tls_worker_stack_size;
-        queuePingTask(allocator, args, stack_size) catch {
-            args.deinit(allocator);
-            forgetV2EventSeen(event_id);
-            return false;
-        };
-        return true;
-    }
-    // Consume old terminal events without opening a connection or a shell.
-    if (std.mem.eql(u8, method, v2.MethodAgentTerminal)) return true;
-    if (std.mem.eql(u8, method, v2.MethodAgentMessage) or std.mem.eql(u8, method, v2.MethodAgentEvent)) {
-        return true;
-    }
-    return false;
-}
-
-fn parseV2PingParams(allocator: std.mem.Allocator, params: ?std.json.Value) !struct { ping_task_id: u64, ping_type: []const u8, ping_target: []const u8 } {
-    const object = try expectV2Object(params);
-    return .{
-        .ping_task_id = jsonInt(object, "ping_task_id"),
-        .ping_type = try dupJsonString(allocator, object, "ping_type"),
-        .ping_target = try dupJsonString(allocator, object, "ping_target"),
-    };
-}
-
-fn expectV2Object(params: ?std.json.Value) !std.json.ObjectMap {
-    const value = params orelse return error.InvalidV2EventResult;
-    if (value != .object) return error.InvalidV2EventResult;
-    return value.object;
-}
-
-fn dupJsonString(allocator: std.mem.Allocator, object: std.json.ObjectMap, key: []const u8) ![]const u8 {
-    if (object.get(key)) |value| {
-        if (value == .string) return allocator.dupe(u8, value.string);
-    }
-    return allocator.dupe(u8, "");
-}
-
-fn jsonInt(object: std.json.ObjectMap, key: []const u8) u64 {
-    if (object.get(key)) |value| {
-        return switch (value) {
-            .integer => |n| @intCast(n),
-            .string => |text| std.fmt.parseInt(u64, text, 10) catch 0,
-            else => 0,
-        };
-    }
-    return 0;
-}
-
-fn snapshotV2AckEventIDs(allocator: std.mem.Allocator) ![]const []const u8 {
-    v2_ack_mutex.lock();
-    defer v2_ack_mutex.unlock();
-    var out: std.ArrayList([]const u8) = .empty;
-    for (v2_ack_event_ids.items) |item| try out.append(allocator, item);
-    return out.toOwnedSlice(allocator);
-}
-
-fn clearV2AckEventIDs(sent: []const []const u8) void {
-    if (sent.len == 0) return;
-    v2_ack_mutex.lock();
-    defer v2_ack_mutex.unlock();
-    var removed: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (removed.items) |item| std.heap.page_allocator.free(item);
-        removed.deinit(std.heap.page_allocator);
-    }
-    var i: usize = 0;
-    while (i < v2_ack_event_ids.items.len) {
-        const current = v2_ack_event_ids.items[i];
-        var matched = false;
-        for (sent) |value| {
-            if (std.mem.eql(u8, current, value)) {
-                matched = true;
-                break;
-            }
-        }
-        if (matched) {
-            removed.append(std.heap.page_allocator, current) catch {};
-            _ = v2_ack_event_ids.orderedRemove(i);
-            continue;
-        }
-        i += 1;
-    }
-}
-
-fn addV2AckEventID(allocator: std.mem.Allocator, id: []const u8) !void {
-    _ = allocator;
-    if (id.len == 0) return;
-    v2_ack_mutex.lock();
-    defer v2_ack_mutex.unlock();
-    for (v2_ack_event_ids.items) |item| {
-        if (std.mem.eql(u8, item, id)) return;
-    }
-    try v2_ack_event_ids.append(std.heap.page_allocator, try std.heap.page_allocator.dupe(u8, id));
-}
-
-const max_v2_seen_event_ids: usize = 256;
-
-fn markV2EventSeen(id: []const u8) bool {
-    if (id.len == 0) return true;
-    v2_ack_mutex.lock();
-    defer v2_ack_mutex.unlock();
-    for (v2_seen_event_ids.items) |item| {
-        if (std.mem.eql(u8, item, id)) return false;
-    }
-    const dup = std.heap.page_allocator.dupe(u8, id) catch return true;
-    if (v2_seen_event_ids.items.len >= max_v2_seen_event_ids) {
-        std.heap.page_allocator.free(v2_seen_event_ids.orderedRemove(0));
-    }
-    v2_seen_event_ids.append(std.heap.page_allocator, dup) catch {
-        std.heap.page_allocator.free(dup);
-        return true;
-    };
-    return true;
-}
-
-fn forgetV2EventSeen(id: []const u8) void {
-    if (id.len == 0) return;
-    v2_ack_mutex.lock();
-    defer v2_ack_mutex.unlock();
-    for (v2_seen_event_ids.items, 0..) |item, index| {
-        if (!std.mem.eql(u8, item, id)) continue;
-        std.heap.page_allocator.free(v2_seen_event_ids.swapRemove(index));
-        return;
-    }
-}
-
-test "unadmitted v2 event can be retried without losing other dedup entries" {
-    resetV2ResponseTracking();
-    defer resetV2ResponseTracking();
-    try std.testing.expect(markV2EventSeen("accepted"));
-    try std.testing.expect(markV2EventSeen("retry"));
-    forgetV2EventSeen("retry");
-    try std.testing.expect(!markV2EventSeen("accepted"));
-    try std.testing.expect(markV2EventSeen("retry"));
-    try std.testing.expect(!markV2EventSeen("retry"));
-}
-
-test "v2 seen event id cache evicts oldest entries past capacity" {
-    resetV2ResponseTracking();
-    defer resetV2ResponseTracking();
-    var buf: [32]u8 = undefined;
-    var i: usize = 0;
-    while (i < max_v2_seen_event_ids) : (i += 1) {
-        const id = try std.fmt.bufPrint(&buf, "ev-{d}", .{i});
-        try std.testing.expect(markV2EventSeen(id));
-    }
-    try std.testing.expect(!markV2EventSeen("ev-0"));
-    try std.testing.expect(markV2EventSeen("ev-next"));
-    try std.testing.expect(!markV2EventSeen("ev-1"));
-    try std.testing.expect(!markV2EventSeen("ev-next"));
-    try std.testing.expect(markV2EventSeen("ev-0"));
-}
-
-fn resetV2ResponseTracking() void {
-    v2_ack_mutex.lock();
-    defer v2_ack_mutex.unlock();
-    for (v2_ack_event_ids.items) |item| std.heap.page_allocator.free(item);
-    v2_ack_event_ids.clearRetainingCapacity();
-    for (v2_seen_event_ids.items) |item| std.heap.page_allocator.free(item);
-    v2_seen_event_ids.clearRetainingCapacity();
+    try report_v2.postReportPayload(allocator, cfg, payload);
 }

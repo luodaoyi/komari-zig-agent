@@ -6,9 +6,11 @@ const gpu = @import("gpu.zig");
 const compat = @import("compat");
 const report_netstatic = @import("report_netstatic");
 
+pub const normalizeArch = common.normalizeArch;
+
 var sample_mutex: compat.Mutex = .{};
-var previous_cpu: ?CpuTimes = null;
-var previous_network: ?NetworkSample = null;
+var previous_cpu: ?common.CpuTimes = null;
+var previous_network: ?common.NetworkSample = null;
 const unknown_cpu_physical_cores = std.math.maxInt(u32);
 var cached_cpu_physical_cores = std.atomic.Value(u32).init(unknown_cpu_physical_cores);
 
@@ -137,19 +139,6 @@ const IP_ADAPTER_ADDRESSES_LH = extern struct {
     Ipv6IfIndex: u32,
     ZoneIndices: [16]u32,
     FirstPrefix: ?*anyopaque,
-};
-
-const CpuTimes = struct {
-    idle: u64,
-    total: u64,
-};
-
-const NetworkSample = struct {
-    total_up: u64,
-    total_down: u64,
-    timestamp_ms: i64,
-    include_nics: []const u8,
-    exclude_nics: []const u8,
 };
 
 const InterfaceCounter = struct {
@@ -361,7 +350,7 @@ pub fn interfaceList(allocator: std.mem.Allocator, include_nics: []const u8, exc
 
     var out: std.ArrayList([]const u8) = .empty;
     for (counters) |counter| {
-        if (!shouldIncludeInterface(counter.name, include_nics, exclude_nics)) continue;
+        if (!common.shouldIncludeNetworkInterface(counter.name, include_nics, exclude_nics, .windows)) continue;
         try out.append(allocator, try allocator.dupe(u8, counter.name));
     }
     return out.toOwnedSlice(allocator);
@@ -373,16 +362,6 @@ pub fn localIpFromInterfaces(allocator: std.mem.Allocator, include_nics: []const
 
 pub fn canProbeIpv6(_: std.mem.Allocator, _: []const u8, _: []const u8) !bool {
     return true;
-}
-
-pub fn normalizeArch(arch: []const u8) []const u8 {
-    if (std.mem.eql(u8, arch, "x86_64")) return "amd64";
-    if (std.mem.eql(u8, arch, "aarch64")) return "arm64";
-    if (std.mem.eql(u8, arch, "x86")) return "386";
-    if (std.mem.eql(u8, arch, "i386")) return "386";
-    if (std.mem.eql(u8, arch, "arm")) return "arm";
-    if (std.mem.eql(u8, arch, "loongarch64")) return "loong64";
-    return arch;
 }
 
 fn cpuCoreCount() u32 {
@@ -467,12 +446,12 @@ fn cpuUsage() !f64 {
     sample_mutex.lock();
     defer sample_mutex.unlock();
 
-    const usage = if (previous_cpu) |previous| cpuUsagePercent(previous, current) else 0.001;
+    const usage = if (previous_cpu) |previous| common.cpuUsagePercent(previous, current) else 0.001;
     previous_cpu = current;
     return if (usage <= 0.001) 0.001 else usage;
 }
 
-fn systemCpuTimes() !CpuTimes {
+fn systemCpuTimes() !common.CpuTimes {
     var idle: FILETIME = undefined;
     var kernel: FILETIME = undefined;
     var user: FILETIME = undefined;
@@ -484,14 +463,6 @@ fn systemCpuTimes() !CpuTimes {
         .idle = idle_value,
         .total = kernel_value + user_value,
     };
-}
-
-fn cpuUsagePercent(previous: CpuTimes, current: CpuTimes) f64 {
-    if (current.total <= previous.total or current.idle < previous.idle) return 0.001;
-    const total_delta = current.total - previous.total;
-    const idle_delta = current.idle - previous.idle;
-    if (total_delta == 0 or total_delta < idle_delta) return 0.001;
-    return (@as(f64, @floatFromInt(total_delta - idle_delta)) / @as(f64, @floatFromInt(total_delta))) * 100.0;
 }
 
 fn fileTimeToU64(value: FILETIME) u64 {
@@ -580,7 +551,7 @@ fn networkInfo(options: common.SnapshotOptions) !common.NetworkInfo {
 
     var current = common.NetworkInfo{};
     for (counters) |counter| {
-        if (!shouldIncludeInterface(counter.name, options.include_nics, options.exclude_nics)) continue;
+        if (!common.shouldIncludeNetworkInterface(counter.name, options.include_nics, options.exclude_nics, .windows)) continue;
         current.totalUp += counter.out_octets;
         current.totalDown += counter.in_octets;
     }
@@ -590,10 +561,10 @@ fn networkInfo(options: common.SnapshotOptions) !common.NetworkInfo {
     defer sample_mutex.unlock();
 
     if (previous_network) |previous| {
-        if (networkSampleMatches(previous, options)) {
+        if (common.networkSampleMatches(previous, options)) {
             const elapsed_ms: u64 = @intCast(@max(now_ms - previous.timestamp_ms, 0));
-            current.up = perSecond(current.totalUp, previous.total_up, elapsed_ms);
-            current.down = perSecond(current.totalDown, previous.total_down, elapsed_ms);
+            current.up = common.perSecond(current.totalUp, previous.total_up, elapsed_ms);
+            current.down = common.perSecond(current.totalDown, previous.total_down, elapsed_ms);
         }
     }
     previous_network = .{
@@ -610,16 +581,6 @@ fn networkInfo(options: common.SnapshotOptions) !common.NetworkInfo {
         current.totalDown = totals.down;
     }
     return current;
-}
-
-fn networkSampleMatches(sample: NetworkSample, options: common.SnapshotOptions) bool {
-    return std.mem.eql(u8, sample.include_nics, options.include_nics) and
-        std.mem.eql(u8, sample.exclude_nics, options.exclude_nics);
-}
-
-fn perSecond(current: u64, previous: u64, elapsed_ms: u64) u64 {
-    if (elapsed_ms == 0 or current < previous) return 0;
-    return ((current - previous) * 1000) / elapsed_ms;
 }
 
 fn collectInterfaceCounters(allocator: std.mem.Allocator) ![]InterfaceCounter {
@@ -653,15 +614,11 @@ fn collectInterfaceCounters(allocator: std.mem.Allocator) ![]InterfaceCounter {
 }
 
 fn interfaceName(allocator: std.mem.Allocator, row: MIB_IF_ROW2) ![]const u8 {
-    const alias_end = utf16BufLen(&row.Alias);
+    const alias_end = compat.utf16BufLen(&row.Alias);
     if (alias_end != 0) return std.unicode.utf16LeToUtf8Alloc(allocator, row.Alias[0..alias_end]);
-    const desc_end = utf16BufLen(&row.Description);
+    const desc_end = compat.utf16BufLen(&row.Description);
     if (desc_end != 0) return std.unicode.utf16LeToUtf8Alloc(allocator, row.Description[0..desc_end]);
     return allocator.dupe(u8, "");
-}
-
-fn utf16BufLen(buf: []const u16) usize {
-    return std.mem.indexOfScalar(u16, buf, 0) orelse buf.len;
 }
 
 fn isLoopbackInterface(row: MIB_IF_ROW2, name: []const u8) bool {
@@ -863,7 +820,7 @@ fn detectLocalIpFromInterfaces(allocator: std.mem.Allocator, include_nics: []con
     while (adapter) |current| : (adapter = current.Next) {
         const nic_name = adapterFriendlyName(allocator, current) catch continue;
         defer allocator.free(nic_name);
-        if (!shouldIncludeInterface(nic_name, include_nics, exclude_nics)) continue;
+        if (!common.shouldIncludeNetworkInterface(nic_name, include_nics, exclude_nics, .windows)) continue;
 
         var unicast = current.FirstUnicastAddress;
         while (unicast) |entry| : (unicast = entry.Next) {
@@ -938,34 +895,6 @@ fn detectHostLocalIp(allocator: std.mem.Allocator) !common.LocalIpInfo {
         }
     }
     return .{ .ipv4 = ipv4, .ipv6 = ipv6 };
-}
-
-fn shouldIncludeInterface(name: []const u8, include_nics: []const u8, exclude_nics: []const u8) bool {
-    const excluded_prefixes = [_][]const u8{ "br", "cni", "docker", "podman", "flannel", "lo", "veth", "virbr", "vmbr", "tap", "fwbr", "fwpr" };
-    for (&excluded_prefixes) |prefix| {
-        if (std.ascii.startsWithIgnoreCase(name, prefix)) return false;
-    }
-    if (std.ascii.indexOfIgnoreCase(name, "loopback") != null) return false;
-    if (include_nics.len != 0) return csvMatches(include_nics, name);
-    if (exclude_nics.len != 0 and csvMatches(exclude_nics, name)) return false;
-    return true;
-}
-
-fn csvMatches(csv: []const u8, needle: []const u8) bool {
-    var it = std.mem.splitAny(u8, csv, ",;");
-    while (it.next()) |part| {
-        const trimmed = std.mem.trim(u8, part, " \t");
-        if (trimmed.len == 0) continue;
-        if (std.mem.eql(u8, trimmed, needle)) return true;
-        if (globMatch(trimmed, needle)) return true;
-    }
-    return false;
-}
-
-fn globMatch(pattern: []const u8, value: []const u8) bool {
-    if (std.mem.eql(u8, pattern, "*")) return true;
-    const star = std.mem.indexOfScalar(u8, pattern, '*') orelse return std.mem.eql(u8, pattern, value);
-    return std.mem.startsWith(u8, value, pattern[0..star]) and std.mem.endsWith(u8, value, pattern[star + 1 ..]);
 }
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {

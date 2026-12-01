@@ -67,24 +67,46 @@ pub const readLinkAbsolute = fs.readLinkAbsolute;
 pub const FileWriter = fs.FileWriter;
 pub const fileWriter = fs.fileWriter;
 pub const readAll = fs.readAll;
+pub const readSmallFile = fs.readSmallFile;
 
 /// Decode errno from a raw `std.os.linux.*` syscall return value.
 /// `std.posix.errno` always reports `.SUCCESS` for those, because its `rc == -1`
 /// test can never hold for a `usize`. See `compat/posix.zig` for the full story.
 pub const rawErrno = posix.rawErrno;
 pub const closeFd = posix.closeFd;
+pub const writeFdOnce = posix.writeFdOnce;
+pub const pipe = posix.pipe;
 pub const socket = posix.socket;
 pub const sendTo = posix.sendTo;
 pub const recvFrom = posix.recvFrom;
+pub const fork = posix.fork;
+pub const dup2 = posix.dup2;
+pub const execveZ = posix.execveZ;
+pub const WaitPidResult = posix.WaitPidResult;
+pub const waitPid = posix.waitPid;
+pub const setsid = posix.setsid;
+pub const killChild = posix.killChild;
 
 pub const RunOutputResult = process.RunOutputResult;
+pub const WindowsProcessHandles = process.WindowsProcessHandles;
+pub const WindowsPipedChild = process.WindowsPipedChild;
 pub const runOutputIgnoreStderr = process.runOutputIgnoreStderr;
 pub const runOutputWindows = process.runOutputWindows;
+pub const spawnWindowsPiped = process.spawnWindowsPiped;
+pub const waitWindowsProcess = process.waitWindowsProcess;
+pub const terminateWindowsProcess = process.terminateWindowsProcess;
+pub const closeWindowsProcessHandles = process.closeWindowsProcessHandles;
 pub const runIgnoreOutput = process.runIgnoreOutput;
 
 pub const sleep = time.sleep;
 pub const unixTimestamp = time.unixTimestamp;
 pub const milliTimestamp = time.milliTimestamp;
 pub const nanoTimestamp = time.nanoTimestamp;
+pub const CivilDate = time.CivilDate;
+pub const civilFromTimestamp = time.civilFromTimestamp;
 
 pub const appendPrint = format.appendPrint;
+pub const NicListSyntax = format.NicListSyntax;
+pub const csvMatches = format.csvMatches;
+pub const globMatch = format.globMatch;
+pub const utf16BufLen = format.utf16BufLen;

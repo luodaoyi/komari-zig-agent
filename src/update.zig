@@ -6,6 +6,8 @@ const version = @import("version.zig");
 const compat = @import("compat");
 const thread_stacks = @import("thread_stacks.zig");
 
+const max_state_bytes = 64 * 1024;
+
 /// Self-update flow with release lookup, checksum validation, and rollback.
 pub const repo = version.repo;
 pub const default_github_proxies = [_][]const u8{
@@ -116,7 +118,7 @@ pub fn recoverPendingUpdate(allocator: std.mem.Allocator) !void {
     const state_path = try pendingStatePath(allocator, exe);
     defer allocator.free(state_path);
 
-    const state_body = readSmallFile(allocator, state_path) catch |err| switch (err) {
+    const state_body = compat.readFileAlloc(allocator, state_path, max_state_bytes) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
@@ -181,7 +183,7 @@ pub fn confirmPendingUpdate(allocator: std.mem.Allocator) !bool {
     defer allocator.free(exe);
     const state_path = try pendingStatePath(allocator, exe);
     defer allocator.free(state_path);
-    const state_body = readSmallFile(allocator, state_path) catch |err| switch (err) {
+    const state_body = compat.readFileAlloc(allocator, state_path, max_state_bytes) catch |err| switch (err) {
         error.FileNotFound => return true,
         else => return err,
     };
@@ -304,7 +306,7 @@ fn downloadAndReplace(
         logUpdateStageError("preflight", err);
         if (preflightErrorIsFatal(err)) return err;
     };
-    try copyFileAbsolute(exe, backup);
+    try compat.copyFileAbsolute(exe, backup, compat.executable_file_permissions);
     errdefer deleteFileIgnoreMissing(backup);
     try writePendingStateFile(allocator, state_path, .{
         .previous_version = version.current,
@@ -621,14 +623,6 @@ fn writePendingStateFile(allocator: std.mem.Allocator, path: []const u8, state: 
     var file = try compat.createFileAbsolute(path, .{ .truncate = true, .permissions = compat.private_file_permissions });
     defer file.close(std.Options.debug_io);
     try file.writeStreamingAll(std.Options.debug_io, body);
-}
-
-fn readSmallFile(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
-    return compat.readFileAlloc(allocator, path, 64 * 1024);
-}
-
-fn copyFileAbsolute(src: []const u8, dst: []const u8) !void {
-    try compat.copyFileAbsolute(src, dst, compat.executable_file_permissions);
 }
 
 fn runBinaryPreflight(allocator: std.mem.Allocator, path: []const u8) !void {
