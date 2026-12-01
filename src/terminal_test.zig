@@ -69,3 +69,12 @@ test "terminal disabled message instructs explicit opt-in" {
     try std.testing.expect(std.mem.indexOf(u8, msg, "disabled") != null);
     try std.testing.expect(std.mem.indexOf(u8, msg, "--enable-web-ssh") != null);
 }
+
+test "terminal treats out-of-range resize dimensions independently" {
+    const allocator = std.testing.allocator;
+    const input = terminal.parseInput(allocator, "{\"type\":\"resize\",\"cols\":65536,\"rows\":65535}");
+    defer input.deinit(allocator);
+    try std.testing.expectEqual(.resize, std.meta.activeTag(input));
+    try std.testing.expectEqual(@as(u16, 0), input.resize.cols);
+    try std.testing.expectEqual(@as(u16, 65535), input.resize.rows);
+}

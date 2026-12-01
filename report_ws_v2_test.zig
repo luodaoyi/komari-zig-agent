@@ -266,7 +266,6 @@ fn expectArrayValue(object: std.json.ObjectMap, key: []const u8) !std.json.Array
     return value.array;
 }
 
-
 test "sticky v1 is set only after successful v1 fallback connect" {
     report_ws.initRequestedProtocolVersionForTest(2);
     report_ws.resetConnectionProtocolVersionForTest();
@@ -280,4 +279,19 @@ test "sticky v1 is set only after successful v1 fallback connect" {
 
     report_ws.prepareReconnectCycleForTest();
     try std.testing.expectEqual(@as(i32, 2), report_ws.uploadProtocolVersionForTest());
+}
+
+test "v2 response acknowledges duplicate IDs once and ignores empty IDs" {
+    report_ws.resetV2ResponseTrackingForTest();
+    defer report_ws.resetV2ResponseTrackingForTest();
+    const body =
+        \\{"jsonrpc":"2.0","result":{"events":[
+        \\  {"id":"same","method":"agent.message"},
+        \\  {"id":"same","method":"agent.event"},
+        \\  {"id":"","method":"agent.event"},
+        \\  {"id":"unknown","method":"agent.unknown"}
+        \\]}}
+    ;
+    try report_ws.processV2ResponseBodyForTest(std.testing.allocator, .{}, body);
+    try expectV2Acks(&.{"same"});
 }

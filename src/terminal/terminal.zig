@@ -1,3 +1,5 @@
+//! Web terminal session setup and PTY/process I/O.
+
 const std = @import("std");
 const http = @import("../protocol/http.zig");
 const ws_client = @import("../protocol/ws_client.zig");
@@ -5,6 +7,11 @@ const builtin = @import("builtin");
 const compat = @import("compat");
 const thread_stacks = @import("../thread_stacks.zig");
 const zigpty = if (builtin.os.tag == .linux or builtin.os.tag == .macos) @import("zigpty") else struct {};
+const protocol = @import("protocol.zig");
+
+pub const Input = protocol.Input;
+pub const parseInput = protocol.parseInput;
+pub const isCloseInput = protocol.isCloseInput;
 
 pub const posix_motd_shell = "/bin/sh";
 pub const posix_motd_command =
@@ -14,72 +21,6 @@ pub const posix_motd_command =
 
 extern "c" fn openpty(amaster: *c_int, aslave: *c_int, name: ?[*]u8, termp: ?*const anyopaque, winp: ?*const std.posix.winsize) c_int;
 extern "c" fn ioctl(fd: std.posix.fd_t, request: c_ulong, ...) c_int;
-
-/// Web terminal session bridge between PTY/process IO and websocket frames.
-pub const Input = union(enum) {
-    input: []const u8,
-    resize: struct { cols: u16, rows: u16 },
-    raw: []const u8,
-    heartbeat: []const u8,
-    ready: void,
-    abort: void,
-    terminate: void,
-    ignored: void,
-
-    pub fn deinit(self: Input, allocator: std.mem.Allocator) void {
-        switch (self) {
-            .input, .heartbeat => |bytes| allocator.free(bytes),
-            .resize, .raw, .ready, .abort, .terminate, .ignored => {},
-        }
-    }
-};
-
-pub fn parseInput(allocator: std.mem.Allocator, bytes: []const u8) Input {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return .{ .raw = bytes };
-    defer parsed.deinit();
-    if (parsed.value != .object) return .{ .raw = bytes };
-    const obj = parsed.value.object;
-    const typ = obj.get("type") orelse return .{ .ignored = {} };
-    if (typ != .string) return .{ .ignored = {} };
-    if (std.mem.eql(u8, typ.string, "ready")) return .{ .ready = {} };
-    if (std.mem.eql(u8, typ.string, "abort")) return .{ .abort = {} };
-    if (std.mem.eql(u8, typ.string, "terminate") or std.mem.eql(u8, typ.string, "close")) return .{ .terminate = {} };
-    if (std.mem.eql(u8, typ.string, "heartbeat")) {
-        if (obj.get("id")) |id| if (id == .string and id.string.len != 0)
-            return .{ .heartbeat = allocator.dupe(u8, id.string) catch return .{ .ignored = {} } };
-        return .{ .ready = {} };
-    }
-    if (std.mem.eql(u8, typ.string, "input")) {
-        if (obj.get("input")) |v| if (v == .string) return .{ .input = allocator.dupe(u8, v.string) catch return .{ .raw = bytes } };
-    }
-    if (std.mem.eql(u8, typ.string, "resize")) {
-        const cols = dimension(obj.get("cols"));
-        const rows = dimension(obj.get("rows"));
-        return .{ .resize = .{ .cols = cols, .rows = rows } };
-    }
-    return .{ .ignored = {} };
-}
-
-fn dimension(value: ?std.json.Value) u16 {
-    const v = value orelse return 0;
-    return if (v == .integer) std.math.cast(u16, v.integer) orelse 0 else 0;
-}
-
-pub fn isCloseInput(input: Input) bool {
-    return switch (input) {
-        .input => |bytes| isCloseBytes(bytes),
-        .raw => |bytes| isCloseBytes(bytes),
-        .terminate => true,
-        .resize, .heartbeat, .ready, .abort, .ignored => false,
-    };
-}
-
-fn isCloseBytes(bytes: []const u8) bool {
-    const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
-    return std.mem.eql(u8, trimmed, "exit") or
-        std.mem.eql(u8, trimmed, "logout") or
-        std.mem.eql(u8, bytes, "\x04");
-}
 
 pub fn startDisabledMessage() []const u8 {
     return "\n\nWeb SSH is disabled by default. Enable it explicitly with --enable-web-ssh.";
@@ -94,7 +35,6 @@ const poll_ms: u64 = 100;
 const connect_ms: i64 = 10_000;
 const write_wait_ms: i64 = 10_000;
 const input_wait_ms: i64 = 5_000;
-const terminate_message = "{\"type\":\"terminate\"}";
 
 var requests_mutex: compat.Mutex = .{};
 var requests: std.StringHashMapUnmanaged(void) = .empty;
@@ -167,7 +107,7 @@ pub fn startSession(allocator: std.mem.Allocator, cfg: anytype, request_id: []co
                 const message = try std.fmt.allocPrint(allocator, "Error: {s}\r\n", .{@errorName(err)});
                 defer allocator.free(message);
                 ws.writeText(message) catch {};
-                ws.writeText(terminate_message) catch {};
+                ws.writeText(protocol.terminate_message) catch {};
                 return err;
             };
             try setInputNonblocking(shell.?.input.handle);
@@ -298,7 +238,7 @@ fn serveConnection(allocator: std.mem.Allocator, ws: *ws_client.Client, state: *
         switch (frame.opcode) {
             // Old dashboards end a session with a normal WebSocket close.
             // New dashboards send JSON terminate; abnormal transport loss can recover.
-            0x8 => return !isNormalWsClose(frame.payload),
+            0x8 => return !protocol.isNormalWsClose(frame.payload),
             0x9 => ws.writeFrame(0xA, frame.payload) catch return true,
             0xA => {},
             0x2 => {
@@ -324,7 +264,7 @@ fn serveConnection(allocator: std.mem.Allocator, ws: *ws_client.Client, state: *
                     .input, .raw => |bytes| {
                         if (!state.markActive()) break;
                         if (isCloseInput(input)) {
-                            ws.writeText(terminate_message) catch {};
+                            ws.writeText(protocol.terminate_message) catch {};
                             return false;
                         }
                         writeInputBounded(shell.input.handle, bytes, ws) catch |err| {
@@ -342,12 +282,8 @@ fn serveConnection(allocator: std.mem.Allocator, ws: *ws_client.Client, state: *
             else => {},
         }
     }
-    if (!state.finished.load(.acquire)) ws.writeText(terminate_message) catch {};
+    if (!state.finished.load(.acquire)) ws.writeText(protocol.terminate_message) catch {};
     return false;
-}
-
-fn isNormalWsClose(payload: []const u8) bool {
-    return payload.len == 0 or (payload.len >= 2 and std.mem.readInt(u16, payload[0..2], .big) == 1000);
 }
 
 fn startLegacySession(allocator: std.mem.Allocator, cfg: anytype, request_id: []const u8) !void {
@@ -716,7 +652,7 @@ fn pumpOutput(allocator: std.mem.Allocator, from: std.Io.File, state: *SessionSt
     if (!state.finished.swap(true, .acq_rel)) {
         if (state.socket()) |ws| {
             defer ws.release(allocator);
-            ws.writeText(terminate_message) catch {};
+            ws.writeText(protocol.terminate_message) catch {};
             ws.shutdown();
         }
     }
@@ -839,12 +775,6 @@ test "terminal recovery lease only resets on browser activity" {
     try std.testing.expect(!state.markActiveAt(304_000));
     try std.testing.expect(state.expire(304_000));
     try std.testing.expect(!state.markActiveAt(304_001));
-}
-
-test "normal legacy websocket closure is final" {
-    try std.testing.expect(isNormalWsClose(&.{}));
-    try std.testing.expect(isNormalWsClose(&.{ 0x03, 0xe8 }));
-    try std.testing.expect(!isNormalWsClose(&.{ 0x03, 0xe9 }));
 }
 
 fn readUnixFd(fd: std.posix.fd_t, buf: []u8) !usize {
