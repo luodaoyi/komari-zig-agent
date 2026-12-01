@@ -125,3 +125,7 @@ test "http ping target validation rejects header injection and non-http schemes"
     try ping.validateHttpPingTargetForTest(std.testing.allocator, "https://example.com:8443/health?ok=1");
     try ping.validateHttpPingTargetForTest(std.testing.allocator, "example.com/status");
 }
+
+test "HTTP ping target accepts an encoded query without a path" {
+    try ping.validateHttpPingTargetForTest(std.testing.allocator, "https://[2001:db8::1]?key=a%2Fb");
+}

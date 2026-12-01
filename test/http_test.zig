@@ -462,3 +462,48 @@ test "http client rotates to next address after non-200 status" {
     defer std.testing.allocator.free(body);
     try std.testing.expectEqualStrings("ok", body);
 }
+
+test "HTTP request target preserves encoded query without a fragment" {
+    const allocator = std.testing.allocator;
+    const uri = try std.Uri.parse("https://example.com?key=a%2Fb#section");
+    const path = try http.uriPathQuery(allocator, uri);
+    defer allocator.free(path);
+    try std.testing.expectEqualStrings("/?key=a%2Fb", path);
+}
+
+test "HTTP proxy bypass requires a domain boundary" {
+    const env: http.ProxyEnv = .{
+        .https_proxy = "http://proxy.example:8080",
+        .no_proxy = "example.com",
+    };
+    try std.testing.expect(http.proxyEnvForRequest("https", "api.example.com", 443, env) == null);
+    try std.testing.expectEqualStrings(env.https_proxy.?, http.proxyEnvForRequest("https", "notexample.com", 443, env).?);
+}
+
+test "HTTP streaming response rejects truncated chunk data" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "body", .{});
+    defer file.close(std.testing.io);
+    try std.testing.expectError(error.EndOfStream, http.writeResponseToFileSha256ForTest(
+        std.testing.allocator,
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhi",
+        file,
+    ));
+}
+
+test "single-address HTTP test hook releases rejected redirect responses" {
+    const allocator = std.testing.allocator;
+    var server = try local_http.Server.start(allocator, &.{
+        "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    });
+    defer server.join() catch {};
+    const addr = try net.parseIp("127.0.0.1", server.ctx.listener.socket.address.getPort());
+    try std.testing.expectError(error.HttpStatusNotOk, http.requestReadViaAddressesForTest(
+        allocator,
+        &.{addr},
+        "/",
+        "127.0.0.1",
+        5_000,
+    ));
+}

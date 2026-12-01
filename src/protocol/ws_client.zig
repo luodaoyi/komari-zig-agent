@@ -363,7 +363,7 @@ fn readFrameFromReader(client: *Client, allocator: std.mem.Allocator, reader: an
 
 fn readHandshake(reader: *std.Io.Reader, nonce: []const u8, allocator: std.mem.Allocator, terminal: bool) !void {
     var line: [1024]u8 = undefined;
-    const n = try readLine(reader, &line);
+    const n = try http.readLine(reader, &line);
     const first = line[0..n];
     if (first.len < 12 or !std.mem.startsWith(u8, first, "HTTP/1.")) return error.WebSocketHandshakeFailed;
     const code = try std.fmt.parseInt(u16, first[9..12], 10);
@@ -372,7 +372,7 @@ fn readHandshake(reader: *std.Io.Reader, nonce: []const u8, allocator: std.mem.A
     var accept: ?[]const u8 = null;
     defer if (accept) |value| allocator.free(value);
     while (true) {
-        const len = try readLine(reader, &line);
+        const len = try http.readLine(reader, &line);
         if (len == 0) break;
         const header = line[0..len];
         if (header.len >= "Sec-WebSocket-Accept:".len and std.ascii.startsWithIgnoreCase(header, "Sec-WebSocket-Accept:")) {
@@ -385,18 +385,9 @@ fn readHandshake(reader: *std.Io.Reader, nonce: []const u8, allocator: std.mem.A
     if (accept == null or !std.mem.eql(u8, accept.?, expected)) return error.WebSocketHandshakeFailed;
 }
 
-fn readLine(reader: *std.Io.Reader, buf: []u8) !usize {
-    var i: usize = 0;
-    while (i < buf.len) {
-        const b = try reader.takeByte();
-        if (b == '\n') {
-            if (i > 0 and buf[i - 1] == '\r') i -= 1;
-            return i;
-        }
-        buf[i] = b;
-        i += 1;
-    }
-    return error.LineTooLong;
+pub fn readHandshakeForTest(allocator: std.mem.Allocator, bytes: []const u8, nonce: []const u8) !void {
+    var reader: std.Io.Reader = .fixed(bytes);
+    try readHandshake(&reader, nonce, allocator, false);
 }
 
 fn randomBytes(allocator: std.mem.Allocator, len: usize) ![]u8 {

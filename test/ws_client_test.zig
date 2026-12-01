@@ -176,3 +176,17 @@ test "websocket reader rejects oversized frames" {
         ws_client.readFrameFromBytesForTest(client, std.testing.allocator, &header),
     );
 }
+
+test "WebSocket handshake handles CRLF and rejects truncated or oversized lines" {
+    const allocator = std.testing.allocator;
+    const nonce = "dGhlIHNhbXBsZSBub25jZQ==";
+    const headers = "HTTP/1.1 101 Switching Protocols\r\n" ++
+        "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n";
+    try ws_client.readHandshakeForTest(allocator, headers ++ "\r\n", nonce);
+    try std.testing.expectError(error.EndOfStream, ws_client.readHandshakeForTest(allocator, headers, nonce));
+    try std.testing.expectError(error.LineTooLong, ws_client.readHandshakeForTest(
+        allocator,
+        headers ++ "X-Test: " ++ ("a" ** 1024) ++ "\r\n\r\n",
+        nonce,
+    ));
+}

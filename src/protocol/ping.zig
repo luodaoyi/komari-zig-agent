@@ -1,5 +1,6 @@
 const std = @import("std");
 const types = @import("types.zig");
+const http_url = @import("http/url.zig");
 const builtin = @import("builtin");
 const dns = @import("dns");
 const raw_conn = @import("raw_conn.zig");
@@ -466,7 +467,7 @@ fn parseHttpPingTarget(allocator: std.mem.Allocator, target: []const u8) !Parsed
     const use_tls = std.mem.eql(u8, uri.scheme, "https");
     const default_port: u16 = if (use_tls) 443 else 80;
     const port: u16 = uri.port orelse default_port;
-    const path = try uriPathQuery(allocator, uri);
+    const path = try http_url.uriPathQuery(allocator, uri);
     errdefer allocator.free(path);
     if (!isSafeHttpHeaderValue(path)) return error.InvalidUrl;
 
@@ -513,10 +514,4 @@ fn httpPing(allocator: std.mem.Allocator, target: []const u8, custom_dns: []cons
         return -1;
     }
     return error.ConnectFailed;
-}
-
-fn uriPathQuery(allocator: std.mem.Allocator, uri: std.Uri) ![]const u8 {
-    const path = if (uri.path.percent_encoded.len == 0) "/" else uri.path.percent_encoded;
-    if (uri.query) |query| return std.fmt.allocPrint(allocator, "{s}?{s}", .{ path, query.percent_encoded });
-    return allocator.dupe(u8, path);
 }
