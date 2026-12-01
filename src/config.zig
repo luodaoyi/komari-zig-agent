@@ -391,7 +391,10 @@ fn failClosedWebSshJson(object: std.json.ObjectMap, key: []const u8, is_enable: 
 }
 
 fn failClosedWebSshEnv(key: []const u8, is_enable: bool) ?bool {
-    const value = compat.getEnvVarOwned(std.heap.page_allocator, key) catch return null;
+    const value = compat.getEnvVarOwned(std.heap.page_allocator, key) catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return null,
+        else => return true,
+    };
     defer std.heap.page_allocator.free(value);
     return parseFailClosedWebSsh(value, is_enable);
 }

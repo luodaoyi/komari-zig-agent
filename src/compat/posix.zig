@@ -212,6 +212,7 @@ pub fn writeFdOnce(fd: std.posix.fd_t, bytes: []const u8) !usize {
         return switch (rawErrno(rc)) {
             .SUCCESS => rc,
             .INTR => error.Interrupted,
+            .AGAIN => error.WouldBlock,
             else => error.WriteFailed,
         };
     }
@@ -219,6 +220,7 @@ pub fn writeFdOnce(fd: std.posix.fd_t, bytes: []const u8) !usize {
     if (rc < 0) {
         const err = @as(std.posix.E, @enumFromInt(std.c._errno().*));
         if (err == .INTR) return error.Interrupted;
+        if (err == .AGAIN) return error.WouldBlock;
         return error.WriteFailed;
     }
     return @intCast(rc);

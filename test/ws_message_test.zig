@@ -196,6 +196,18 @@ test "websocket ping ignores malformed and negative ping_task_id values" {
     }
 }
 
+test "v2 message does not fall back to top-level request_id when params omits it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const msg = try report_ws.parseServerMessageLeaky(
+        arena.allocator(),
+        "{\"jsonrpc\":\"2.0\",\"method\":\"agent.terminal\",\"request_id\":\"top-only\",\"params\":{}}",
+    );
+    try std.testing.expectEqual(report_ws.ServerMessageKind.unknown, msg.kind);
+    try std.testing.expectEqualStrings("", msg.request_id);
+}
+
 fn sliceInside(container: []const u8, slice: []const u8) bool {
     const start = @intFromPtr(container.ptr);
     const end = start + container.len;

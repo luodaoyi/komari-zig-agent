@@ -109,12 +109,12 @@ pub fn parseServerMessageLeaky(allocator: std.mem.Allocator, bytes: []const u8) 
         }
     }
     if (msg.jsonrpc.len != 0 and std.mem.eql(u8, msg.jsonrpc, v2.Version)) {
-        if (v2_params.request_id.len != 0) msg.request_id = v2_params.request_id;
-        if (v2_params.task_id.len != 0) msg.task_id = v2_params.task_id;
-        if (v2_params.command.len != 0) msg.command = v2_params.command;
-        if (v2_params.ping_task_id != 0) msg.ping_task_id = v2_params.ping_task_id;
-        if (v2_params.ping_type.len != 0) msg.ping_type = v2_params.ping_type;
-        if (v2_params.ping_target.len != 0) msg.ping_target = v2_params.ping_target;
+        msg.request_id = v2_params.request_id;
+        msg.task_id = v2_params.task_id;
+        msg.command = v2_params.command;
+        msg.ping_task_id = v2_params.ping_task_id;
+        msg.ping_type = v2_params.ping_type;
+        msg.ping_target = v2_params.ping_target;
     }
     if (std.mem.eql(u8, msg.message, "ping") and msg.ping_task_id == 0) {
         msg.ping_task_id = numeric_task_id;

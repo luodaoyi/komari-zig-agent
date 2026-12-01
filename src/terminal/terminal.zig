@@ -685,7 +685,7 @@ fn writeInputBounded(fd: std.posix.fd_t, bytes: []const u8, ws: *const ws_client
     while (offset < bytes.len) {
         if (ws.isClosed()) return error.TerminalTransportClosed;
         if (nowMs() >= deadline) return error.ShellInputBackpressure;
-        const written = writeFdOnce(fd, bytes[offset..]) catch |err| switch (err) {
+        const written = compat.writeFdOnce(fd, bytes[offset..]) catch |err| switch (err) {
             error.Interrupted => continue,
             error.WouldBlock => {
                 var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
@@ -735,32 +735,12 @@ fn terminalCwdAlloc(allocator: std.mem.Allocator) ![]u8 {
 fn writeUnixFdAll(fd: std.posix.fd_t, bytes: []const u8) !void {
     var offset: usize = 0;
     while (offset < bytes.len) {
-        const written = writeFdOnce(fd, bytes[offset..]) catch |err| switch (err) {
+        const written = compat.writeFdOnce(fd, bytes[offset..]) catch |err| switch (err) {
             error.Interrupted => continue,
             else => return err,
         };
         offset += written;
     }
-}
-
-fn writeFdOnce(fd: std.posix.fd_t, bytes: []const u8) !usize {
-    if (comptime builtin.os.tag == .linux and !builtin.link_libc) {
-        const rc = std.os.linux.write(@intCast(fd), bytes.ptr, bytes.len);
-        return switch (std.os.linux.errno(rc)) {
-            .SUCCESS => rc,
-            .INTR => error.Interrupted,
-            .AGAIN => error.WouldBlock,
-            else => error.WriteFailed,
-        };
-    }
-    const rc = std.c.write(@intCast(fd), bytes.ptr, bytes.len);
-    if (rc < 0) {
-        const err = @as(std.posix.E, @enumFromInt(std.c._errno().*));
-        if (err == .INTR) return error.Interrupted;
-        if (err == .AGAIN) return error.WouldBlock;
-        return error.WriteFailed;
-    }
-    return @intCast(rc);
 }
 
 test "terminal recovery lease only resets on browser activity" {
