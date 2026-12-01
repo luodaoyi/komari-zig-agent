@@ -11,6 +11,7 @@ test "defaults match Go agent" {
     try std.testing.expect(!cfg.disable_compression);
     try std.testing.expectEqualStrings("", cfg.prefer_ip_version);
     try std.testing.expect(!cfg.disable_auto_update);
+    try std.testing.expect(cfg.disable_web_ssh);
     try std.testing.expect(!cfg.debug_log);
 }
 
@@ -79,6 +80,7 @@ test "full go-compatible cli flags parse" {
 
     try std.testing.expectEqualStrings("discover-key", cfg.auto_discovery_key);
     try std.testing.expect(cfg.disable_auto_update);
+    try std.testing.expect(cfg.disable_web_ssh);
     try std.testing.expectEqual(@as(i32, 30), cfg.info_report_interval);
     try std.testing.expectEqual(@as(i32, 2), cfg.protocol_version);
     try std.testing.expect(cfg.disable_compression);
@@ -147,7 +149,6 @@ test "go-style equals bool cli flags parse" {
     const args = [_][]const u8{
         "komari-agent",
         "--disable-auto-update=true",
-        "--disable-web-ssh=true",
         "--ignore-unsafe-cert=true",
         "--memory-include-cache=true",
         "--memory-exclude-bcf=true",
@@ -189,6 +190,7 @@ test "go-style equals bool cli flags parse false values" {
     const cfg = try config.parseArgs(arena.allocator(), &args);
 
     try std.testing.expect(!cfg.disable_auto_update);
+    try std.testing.expect(!cfg.disable_web_ssh);
     try std.testing.expect(!cfg.ignore_unsafe_cert);
     try std.testing.expect(!cfg.memory_include_cache);
     try std.testing.expect(!cfg.memory_report_raw_used);
@@ -294,6 +296,7 @@ test "json config keys parse" {
     try std.testing.expectEqualStrings("json-token", cfg.token);
     try std.testing.expectEqualStrings("https://json.example", cfg.endpoint);
     try std.testing.expect(cfg.disable_auto_update);
+    try std.testing.expect(cfg.disable_web_ssh);
     try std.testing.expectEqual(@as(f64, 3.5), cfg.interval);
     try std.testing.expectEqual(@as(i32, 9), cfg.max_retries);
     try std.testing.expectEqual(@as(i32, 12), cfg.reconnect_interval);
@@ -316,7 +319,7 @@ test "json config keys parse" {
     try std.testing.expectEqualStrings("/host/proc", cfg.host_proc);
 }
 
-test "config normalize defaults protocol version zero and validates values" {
+test "config normalize defaults protocol version zero and rejects unsupported versions" {
     var cfg = config.Config.default();
     cfg.protocol_version = 0;
     try cfg.normalize();
@@ -324,8 +327,102 @@ test "config normalize defaults protocol version zero and validates values" {
 
     cfg.protocol_version = 9;
     try std.testing.expectError(error.InvalidProtocolVersion, cfg.normalize());
+}
 
-    cfg.protocol_version = 2;
-    cfg.prefer_ip_version = "5";
-    try std.testing.expectError(error.InvalidPreferIpVersion, cfg.normalize());
+test "config normalize validates IP preference and preserves interval values" {
+    const cases = [_]config.Config{
+        .{ .interval = 0, .reconnect_interval = 0, .info_report_interval = 0 },
+        .{
+            .interval = -0.5,
+            .reconnect_interval = -1,
+            .info_report_interval = -2,
+            .prefer_ip_version = "4",
+        },
+        .{
+            .interval = 0.25,
+            .reconnect_interval = 1,
+            .info_report_interval = 1,
+            .prefer_ip_version = "6",
+        },
+    };
+    for (cases) |row| {
+        var cfg = row;
+        try cfg.normalize();
+        try std.testing.expectEqual(row.interval, cfg.interval);
+        try std.testing.expectEqual(row.reconnect_interval, cfg.reconnect_interval);
+        try std.testing.expectEqual(row.info_report_interval, cfg.info_report_interval);
+        try std.testing.expectEqualStrings(row.prefer_ip_version, cfg.prefer_ip_version);
+    }
+    for ([_][]const u8{ "5", " 4", "ipv6" }) |preference| {
+        var cfg = config.Config{ .prefer_ip_version = preference };
+        try std.testing.expectError(error.InvalidPreferIpVersion, cfg.normalize());
+    }
+}
+
+test "loadJsonFile reports missing files and loads written configuration" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const name = "agent.json";
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(io, &path_buffer);
+    const path = try std.fs.path.join(arena.allocator(), &.{ path_buffer[0..path_len], name });
+    var cfg = config.Config.default();
+    try std.testing.expectError(error.FileNotFound, cfg.loadJsonFile(arena.allocator(), path));
+    try tmp.dir.writeFile(io, .{
+        .sub_path = name,
+        .data = "{\"endpoint\":\"https://panel.example\",\"interval\":2.5}",
+    });
+    try cfg.loadJsonFile(arena.allocator(), path);
+    try std.testing.expectEqualStrings("https://panel.example", cfg.endpoint);
+    try std.testing.expectEqual(2.5, cfg.interval);
+}
+
+test "CLI web SSH flags apply in argument order" {
+    const cases = [_]struct { []const []const u8, bool }{
+        .{ &.{"--enable-web-ssh"}, false },
+        .{ &.{"--enable-web-ssh=true"}, false },
+        .{ &.{"--enable-web-ssh=1"}, false },
+        .{ &.{"--enable-web-ssh=false"}, true },
+        .{ &.{"--enable-web-ssh=0"}, true },
+        .{ &.{ "--enable-web-ssh", "--disable-web-ssh" }, true },
+        .{ &.{ "--disable-web-ssh", "--enable-web-ssh" }, false },
+        .{ &.{"--disable-web-ssh=false"}, false },
+        .{ &.{ "--enable-web-ssh", "--disable-web-ssh=true" }, true },
+        .{ &.{"--disable-web-ssh=tru"}, true },
+        .{ &.{"--disable-web-ssh="}, true },
+        .{ &.{"--disable-web-ssh=yes"}, true },
+        .{ &.{"--enable-web-ssh=tru"}, true },
+        .{ &.{"--enable-web-ssh="}, true },
+    };
+    for (cases) |row| {
+        const flags, const disabled = row;
+        var args = [_][]const u8{ "komari-agent", undefined, undefined };
+        @memcpy(args[1..][0..flags.len], flags);
+        const cfg = try config.parseArgs(std.testing.allocator, args[0 .. flags.len + 1]);
+        try std.testing.expectEqual(disabled, cfg.disable_web_ssh);
+    }
+}
+
+test "JSON web SSH conflicts fail closed in either key order" {
+    const cases = [_]struct { []const u8, bool }{
+        .{ "{\"enable_web_ssh\":true}", false },
+        .{ "{\"disable_web_ssh\":false}", false },
+        .{ "{\"enable_web_ssh\":true,\"disable_web_ssh\":true}", true },
+        .{ "{\"enable_web_ssh\":false,\"disable_web_ssh\":false}", true },
+        .{ "{\"disable_web_ssh\":false,\"enable_web_ssh\":false}", true },
+        .{ "{\"disable_web_ssh\":\"true\"}", true },
+        .{ "{\"disable_web_ssh\":null}", true },
+        .{ "{\"enable_web_ssh\":\"true\"}", true },
+        .{ "{\"enable_web_ssh\":true,\"disable_web_ssh\":\"invalid\"}", true },
+    };
+    for (cases) |row| {
+        var cfg = config.Config.default();
+        cfg.disable_web_ssh = !row[1];
+        try cfg.loadJson(std.testing.allocator, row[0]);
+        try std.testing.expectEqual(row[1], cfg.disable_web_ssh);
+    }
 }

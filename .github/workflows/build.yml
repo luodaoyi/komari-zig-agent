@@ -54,11 +54,11 @@ jobs:
           test "$datagram" -ge 0
       - name: Native mock panel business smoke
         if: runner.os != 'Windows'
-        run: python3 scripts/mock_komari_business_e2e.py panel zig-out/bin/komari-agent --cf
+        run: python3 scripts/mock_komari_business_e2e.py panel zig-out/bin/komari-agent --cf --no-exec
       - name: Native mock panel business smoke (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: python scripts/mock_komari_business_e2e.py panel zig-out/bin/komari-agent.exe --cf
+        run: python scripts/mock_komari_business_e2e.py panel zig-out/bin/komari-agent.exe --cf --no-exec
       - name: Test Windows install script
         if: runner.os == 'Windows'
         shell: pwsh
@@ -165,7 +165,7 @@ jobs:
             zig build test
             zig build -Doptimize=ReleaseSmall -Dversion=dev
             zig-out/bin/komari-agent --show-warning
-            python3 scripts/mock_komari_business_e2e.py panel zig-out/bin/komari-agent --cf
+            python3 scripts/mock_komari_business_e2e.py panel zig-out/bin/komari-agent --cf --no-exec
             zig build -Doptimize=ReleaseSmall -Dversion=dev -Dtarget=x86_64-freebsd
 
   script-harness:
@@ -197,13 +197,16 @@ jobs:
           sudo sysctl -w net.ipv4.ping_group_range='0 2147483647' >/dev/null
           python3 -m py_compile scripts/mock_komari_business_e2e.py
           python3 -m py_compile scripts/mock_komari_v2_e2e.py
-          python3 scripts/mock_komari_business_e2e.py panel zig-out/bin/komari-agent --cf
+          python3 scripts/mock_komari_business_e2e.py panel zig-out/bin/komari-agent --cf --no-exec
           python3 scripts/mock_komari_business_e2e.py panel zig-out/bin/komari-agent
+          python3 scripts/mock_komari_business_e2e.py panel zig-out/bin/komari-agent --terminal --no-exec
+          python3 scripts/mock_komari_business_e2e.py panel zig-out/bin/komari-agent --terminal-reconnect --no-exec
           python3 scripts/mock_komari_business_e2e.py panel zig-out/bin/komari-agent --autodiscovery --no-exec
           python3 scripts/mock_komari_business_e2e.py panel zig-out/bin/komari-agent --proxy --no-exec
           python3 scripts/mock_komari_business_e2e.py panel zig-out/bin/komari-agent --custom-dns --no-exec
           python3 scripts/mock_komari_business_e2e.py panel zig-out/bin/komari-agent --no-exec --sudo-agent --tcp-ping-count 10 --http-ping-count 2 --icmp-ping-count 2
-          python3 scripts/mock_komari_v2_e2e.py ws zig-out/bin/komari-agent
+          python3 scripts/mock_komari_v2_e2e.py ws zig-out/bin/komari-agent --terminal
+          python3 scripts/mock_komari_v2_e2e.py post-fallback zig-out/bin/komari-agent --no-exec
           python3 scripts/mock_komari_v2_e2e.py post-fallback zig-out/bin/komari-agent
           python3 scripts/mock_komari_v2_e2e.py post-recover zig-out/bin/komari-agent
       - name: Run self-update E2E

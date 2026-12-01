@@ -336,6 +336,33 @@ pub fn reportWsUrlForProtocol(allocator: std.mem.Allocator, endpoint: []const u8
     return idna.convertUrlToAscii(allocator, raw);
 }
 
+pub fn isSafeTerminalRequestId(id: []const u8) bool {
+    if (id.len == 0 or id.len > 256) return false;
+    for (id) |b| {
+        if (!std.ascii.isAlphanumeric(b) and b != '-' and b != '_' and b != '.' and b != '~') return false;
+    }
+    return true;
+}
+
+pub fn terminalWsUrl(allocator: std.mem.Allocator, endpoint: []const u8, token: []const u8, id: []const u8) ![]const u8 {
+    if (!isSafeTerminalRequestId(id)) return error.InvalidTerminalRequestId;
+    const base = try wsEndpoint(allocator, endpoint);
+    defer allocator.free(base);
+    const raw = try std.fmt.allocPrint(allocator, "{s}/api/clients/terminal?token={s}&id={s}", .{ trimEndpoint(base), token, id });
+    defer allocator.free(raw);
+    return idna.convertUrlToAscii(allocator, raw);
+}
+
+pub fn postV2Rpc(allocator: std.mem.Allocator, cfg: anytype, payload: []const u8) ![]u8 {
+    const body = try maybeGzip(allocator, payload, !cfg.disable_compression);
+    defer allocator.free(body.body);
+    var headers = Headers{};
+    if (body.compressed) headers.content_encoding = "gzip";
+    const url = try v2RpcUrl(allocator, cfg.endpoint, cfg.token);
+    defer allocator.free(url);
+    return postJsonReadAuthHeaders(allocator, url, body.body, cfg, "", headers);
+}
+
 pub fn addCloudflareHeaders(headers: *Headers, cfg: anytype) void {
     if (cfg.cf_access_client_id.len != 0 and cfg.cf_access_client_secret.len != 0) {
         headers.cf_access_client_id = cfg.cf_access_client_id;

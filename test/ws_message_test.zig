@@ -13,6 +13,7 @@ test "websocket exec and ping messages parse" {
     defer exec.deinit(std.testing.allocator);
     try std.testing.expectEqual(report_ws.ServerMessageKind.exec, exec.kind);
     try std.testing.expectEqualStrings("t1", exec.task_id);
+    try std.testing.expectEqualStrings("id", exec.command);
 
     const ping = try report_ws.parseServerMessage(std.testing.allocator, "{\"message\":\"ping\",\"ping_task_id\":7,\"ping_type\":\"tcp\",\"ping_target\":\"example.com:443\"}");
     defer ping.deinit(std.testing.allocator);
@@ -44,7 +45,9 @@ test "websocket message parses into caller arena without owned field frees" {
     try std.testing.expect(!msg.owns_fields);
     try std.testing.expectEqual(report_ws.ServerMessageKind.exec, msg.kind);
     try std.testing.expectEqualStrings("t2", msg.task_id);
+    try std.testing.expectEqualStrings("uname -a", msg.command);
     try std.testing.expect(sliceInside(bytes, msg.task_id));
+    try std.testing.expect(sliceInside(bytes, msg.command));
 
     try std.testing.expect(arena.reset(.retain_capacity));
 }
@@ -85,15 +88,112 @@ test "v2 websocket terminal message parses from params" {
     try std.testing.expectEqualStrings("term-v2", msg.request_id);
 }
 
-test "v2 websocket task ignores command text and keeps its receipt ID" {
+test "v2 websocket exec message parses command and task id from params" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const msg = try report_ws.parseServerMessageLeaky(
         arena.allocator(),
-        "{\"jsonrpc\":\"2.0\",\"method\":\"agent.exec\",\"params\":{\"command\":\"ignored text\",\"task_id\":\"task-1\"}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"agent.exec\",\"params\":{\"command\":\"echo ok\",\"task_id\":\"task-1\"}}",
     );
     try std.testing.expectEqual(report_ws.ServerMessageKind.exec, msg.kind);
     try std.testing.expectEqualStrings("task-1", msg.task_id);
+    try std.testing.expectEqualStrings("echo ok", msg.command);
+}
+
+test "v2 websocket message parses params regardless of json key order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const msg = try report_ws.parseServerMessageLeaky(
+        arena.allocator(),
+        "{\"params\":{\"command\":\"echo order\",\"task_id\":\"task-2\"},\"method\":\"agent.exec\",\"jsonrpc\":\"2.0\"}",
+    );
+    try std.testing.expectEqual(report_ws.ServerMessageKind.exec, msg.kind);
+    try std.testing.expectEqualStrings("task-2", msg.task_id);
+    try std.testing.expectEqualStrings("echo order", msg.command);
+}
+
+test "v1 websocket message ignores nested params object" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const msg = try report_ws.parseServerMessageLeaky(
+        arena.allocator(),
+        "{\"message\":\"ping\",\"ping_task_id\":5,\"params\":{\"request_id\":\"hijack\",\"task_id\":\"override\"}}",
+    );
+    try std.testing.expectEqual(report_ws.ServerMessageKind.ping, msg.kind);
+    try std.testing.expectEqual(@as(u64, 5), msg.ping_task_id);
+    try std.testing.expectEqualStrings("", msg.request_id);
+    try std.testing.expectEqualStrings("", msg.task_id);
+}
+
+test "v2 params override conflicting top-level fields" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const msg = try report_ws.parseServerMessageLeaky(
+        arena.allocator(),
+        "{\"jsonrpc\":\"2.0\",\"method\":\"agent.exec\",\"command\":\"whoami\",\"task_id\":\"top\",\"params\":{\"task_id\":\"inner\",\"command\":\"uname -a\"}}",
+    );
+    try std.testing.expectEqual(report_ws.ServerMessageKind.exec, msg.kind);
+    try std.testing.expectEqualStrings("inner", msg.task_id);
+    try std.testing.expectEqualStrings("uname -a", msg.command);
+}
+
+test "websocket message rejects malformed JSON" {
+    try std.testing.expectError(
+        error.SyntaxError,
+        report_ws.parseServerMessage(std.testing.allocator, "{\"message\":!}"),
+    );
+}
+
+test "websocket classifies unknown messages and v2 events with owned fields" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct {
+        bytes: []const u8,
+        kind: report_ws.ServerMessageKind,
+        event_id: []const u8 = "",
+    }{
+        .{ .bytes = "{\"message\":\"future\"}", .kind = .unknown },
+        .{
+            .bytes = "{\"jsonrpc\":\"2.0\",\"method\":\"agent.future\",\"message\":\"exec\"}",
+            .kind = .unknown,
+        },
+        .{
+            .bytes = "{\"jsonrpc\":\"2.0\",\"method\":\"agent.message\",\"id\":\"msg-1\"}",
+            .kind = .message,
+            .event_id = "msg-1",
+        },
+        .{
+            .bytes = "{\"jsonrpc\":\"2.0\",\"method\":\"agent.event\",\"id\":\"evt-1\"}",
+            .kind = .event,
+            .event_id = "evt-1",
+        },
+    };
+    for (cases) |case| {
+        const msg = try report_ws.parseServerMessage(allocator, case.bytes);
+        defer msg.deinit(allocator);
+        try std.testing.expectEqual(case.kind, msg.kind);
+        try std.testing.expectEqualStrings(case.event_id, msg.event_id);
+        try std.testing.expect(msg.owns_fields);
+        for ([_][]const u8{ msg.message, msg.jsonrpc, msg.method, msg.event_id }) |field| {
+            if (field.len != 0) try std.testing.expect(!sliceInside(case.bytes, field));
+        }
+    }
+}
+
+test "websocket ping ignores malformed and negative ping_task_id values" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{ "\"bad\"", "-1", "1.5", "18446744073709551616" }) |value| {
+        var buffer: [96]u8 = undefined;
+        const bytes = try std.fmt.bufPrint(
+            &buffer,
+            "{{\"message\":\"ping\",\"ping_task_id\":{s}}}",
+            .{value},
+        );
+        const msg = try report_ws.parseServerMessage(allocator, bytes);
+        defer msg.deinit(allocator);
+        try std.testing.expectEqual(report_ws.ServerMessageKind.ping, msg.kind);
+        try std.testing.expectEqual(@as(u64, 0), msg.ping_task_id);
+    }
 }
 
 fn sliceInside(container: []const u8, slice: []const u8) bool {

@@ -1,5 +1,6 @@
 const std = @import("std");
 const basic_info = @import("src/protocol/basic_info.zig");
+const v2 = @import("src/protocol/v2.zig");
 const config = @import("src/config.zig");
 const local_http = @import("test/local_http.zig");
 
@@ -227,4 +228,98 @@ fn decompressGzip(allocator: std.mem.Allocator, compressed: []const u8) ![]u8 {
     var decompress: std.compress.flate.Decompress = .init(&reader, .gzip, history[0..]);
     _ = try decompress.reader.streamRemaining(&out.writer);
     return try out.toOwnedSlice();
+}
+
+test "v2 notifications and pull requests encode their wire payloads" {
+    const allocator = std.testing.allocator;
+    const finished_at = "2024-02-29T00:00:00Z";
+    const cases = .{
+        .{
+            v2.allocReportNotification, .{"{\"cpu\":15}"},
+            \\{"jsonrpc":"2.0","method":"agent.report","params":{"report":{"cpu":15}}}
+            ,
+        },
+        .{
+            v2.allocPingResultNotification, .{ 42, "icmp", -1, finished_at },
+            \\{"jsonrpc":"2.0","method":"agent.pingResult","params":{"task_id":42,"ping_type":"icmp","value":-1,"finished_at":"2024-02-29T00:00:00Z"}}
+            ,
+        },
+        .{
+            v2.allocTaskResultNotification, .{ "task-42", "a\"b\n", 3, finished_at },
+            \\{"jsonrpc":"2.0","method":"agent.taskResult","params":{"task_id":"task-42","result":"a\"b\n","exit_code":3,"finished_at":"2024-02-29T00:00:00Z"}}
+            ,
+        },
+        .{
+            v2.allocPullRequest, .{ "pull-1", v2.PullParams{
+                .capabilities = &.{ "ping", "exec" },
+                .ack_event_ids = &.{ "event-1", "event-2" },
+            } },
+            \\{"jsonrpc":"2.0","method":"agent.pull","params":{"capabilities":["ping","exec"],"ack_event_ids":["event-1","event-2"]},"id":"pull-1"}
+            ,
+        },
+    };
+    inline for (cases) |case| {
+        const json = try @call(.auto, case[0], .{allocator} ++ case[1]);
+        defer allocator.free(json);
+        try std.testing.expectEqualStrings(case[2], json);
+    }
+}
+
+test "v2 response parser distinguishes results, RPC errors and invalid input" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const result = try v2.parseResponse(allocator, "{\"jsonrpc\":\"2.0\",\"result\":{\"status\":\"ok\"}}");
+    try std.testing.expectEqual(null, result.rpc_error);
+    try expectStringField(try expectObject(result.result orelse return error.TestUnexpectedResult),
+        "status", "ok");
+
+    const failure = try v2.parseResponse(allocator,
+        \\{"jsonrpc":"2.0","error":{"code":-32000,"message":"request failed"}}
+    );
+    try std.testing.expectEqual(null, failure.result);
+    const rpc_error = failure.rpc_error orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(-32000, rpc_error.code);
+    try std.testing.expectEqualStrings("request failed", rpc_error.message);
+
+    const invalid = [_]struct { json: []const u8, expected: anyerror }{
+        .{ .json = "{\"jsonrpc\":\"1.0\",\"result\":{}}", .expected = error.InvalidV2Response },
+        .{ .json = "{\"jsonrpc\":", .expected = error.UnexpectedEndOfInput },
+    };
+    for (invalid) |case| {
+        try std.testing.expectError(case.expected, v2.parseResponse(allocator, case.json));
+    }
+}
+
+test "v2 event results parse arrays and reject invalid shapes" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { json: []const u8, count: usize }{
+        .{
+            .json =
+            \\{"status":"ok","events":[{"id":"evt-1","method":"agent.ping","params":{"host":"example.com"}}]}
+            ,
+            .count = 1,
+        },
+        .{ .json = "{\"status\":\"ok\",\"events\":[]}", .count = 0 },
+    };
+    for (cases) |case| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, case.json, .{});
+        defer parsed.deinit();
+        const result = try v2.parseEventResult(allocator, parsed.value);
+        defer v2.deinitEventResult(allocator, result);
+        try std.testing.expectEqualStrings("ok", result.status);
+        try std.testing.expectEqual(case.count, result.events.len);
+        for (result.events) |event| {
+            try std.testing.expectEqualStrings("evt-1", event.id);
+            try std.testing.expectEqualStrings("agent.ping", event.method);
+            const params = try expectObject(event.params orelse return error.TestUnexpectedResult);
+            try expectStringField(params, "host", "example.com");
+        }
+    }
+    for ([_][]const u8{ "[]", "{\"events\":{}}" }) |json| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+        defer parsed.deinit();
+        try std.testing.expectError(error.InvalidV2EventResult, v2.parseEventResult(allocator, parsed.value));
+    }
 }

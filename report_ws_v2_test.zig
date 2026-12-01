@@ -3,7 +3,7 @@ const config = @import("src/config.zig");
 const local_http = @import("test/local_http.zig");
 const report_ws = @import("src/protocol/report_ws.zig");
 
-test "v2 pull request sends ack ids and clears them after success" {
+test "v2 pull sends capabilities and ack ids and clears acknowledged ids" {
     const first_body = "{\"jsonrpc\":\"2.0\",\"result\":{\"events\":[{\"id\":\"ev-1\",\"method\":\"agent.message\",\"params\":{\"text\":\"hello\"}}]}}";
     const second_body = "{\"jsonrpc\":\"2.0\",\"result\":{\"events\":[{\"id\":\"ev-1\",\"method\":\"agent.message\",\"params\":{\"text\":\"hello\"}},{\"id\":\"ev-2\",\"method\":\"agent.event\",\"params\":{}}],\"status\":\"ok\"}}";
     const third_body = "{\"jsonrpc\":\"2.0\",\"result\":{\"events\":[],\"status\":\"ok\"}}";
@@ -21,66 +21,147 @@ test "v2 pull request sends ack ids and clears them after success" {
     defer report_ws.resetV2ResponseTrackingForTest();
     const endpoint = try server.url(std.testing.allocator, "");
     defer std.testing.allocator.free(endpoint);
-    const cfg = config.Config{
+    var cfg = config.Config{
         .endpoint = endpoint,
         .token = "tok",
         .disable_compression = true,
         .max_retries = 0,
     };
-    try report_ws.postV2PullOnceForTest(std.testing.allocator, cfg);
-    try report_ws.postV2PullOnceForTest(std.testing.allocator, cfg);
-    try report_ws.postV2PullOnceForTest(std.testing.allocator, cfg);
+    const cases = [_]struct {
+        disable_web_ssh: bool,
+        capabilities: []const []const u8,
+        ack_ids: []const []const u8,
+    }{
+        .{
+            .disable_web_ssh = true,
+            .capabilities = &.{ "ping", "message", "event" },
+            .ack_ids = &.{},
+        },
+        .{
+            .disable_web_ssh = false,
+            .capabilities = &.{ "exec", "ping", "message", "event", "terminal" },
+            .ack_ids = &.{"ev-1"},
+        },
+        .{
+            .disable_web_ssh = true,
+            .capabilities = &.{ "ping", "message", "event" },
+            .ack_ids = &.{ "ev-1", "ev-2" },
+        },
+    };
+    for (cases) |case| {
+        cfg.disable_web_ssh = case.disable_web_ssh;
+        try report_ws.postV2PullOnceForTest(std.testing.allocator, cfg);
+    }
 
     var completed = try server.finish();
     defer completed.deinit();
 
-    try std.testing.expectEqual(@as(usize, 3), completed.requests.len);
-    try std.testing.expectEqualStrings("POST /api/clients/v2/rpc?token=tok HTTP/1.1", completed.requests[0].requestLine());
-    var parsed_first = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, completed.requests[0].body, .{});
-    defer parsed_first.deinit();
-    const first_root = try expectObject(parsed_first.value);
-    const first_params = try expectObjectValue(first_root, "params");
-    const first_ack_ids = try expectArrayValue(first_params, "ack_event_ids");
-    try std.testing.expectEqual(@as(usize, 0), first_ack_ids.items.len);
-
-    try std.testing.expectEqualStrings("POST /api/clients/v2/rpc?token=tok HTTP/1.1", completed.requests[1].requestLine());
-    try std.testing.expectEqualStrings("POST /api/clients/v2/rpc?token=tok HTTP/1.1", completed.requests[2].requestLine());
-    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, completed.requests[1].body, .{});
-    defer parsed.deinit();
-    const root = try expectObject(parsed.value);
-    const params = try expectObjectValue(root, "params");
-    const ack_ids = try expectArrayValue(params, "ack_event_ids");
-    try std.testing.expectEqual(@as(usize, 1), ack_ids.items.len);
-    try std.testing.expectEqualStrings("ev-1", ack_ids.items[0].string);
-
-    var parsed_third = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, completed.requests[2].body, .{});
-    defer parsed_third.deinit();
-    const third_root = try expectObject(parsed_third.value);
-    const third_params = try expectObjectValue(third_root, "params");
-    const third_ack_ids = try expectArrayValue(third_params, "ack_event_ids");
-    try std.testing.expectEqual(@as(usize, 2), third_ack_ids.items.len);
-    try std.testing.expectEqualStrings("ev-1", third_ack_ids.items[0].string);
-    try std.testing.expectEqualStrings("ev-2", third_ack_ids.items[1].string);
-
-    const snapshot = try report_ws.snapshotV2AckEventIDsForTest(std.testing.allocator);
-    defer std.testing.allocator.free(snapshot);
-    try std.testing.expectEqual(@as(usize, 0), snapshot.len);
+    try std.testing.expectEqual(cases.len, completed.requests.len);
+    for (cases, completed.requests) |case, request| {
+        try std.testing.expectEqualStrings(
+            "POST /api/clients/v2/rpc?token=tok HTTP/1.1",
+            request.requestLine(),
+        );
+        const parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            std.testing.allocator,
+            request.body,
+            .{},
+        );
+        defer parsed.deinit();
+        const params = try expectObjectValue(try expectObject(parsed.value), "params");
+        try expectStringArray(try expectArrayValue(params, "capabilities"), case.capabilities);
+        try expectStringArray(try expectArrayValue(params, "ack_event_ids"), case.ack_ids);
+    }
+    try expectV2Acks(&.{});
 }
 
 test "v2 response rejects invalid jsonrpc payloads" {
-    report_ws.resetV2ResponseTrackingForTest();
-    defer report_ws.resetV2ResponseTrackingForTest();
-    report_ws.initRequestedProtocolVersionForTest(2);
-    report_ws.resetConnectionProtocolVersionForTest();
-    defer report_ws.resetConnectionProtocolVersionForTest();
-
-    const cfg = config.Config{
-        .endpoint = "http://127.0.0.1:1",
-        .token = "tok",
-        .disable_compression = true,
-        .max_retries = 0,
+    const cases = [_]struct { body: []const u8, err: anyerror }{
+        .{ .body = "{\"jsonrpc\":\"1.0\"}", .err = error.InvalidV2Response },
+        .{ .body = "{\"jsonrpc\":\"2.0\",\"error\":[]}", .err = error.InvalidV2Response },
+        .{ .body = "{\"jsonrpc\":\"2.0\",\"error\":{}}", .err = error.InvalidV2Response },
+        .{ .body = "{\"jsonrpc\":\"2.0\",\"result\":[]}", .err = error.InvalidV2EventResult },
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"result\":{\"events\":{}}}",
+            .err = error.InvalidV2EventResult,
+        },
     };
-    try std.testing.expectError(error.InvalidV2Response, report_ws.processV2ResponseBodyForTest(std.testing.allocator, cfg, "{\"jsonrpc\":\"1.0\"}"));
+    for (cases) |case| {
+        try std.testing.expectError(case.err, report_ws.processV2ResponseBodyForTest(
+            std.testing.allocator,
+            .{},
+            case.body,
+        ));
+    }
+}
+
+fn v2EventFormat(comptime event_format: []const u8) []const u8 {
+    return "{{\"jsonrpc\":\"2.0\",\"result\":{{\"events\":[" ++ event_format ++ "]}}}}";
+}
+
+test "v2 worker events with malformed params leave their ids available for retry" {
+    const allocator = std.testing.allocator;
+    defer report_ws.resetV2ResponseTrackingForTest();
+    const cases = [_]struct { method: []const u8, params_field: []const u8 }{
+        .{ .method = "agent.exec", .params_field = ",\"params\":[]" },
+        .{ .method = "agent.ping", .params_field = ",\"params\":null" },
+        .{ .method = "agent.terminal.request", .params_field = "" },
+    };
+    const terminal = std.fmt.comptimePrint(v2EventFormat("{s}"), .{
+        "{\"id\":\"retry\",\"method\":\"agent.terminal.request\",\"params\":{\"request_id\":\"valid\"}}",
+    });
+    const valid = std.fmt.comptimePrint(v2EventFormat("{s}"), .{
+        "{\"id\":\"retry\",\"method\":\"agent.event\",\"params\":{}}",
+    });
+    for (cases) |case| {
+        report_ws.resetV2ResponseTrackingForTest();
+        var buffer: [256]u8 = undefined;
+        const malformed = try std.fmt.bufPrint(&buffer, v2EventFormat(
+            "{{\"id\":\"retry\",\"method\":\"{s}\"{s}}}",
+        ), .{ case.method, case.params_field });
+        try report_ws.processV2ResponseBodyForTest(allocator, .{}, malformed);
+        try expectV2Acks(&.{});
+
+        // Fail the request-ID copy after dedup, before a worker can start.
+        var failing = try failAfterParsingV2Response(terminal);
+        try report_ws.processV2ResponseBodyForTest(failing.allocator(), .{}, terminal);
+        try std.testing.expect(failing.has_induced_failure);
+        try expectV2Acks(&.{});
+
+        try report_ws.processV2ResponseBodyForTest(allocator, .{}, valid);
+        try expectV2Acks(&.{"retry"});
+    }
+}
+
+test "v2 terminal drops unsafe request ids and acknowledges their events" {
+    defer report_ws.resetV2ResponseTrackingForTest();
+    for ([_][]const u8{ "../etc/passwd", "", " ", "a" ** 257 }) |request_id| {
+        report_ws.resetV2ResponseTrackingForTest();
+        var buffer: [512]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buffer, v2EventFormat(
+            "{{\"id\":\"terminal\",\"method\":\"agent.terminal.request\"," ++
+                "\"params\":{{\"request_id\":\"{s}\"}}}}",
+        ), .{request_id});
+        var failing = try failAfterParsingV2Response(body);
+        try report_ws.processV2ResponseBodyForTest(failing.allocator(), .{}, body);
+        try std.testing.expect(!failing.has_induced_failure);
+        try expectV2Acks(&.{"terminal"});
+    }
+}
+
+test "reconnect sleep defaults for nonpositive values and preserves positive intervals" {
+    const cases = [_]struct { interval: i32, seconds: u64 }{
+        .{ .interval = std.math.minInt(i32), .seconds = 5 },
+        .{ .interval = -1, .seconds = 5 },
+        .{ .interval = 0, .seconds = 5 },
+        .{ .interval = 1, .seconds = 1 },
+        .{ .interval = 30, .seconds = 30 },
+        .{ .interval = std.math.maxInt(i32), .seconds = std.math.maxInt(i32) },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.seconds, report_ws.reconnectSleepSeconds(case.interval));
+    }
 }
 
 test "v2 report helper includes ack ids and clears them after success" {
@@ -137,9 +218,30 @@ test "v2 report helper includes ack ids and clears them after success" {
     try std.testing.expectEqual(@as(usize, 1), ack_ids.items.len);
     try std.testing.expectEqualStrings("ev-report-1", ack_ids.items[0].string);
 
-    const snapshot = try report_ws.snapshotV2AckEventIDsForTest(std.testing.allocator);
-    defer std.testing.allocator.free(snapshot);
-    try std.testing.expectEqual(@as(usize, 0), snapshot.len);
+    try expectV2Acks(&.{});
+}
+
+fn failAfterParsingV2Response(body: []const u8) !std.testing.FailingAllocator {
+    const allocator = std.testing.allocator;
+    var counting = std.testing.FailingAllocator.init(allocator, .{});
+    const parsed = try std.json.parseFromSlice(std.json.Value, counting.allocator(), body, .{});
+    parsed.deinit();
+    return .init(allocator, .{ .fail_index = counting.alloc_index });
+}
+
+fn expectV2Acks(expected: []const []const u8) !void {
+    const allocator = std.testing.allocator;
+    const snapshot = try report_ws.snapshotV2AckEventIDsForTest(allocator);
+    defer allocator.free(snapshot);
+    try std.testing.expectEqualDeep(expected, snapshot);
+}
+
+fn expectStringArray(array: std.json.Array, expected: []const []const u8) !void {
+    try std.testing.expectEqual(expected.len, array.items.len);
+    for (expected, array.items) |text, item| {
+        try std.testing.expectEqual(std.json.Value.string, std.meta.activeTag(item));
+        try std.testing.expectEqualStrings(text, item.string);
+    }
 }
 
 fn expectObject(value: std.json.Value) !std.json.ObjectMap {

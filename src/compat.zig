@@ -73,13 +73,27 @@ pub const readAll = fs.readAll;
 /// test can never hold for a `usize`. See `compat/posix.zig` for the full story.
 pub const rawErrno = posix.rawErrno;
 pub const closeFd = posix.closeFd;
+pub const pipe = posix.pipe;
 pub const socket = posix.socket;
 pub const sendTo = posix.sendTo;
 pub const recvFrom = posix.recvFrom;
+pub const fork = posix.fork;
+pub const dup2 = posix.dup2;
+pub const execveZ = posix.execveZ;
+pub const WaitPidResult = posix.WaitPidResult;
+pub const waitPid = posix.waitPid;
+pub const setsid = posix.setsid;
+pub const killChild = posix.killChild;
 
 pub const RunOutputResult = process.RunOutputResult;
+pub const WindowsProcessHandles = process.WindowsProcessHandles;
+pub const WindowsPipedChild = process.WindowsPipedChild;
 pub const runOutputIgnoreStderr = process.runOutputIgnoreStderr;
 pub const runOutputWindows = process.runOutputWindows;
+pub const spawnWindowsPiped = process.spawnWindowsPiped;
+pub const waitWindowsProcess = process.waitWindowsProcess;
+pub const terminateWindowsProcess = process.terminateWindowsProcess;
+pub const closeWindowsProcessHandles = process.closeWindowsProcessHandles;
 pub const runIgnoreOutput = process.runIgnoreOutput;
 
 pub const sleep = time.sleep;

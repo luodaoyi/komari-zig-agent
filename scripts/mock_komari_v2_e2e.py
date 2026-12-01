@@ -34,12 +34,15 @@ class QuietThreadingHTTPServer(ThreadingHTTPServer):
 
 
 class State:
-    def __init__(self, token, exec_task_id, ping_task_id, ping_target):
+    def __init__(self, token, exec_enabled, exec_task_id, exec_command, ping_task_id, ping_target, terminal_enabled=False):
         self.token = token
+        self.exec_enabled = exec_enabled
         self.exec_task_id = exec_task_id
+        self.exec_command = exec_command
         self.ping_task_id = ping_task_id
         self.recovery_ping_task_id = ping_task_id + 1000
         self.ping_target = ping_target
+        self.terminal_enabled = terminal_enabled
         self.upload_seen = threading.Event()
         self.ws_seen = threading.Event()
         self.recover_ws_seen = threading.Event()
@@ -51,6 +54,7 @@ class State:
         self.second_pull_seen = threading.Event()
         self.ping_seen = threading.Event()
         self.task_result_seen = threading.Event()
+        self.terminal_seen = threading.Event()
         self.error = None
         self.lock = threading.Lock()
         self.report_count = 0
@@ -138,6 +142,12 @@ def drain_output(pipe, lines):
         lines.append(line)
 
 
+def exec_command():
+    if os.name == "nt":
+        return "[Console]::Out.Write('v2-exec-ok')"
+    return "printf v2-exec-ok"
+
+
 def maybe_decode_gzip(handler, body):
     if handler.headers.get("Content-Encoding", "").lower() != "gzip":
         return body
@@ -206,18 +216,18 @@ def validate_ping_result_rpc(body, ping_task_id):
         raise ValueError("pingResult: missing finished_at")
 
 
-def validate_task_result(body, task_id):
+def validate_task_result(body, task_id, expected_output, expected_exit_code=0):
     if body.get("task_id") != task_id:
         raise ValueError(f"taskResult: bad task_id {body.get('task_id')!r}")
-    if body.get("exit_code") != -1:
+    if body.get("exit_code") != expected_exit_code:
         raise ValueError(f"taskResult: bad exit_code {body.get('exit_code')!r}")
-    if body.get("result") != "Remote control is disabled.":
-        raise ValueError("taskResult: missing the remote-control refusal")
+    if expected_output not in body.get("result", ""):
+        raise ValueError(f"taskResult: missing output {expected_output!r}")
     if not body.get("finished_at"):
         raise ValueError("taskResult: missing finished_at")
 
 
-def validate_task_result_rpc(body, task_id):
+def validate_task_result_rpc(body, task_id, expected_output, expected_exit_code=0):
     if body.get("jsonrpc") != "2.0":
         raise ValueError("taskResult: bad jsonrpc")
     if body.get("method") != "agent.taskResult":
@@ -225,7 +235,7 @@ def validate_task_result_rpc(body, task_id):
     params = body.get("params")
     if not isinstance(params, dict):
         raise ValueError("taskResult: missing params")
-    validate_task_result(params, task_id)
+    validate_task_result(params, task_id, expected_output, expected_exit_code)
 
 
 def jsonrpc_success(id_value=None, result=None):
@@ -271,8 +281,7 @@ def make_ws_handler(state):
             if parsed.path == "/api/clients/v2/rpc":
                 self.handle_ws(parsed)
             elif parsed.path == "/api/clients/terminal":
-                state.set_error("agent attempted to open a disabled terminal connection")
-                send_plain(self, 410, b"terminal removed")
+                self.handle_terminal(parsed)
             else:
                 send_plain(self, 404, b"not found")
 
@@ -292,7 +301,7 @@ def make_ws_handler(state):
             try:
                 payload = json.loads(maybe_decode_gzip(self, body).decode("utf-8"))
                 if payload.get("method") == "agent.taskResult":
-                    validate_task_result_rpc(payload, state.exec_task_id)
+                    validate_task_result_rpc(payload, state.exec_task_id, "v2-exec-ok")
                     state.task_result_seen.set()
                     send_json(self, jsonrpc_success(result={"status": "success"}))
                     return
@@ -328,7 +337,7 @@ def make_ws_handler(state):
                 try:
                     opcode, payload = read_ws_frame(self.connection, 1.0)
                 except TimeoutError:
-                    if state.report_seen.is_set() and state.ping_seen.is_set() and state.task_result_seen.is_set():
+                    if state.report_seen.is_set() and state.ping_seen.is_set() and (not state.exec_enabled or state.task_result_seen.is_set()):
                         return
                     continue
                 except Exception as exc:
@@ -361,16 +370,6 @@ def make_ws_handler(state):
                     if not sent:
                         write_ws_frame(self.connection, 0x1, json.dumps({
                             "jsonrpc": "2.0",
-                            "method": "agent.terminal.request",
-                            "params": {"request_id": "term-disabled-v2"},
-                        }).encode("utf-8"))
-                        write_ws_frame(self.connection, 0x1, json.dumps({
-                            "jsonrpc": "2.0",
-                            "method": "agent.exec",
-                            "params": {"task_id": state.exec_task_id, "command": "nonempty fixture data, not a command"},
-                        }).encode("utf-8"))
-                        write_ws_frame(self.connection, 0x1, json.dumps({
-                            "jsonrpc": "2.0",
                             "method": "agent.ping",
                             "params": {
                                 "ping_task_id": state.ping_task_id,
@@ -378,6 +377,23 @@ def make_ws_handler(state):
                                 "ping_target": state.ping_target,
                             },
                         }).encode("utf-8"))
+                        if state.exec_enabled:
+                            write_ws_frame(self.connection, 0x1, json.dumps({
+                                "jsonrpc": "2.0",
+                                "method": "agent.exec",
+                                "params": {
+                                    "task_id": state.exec_task_id,
+                                    "command": state.exec_command,
+                                },
+                            }).encode("utf-8"))
+                        if state.terminal_enabled:
+                            write_ws_frame(self.connection, 0x1, json.dumps({
+                                "jsonrpc": "2.0",
+                                "method": "agent.terminal.request",
+                                "params": {
+                                    "request_id": "term-v2-ws",
+                                },
+                            }).encode("utf-8"))
                         sent = True
                 elif method == "agent.pingResult":
                     try:
@@ -393,13 +409,60 @@ def make_ws_handler(state):
         def done(self):
             if not state.report_seen.is_set() or not state.ping_seen.is_set():
                 return False
-            return state.task_result_seen.is_set()
+            if state.exec_enabled and not state.task_result_seen.is_set():
+                return False
+            if state.terminal_enabled and not state.terminal_seen.is_set():
+                return False
+            return True
+
+        def handle_terminal(self, parsed):
+            if not self.token_ok(parsed):
+                send_plain(self, 403, b"bad token")
+                state.set_error("bad terminal token")
+                return
+            if parse_qs(parsed.query).get("id", [""])[0] != "term-v2-ws":
+                send_plain(self, 403, b"bad terminal id")
+                state.set_error("bad terminal id")
+                return
+            key = self.headers.get("Sec-WebSocket-Key")
+            if not key:
+                send_plain(self, 400, b"missing websocket key")
+                return
+            self.send_response(101, "Switching Protocols")
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", websocket_accept(key))
+            self.end_headers()
+            self.wfile.flush()
+            self.close_connection = True
+            write_ws_frame(self.connection, 0x1, json.dumps({"type": "resize", "cols": 100, "rows": 30}).encode("utf-8"))
+            time.sleep(1.0)
+            write_ws_frame(self.connection, 0x1, json.dumps({"type": "input", "input": "printf terminal-v2-ok\r\nexit\r\n"}).encode("utf-8"))
+            deadline = time.monotonic() + 15
+            seen = bytearray()
+            while time.monotonic() < deadline:
+                try:
+                    opcode, payload = read_ws_frame(self.connection, 1.0)
+                except TimeoutError:
+                    continue
+                except Exception as exc:
+                    state.set_error(f"terminal ws read failed: {exc}")
+                    return
+                if opcode == 0x8:
+                    return
+                if opcode in (0x1, 0x2):
+                    seen.extend(payload)
+                    if b"terminal-v2-ok" in seen:
+                        state.terminal_seen.set()
+                        write_ws_frame(self.connection, 0x8, b"")
+                        return
+            state.set_error(f"terminal output missing: {seen[-200:]!r}")
 
     return Handler
 
 
 def make_post_fallback_handler(state, recover_ws=False):
-    expected_ack_ids = ["ev-msg-1", "ev-terminal-1", "ev-ping-1", "ev-exec-1"]
+    expected_ack_ids = ["ev-msg-1", "ev-ping-1", "ev-exec-1"]
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -409,10 +472,6 @@ def make_post_fallback_handler(state, recover_ws=False):
 
         def do_GET(self):
             parsed = urlparse(self.path)
-            if parsed.path == "/api/clients/terminal":
-                state.set_error("agent attempted to open a disabled terminal connection")
-                send_plain(self, 410, b"terminal removed")
-                return
             if parsed.path == "/api/clients/v2/rpc":
                 if parse_qs(parsed.query).get("token", [""])[0] != state.token:
                     send_plain(self, 403, b"bad token")
@@ -473,7 +532,8 @@ def make_post_fallback_handler(state, recover_ws=False):
                     state.set_error("pull: missing params")
                     send_plain(self, 400, b"bad payload")
                     return
-                if params.get("capabilities") != ["ping", "message", "event"]:
+                expected_caps = ["exec", "ping", "message", "event", "terminal"] if state.exec_enabled else ["ping", "message", "event"]
+                if params.get("capabilities") != expected_caps:
                     state.set_error(f"pull: unexpected capabilities {params.get('capabilities')!r}")
                     send_plain(self, 400, b"bad capabilities")
                     return
@@ -492,11 +552,6 @@ def make_post_fallback_handler(state, recover_ws=False):
                     events = [
                         {"id": "ev-msg-1", "method": "agent.message", "params": {"text": "hello"}},
                         {
-                            "id": "ev-terminal-1",
-                            "method": "agent.terminal.request",
-                            "params": {"request_id": "term-disabled-pull"},
-                        },
-                        {
                             "id": "ev-ping-1",
                             "method": "agent.ping",
                             "params": {
@@ -508,7 +563,10 @@ def make_post_fallback_handler(state, recover_ws=False):
                         {
                             "id": "ev-exec-1",
                             "method": "agent.exec",
-                            "params": {"task_id": state.exec_task_id, "command": "nonempty fixture data, not a command"},
+                            "params": {
+                                "task_id": state.exec_task_id,
+                                "command": state.exec_command if state.exec_enabled else "nonempty fixture data, not a command",
+                            },
                         },
                     ]
                     send_json(self, jsonrpc_success(payload.get("id"), {"events": events, "status": "ok"}))
@@ -558,7 +616,10 @@ def make_post_fallback_handler(state, recover_ws=False):
 
             if method == "agent.taskResult":
                 try:
-                    validate_task_result_rpc(payload, state.exec_task_id)
+                    if state.exec_enabled:
+                        validate_task_result_rpc(payload, state.exec_task_id, "v2-exec-ok", 0)
+                    else:
+                        validate_task_result_rpc(payload, state.exec_task_id, "Remote control is disabled.", -1)
                 except Exception as exc:
                     state.set_error(str(exc))
                     send_plain(self, 400, b"bad payload")
@@ -644,7 +705,7 @@ def make_post_fallback_handler(state, recover_ws=False):
     return Handler
 
 
-def run_agent(agent_path, endpoint, token, timeout, protocol_version):
+def run_agent(agent_path, endpoint, token, timeout, protocol_version, no_exec):
     cmd = [
         os.path.abspath(agent_path),
         "--endpoint",
@@ -668,6 +729,8 @@ def run_agent(agent_path, endpoint, token, timeout, protocol_version):
         "--custom-ipv6",
         "2001:db8::20",
     ]
+    if not no_exec:
+        cmd.append("--enable-web-ssh")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     output_lines = []
     threading.Thread(target=drain_output, args=(proc.stdout, output_lines), daemon=True).start()
@@ -675,29 +738,18 @@ def run_agent(agent_path, endpoint, token, timeout, protocol_version):
 
 
 def wait_for_ws(state, proc, output_lines, deadline):
-    done_at = None
     while time.monotonic() < deadline:
         if state.error:
             raise RuntimeError(f"{state.error}\n{''.join(output_lines[-120:])}")
-        if (
-            state.upload_seen.is_set()
-            and state.ws_seen.is_set()
-            and state.report_seen.is_set()
-            and state.ping_seen.is_set()
-            and state.task_result_seen.is_set()
-        ):
-            # Leave the loopback listener up briefly to catch a late terminal dial.
-            if done_at is None:
-                done_at = time.monotonic()
-            if time.monotonic() - done_at >= 0.5:
-                return
+        if state.upload_seen.is_set() and state.ws_seen.is_set() and state.report_seen.is_set() and state.ping_seen.is_set() and (not state.exec_enabled or state.task_result_seen.is_set()) and (not state.terminal_enabled or state.terminal_seen.is_set()):
+            return
         if proc.poll() is not None:
             raise RuntimeError(f"agent exited early: {proc.returncode}\n{''.join(output_lines[-120:])}")
         time.sleep(0.05)
     raise RuntimeError(
         "timeout waiting for v2 websocket flow; "
         f"upload={state.upload_seen.is_set()} ws={state.ws_seen.is_set()} report={state.report_seen.is_set()} "
-        f"ping={state.ping_seen.is_set()} task={state.task_result_seen.is_set()}\n{''.join(output_lines[-120:])}"
+        f"ping={state.ping_seen.is_set()} task={state.task_result_seen.is_set()} terminal={state.terminal_seen.is_set()}\n{''.join(output_lines[-120:])}"
     )
 
 
@@ -741,7 +793,7 @@ def wait_for_post_recover(state, proc, output_lines, deadline):
             and state.recover_ws_seen.is_set()
             and state.recover_report_seen.is_set()
             and state.recover_ping_seen.is_set()
-            and state.task_result_seen.is_set()
+            and (not state.exec_enabled or state.task_result_seen.is_set())
         ):
             return
         if proc.poll() is not None:
@@ -760,17 +812,19 @@ def wait_for_post_recover(state, proc, output_lines, deadline):
 
 def run_ws(args):
     token = "v2-ws-token"
+    exec_enabled = not args.no_exec
+    enable_remote_control = exec_enabled or args.terminal
     exec_task_id = "exec-v2-ws"
     ping_task_id = 701
     tcp = TcpAcceptServer(("127.0.0.1", 0), TcpAcceptHandler)
     threading.Thread(target=tcp.serve_forever, daemon=True).start()
     ping_target = f"127.0.0.1:{tcp.server_address[1]}"
-    state = State(token, exec_task_id, ping_task_id, ping_target)
+    state = State(token, exec_enabled, exec_task_id, exec_command(), ping_task_id, ping_target, terminal_enabled=args.terminal)
     server = QuietThreadingHTTPServer(("127.0.0.1", 0), make_ws_handler(state))
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     endpoint = f"http://127.0.0.1:{server.server_address[1]}"
-    proc, output_lines, deadline = run_agent(args.agent, endpoint, token, args.timeout, 2)
+    proc, output_lines, deadline = run_agent(args.agent, endpoint, token, args.timeout, 2, not enable_remote_control)
     try:
         wait_for_ws(state, proc, output_lines, deadline)
         print("mock komari v2 websocket e2e ok")
@@ -788,17 +842,18 @@ def run_ws(args):
 
 def run_post_fallback(args):
     token = "v2-post-token"
+    exec_enabled = not args.no_exec
     exec_task_id = "exec-v2-post"
     ping_task_id = 702
     tcp = TcpAcceptServer(("127.0.0.1", 0), TcpAcceptHandler)
     threading.Thread(target=tcp.serve_forever, daemon=True).start()
     ping_target = f"127.0.0.1:{tcp.server_address[1]}"
-    state = State(token, exec_task_id, ping_task_id, ping_target)
+    state = State(token, exec_enabled, exec_task_id, exec_command(), ping_task_id, ping_target)
     server = QuietThreadingHTTPServer(("127.0.0.1", 0), make_post_fallback_handler(state))
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     endpoint = f"http://127.0.0.1:{server.server_address[1]}"
-    proc, output_lines, deadline = run_agent(args.agent, endpoint, token, args.timeout, 2)
+    proc, output_lines, deadline = run_agent(args.agent, endpoint, token, args.timeout, 2, args.no_exec)
     try:
         wait_for_post_fallback(state, proc, output_lines, deadline)
         print("mock komari v2 post fallback e2e ok")
@@ -816,17 +871,18 @@ def run_post_fallback(args):
 
 def run_post_recover(args):
     token = "v2-recover-token"
+    exec_enabled = not args.no_exec
     exec_task_id = "exec-v2-recover"
     ping_task_id = 703
     tcp = TcpAcceptServer(("127.0.0.1", 0), TcpAcceptHandler)
     threading.Thread(target=tcp.serve_forever, daemon=True).start()
     ping_target = f"127.0.0.1:{tcp.server_address[1]}"
-    state = State(token, exec_task_id, ping_task_id, ping_target)
+    state = State(token, exec_enabled, exec_task_id, exec_command(), ping_task_id, ping_target)
     server = QuietThreadingHTTPServer(("127.0.0.1", 0), make_post_fallback_handler(state, recover_ws=True))
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     endpoint = f"http://127.0.0.1:{server.server_address[1]}"
-    proc, output_lines, deadline = run_agent(args.agent, endpoint, token, args.timeout, 2)
+    proc, output_lines, deadline = run_agent(args.agent, endpoint, token, args.timeout, 2, args.no_exec)
     try:
         wait_for_post_recover(state, proc, output_lines, deadline)
         print("mock komari v2 post recovery e2e ok")
@@ -849,14 +905,18 @@ def main():
     ws = sub.add_parser("ws")
     ws.add_argument("agent")
     ws.add_argument("--timeout", type=float, default=30.0)
+    ws.add_argument("--no-exec", action="store_true")
+    ws.add_argument("--terminal", action="store_true")
 
     post = sub.add_parser("post-fallback")
     post.add_argument("agent")
     post.add_argument("--timeout", type=float, default=30.0)
+    post.add_argument("--no-exec", action="store_true")
 
     recover = sub.add_parser("post-recover")
     recover.add_argument("agent")
     recover.add_argument("--timeout", type=float, default=35.0)
+    recover.add_argument("--no-exec", action="store_true")
 
     args = parser.parse_args()
     if args.mode == "ws":
