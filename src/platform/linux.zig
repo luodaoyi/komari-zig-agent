@@ -28,7 +28,7 @@ const LinuxStatfs = extern struct {
 
 var sample_mutex: compat.Mutex = .{};
 var cache_mutex: compat.Mutex = .{};
-var previous_network: ?NetworkSample = null;
+var previous_network: ?common.NetworkSample = null;
 var previous_cpu: ?CpuSample = null;
 var cached_disk: ?CachedDiskSample = null;
 var cached_connections: ?CachedConnectionsSample = null;
@@ -46,20 +46,16 @@ const CacheKey = struct {
     hash: u64,
 };
 
-const NetworkSample = struct {
-    total_up: u64,
-    total_down: u64,
-    timestamp_ms: i64,
-    host_proc: []const u8,
-    include_nics: []const u8,
-    exclude_nics: []const u8,
-};
-
 /// Linux collectors and parsers for system snapshots and filters.
-pub const CpuStat = struct {
-    idle: u64,
-    total: u64,
-};
+pub const cpuUsagePercent = common.cpuUsagePercent;
+pub const perSecond = common.perSecond;
+pub const normalizeArch = common.normalizeArch;
+pub const globMatch = compat.globMatch;
+pub const CpuStat = common.CpuTimes;
+
+pub fn shouldIncludeNetworkInterface(name: []const u8, include_nics: []const u8, exclude_nics: []const u8) bool {
+    return common.shouldIncludeNetworkInterface(name, include_nics, exclude_nics, .linux);
+}
 
 const CpuSample = struct {
     stat: CpuStat,
@@ -121,16 +117,6 @@ pub fn snapshot(options: common.SnapshotOptions) !common.Snapshot {
         .process = try cachedProcessCount(options.host_proc),
         .gpu_json = if (options.enable_gpu) gpuReportJson(std.heap.page_allocator) catch "" else "",
     };
-}
-
-pub fn normalizeArch(arch: []const u8) []const u8 {
-    if (std.mem.eql(u8, arch, "x86_64")) return "amd64";
-    if (std.mem.eql(u8, arch, "aarch64")) return "arm64";
-    if (std.mem.eql(u8, arch, "x86")) return "386";
-    if (std.mem.eql(u8, arch, "i386")) return "386";
-    if (std.mem.eql(u8, arch, "arm")) return "arm";
-    if (std.mem.eql(u8, arch, "loongarch64")) return "loong64";
-    return arch;
 }
 
 fn cpuCoreCount() !u32 {
@@ -1178,7 +1164,7 @@ fn diskInfoWithMountpoints(include_mountpoints: []const u8) !common.DiskInfo {
     }
 
     var mounts_buf: [64 * 1024]u8 = undefined;
-    const stack_mounts = readSmallFile("/proc/mounts", &mounts_buf) orelse return .{};
+    const stack_mounts = compat.readSmallFile("/proc/mounts", &mounts_buf) orelse return .{};
     const heap_mounts = if (stack_mounts.len == mounts_buf.len)
         compat.readFileAlloc(allocator, "/proc/mounts", 1024 * 1024) catch return .{}
     else
@@ -1292,7 +1278,7 @@ fn diskUsageForMount(allocator: std.mem.Allocator, mountpoint: []const u8, df_ma
     if (df_map.*) |*map| {
         if (map.get(mountpoint)) |usage| return usage;
     }
-    return diskUsageFromDf(allocator, mountpoint);
+    return mountedDiskUsage(allocator, mountpoint);
 }
 
 fn diskUsageNative(mountpoint: []const u8) !common.DiskInfo {
@@ -1344,17 +1330,10 @@ pub fn parseDfOutput(allocator: std.mem.Allocator, output: []const u8) !std.Stri
     return map;
 }
 
-fn diskUsageFromDf(allocator: std.mem.Allocator, mountpoint: []const u8) !common.DiskInfo {
+fn mountedDiskUsage(allocator: std.mem.Allocator, mountpoint: []const u8) !common.DiskInfo {
     const output = try commandOutput(allocator, &.{ "df", "-P", "-B1", mountpoint });
     defer allocator.free(output);
-    var lines = std.mem.splitScalar(u8, output, '\n');
-    _ = lines.next();
-    const data = lines.next() orelse return error.BadDfOutput;
-    var fields = std.mem.tokenizeAny(u8, data, " \t");
-    _ = fields.next() orelse return error.BadDfOutput;
-    const total = try std.fmt.parseInt(u64, fields.next() orelse return error.BadDfOutput, 10);
-    const used = try std.fmt.parseInt(u64, fields.next() orelse return error.BadDfOutput, 10);
-    return .{ .total = total, .used = used };
+    return common.diskUsageFromDf(output, 1);
 }
 
 fn networkInfo(options: common.SnapshotOptions) !common.NetworkInfo {
@@ -1365,7 +1344,7 @@ fn networkInfo(options: common.SnapshotOptions) !common.NetworkInfo {
     defer sample_mutex.unlock();
 
     if (previous_network) |previous| {
-        if (networkSampleMatches(previous, options)) {
+        if (common.networkSampleMatches(previous, options)) {
             const elapsed_ms: u64 = @intCast(@max(now_ms - previous.timestamp_ms, 0));
             current.up = perSecond(current.totalUp, previous.total_up, elapsed_ms);
             current.down = perSecond(current.totalDown, previous.total_down, elapsed_ms);
@@ -1386,12 +1365,6 @@ fn networkInfo(options: common.SnapshotOptions) !common.NetworkInfo {
         current.totalDown = totals.down;
     }
     return current;
-}
-
-fn networkSampleMatches(previous: NetworkSample, options: common.SnapshotOptions) bool {
-    return std.mem.eql(u8, previous.host_proc, options.host_proc) and
-        std.mem.eql(u8, previous.include_nics, options.include_nics) and
-        std.mem.eql(u8, previous.exclude_nics, options.exclude_nics);
 }
 
 fn sampleNetworkCounters(options: common.SnapshotOptions) !common.NetworkInfo {
@@ -1438,14 +1411,6 @@ pub fn parseCpuStat(bytes: []const u8) ?CpuStat {
     var total: u64 = 0;
     for (values[0..count]) |value| total += value;
     return .{ .idle = values[3] + if (count > 4) values[4] else 0, .total = total };
-}
-
-pub fn cpuUsagePercent(previous: CpuStat, current: CpuStat) f64 {
-    if (current.total <= previous.total or current.idle < previous.idle) return 0.001;
-    const total_delta = current.total - previous.total;
-    const idle_delta = current.idle - previous.idle;
-    if (total_delta == 0 or total_delta < idle_delta) return 0.001;
-    return (@as(f64, @floatFromInt(total_delta - idle_delta)) / @as(f64, @floatFromInt(total_delta))) * 100.0;
 }
 
 fn connectionsInfo(host_proc: []const u8) !common.ConnectionInfo {
@@ -1525,11 +1490,6 @@ fn countProcNetConnectionsFile(path: []const u8) u64 {
     return count;
 }
 
-pub fn perSecond(current: u64, previous: u64, elapsed_ms: u64) u64 {
-    if (current <= previous or elapsed_ms == 0) return 0;
-    return ((current - previous) * 1000) / elapsed_ms;
-}
-
 pub fn cacheFresh(now_ms: i64, timestamp_ms: i64, ttl_ms: u64) bool {
     if (now_ms < timestamp_ms) return false;
     return @as(u64, @intCast(now_ms - timestamp_ms)) < ttl_ms;
@@ -1565,34 +1525,6 @@ pub fn parseProcNetDev(bytes: []const u8, include_nics: []const u8, exclude_nics
         total_up += tx;
     }
     return .{ .totalUp = total_up, .totalDown = total_down };
-}
-
-pub fn shouldIncludeNetworkInterface(name: []const u8, include_nics: []const u8, exclude_nics: []const u8) bool {
-    const excluded_prefixes = [_][]const u8{ "br", "cni", "docker", "podman", "flannel", "lo", "veth", "virbr", "vmbr", "tap", "fwbr", "fwpr" };
-    for (&excluded_prefixes) |prefix| {
-        if (std.mem.startsWith(u8, name, prefix)) return false;
-    }
-    if (include_nics.len != 0) return csvMatches(include_nics, name);
-    if (exclude_nics.len != 0 and csvMatches(exclude_nics, name)) return false;
-    return true;
-}
-
-fn csvMatches(csv: []const u8, needle: []const u8) bool {
-    var it = std.mem.splitScalar(u8, csv, ',');
-    while (it.next()) |part| {
-        if (globMatch(std.mem.trim(u8, part, " \t"), needle)) return true;
-    }
-    return false;
-}
-
-pub fn globMatch(pattern: []const u8, value: []const u8) bool {
-    if (std.mem.eql(u8, pattern, "*")) return true;
-    const star = std.mem.indexOfScalar(u8, pattern, '*') orelse return std.mem.eql(u8, pattern, value);
-    const prefix = pattern[0..star];
-    const suffix = pattern[star + 1 ..];
-    if (!std.mem.startsWith(u8, value, prefix)) return false;
-    if (suffix.len == 0) return true;
-    return std.mem.endsWith(u8, value, suffix);
 }
 
 fn cpuName(allocator: std.mem.Allocator) ![]const u8 {
@@ -1771,7 +1703,7 @@ pub fn parseMemInfo(bytes: []const u8, mode: MemMode) common.MemInfo {
 
 fn memInfoFromPath(path: []const u8, mode: MemMode) !common.MemInfo {
     var buf: [16 * 1024]u8 = undefined;
-    const bytes = readSmallFile(path, &buf) orelse return .{};
+    const bytes = compat.readSmallFile(path, &buf) orelse return .{};
     return parseMemInfo(bytes, mode);
 }
 
@@ -1798,7 +1730,7 @@ pub fn printMemoryCheck(
     report_raw_used: bool,
 ) !void {
     var buf: [16 * 1024]u8 = undefined;
-    const bytes = readSmallFile("/proc/meminfo", &buf) orelse "";
+    const bytes = compat.readSmallFile("/proc/meminfo", &buf) orelse "";
 
     try writer.writeAll("--- Memory Check ---\n");
     if (bytes.len != 0) {
@@ -1929,16 +1861,9 @@ fn readSmallProcFile(host_proc: []const u8, suffix: []const u8, buf: []u8) ?[]co
     if (host_proc.len == 0) {
         var path_buf: [64]u8 = undefined;
         const path = std.fmt.bufPrint(&path_buf, "/proc/{s}", .{suffix}) catch return null;
-        return readSmallFile(path, buf);
+        return compat.readSmallFile(path, buf);
     }
     const path = procPath(std.heap.page_allocator, host_proc, suffix) catch return null;
     defer std.heap.page_allocator.free(path);
-    return readSmallFile(path, buf);
-}
-
-fn readSmallFile(path: []const u8, buf: []u8) ?[]const u8 {
-    const file = compat.openFile(path, .{}) catch return null;
-    defer file.close(std.Options.debug_io);
-    const n = compat.readAll(file, buf) catch return null;
-    return buf[0..n];
+    return compat.readSmallFile(path, buf);
 }

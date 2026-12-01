@@ -58,3 +58,48 @@ test "freebsd netstat strips trailing asterisk from down interfaces" {
     try std.testing.expectEqualStrings("ixl0", names[0]);
     try std.testing.expectEqualStrings("ixl1", names[1]);
 }
+
+test "shared BSD netstat parser reads macOS and FreeBSD counters" {
+    const macos =
+        \\Name Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll
+        \\en0* 1500 <Link#4> 00:11:22:33:44:55 100 0 1000 200 0 3000 0
+        \\en1 1500 <Link#5> 00:11:22:33:44:56 1 0 100 2 0 200 0
+        \\lo0 16384 <Link#1> localhost 1 0 20 1 0 20 0
+        \\en0 1500 <Link#4>
+    ;
+    const freebsd_output =
+        \\Name Mtu Network Address Ipkts Ierrs Idrop Ibytes Opkts Oerrs Obytes Coll
+        \\ixl0* 1500 <Link#1> 100 0 0 1000 200 0 3000 0
+        \\ixl1 1500 <Link#2> 1 0 0 100 2 0 200 0
+        \\lo0 16384 <Link#3> 1 0 0 20 1 0 20 0
+        \\ixl0 1500 <Link#1>
+    ;
+    const cases = [_]struct { output: []const u8, included: []const u8, excluded: []const u8 }{
+        .{ .output = macos, .included = "en0", .excluded = "en1" },
+        .{ .output = freebsd_output, .included = "ixl0", .excluded = "ixl1" },
+    };
+    for (cases) |case| {
+        const totals = freebsd.parseNetstatFiltered(case.output, "", case.excluded);
+        try std.testing.expectEqual(@as(u64, 1000), totals.totalDown);
+        try std.testing.expectEqual(@as(u64, 3000), totals.totalUp);
+        const names = try freebsd.parseNetstatInterfaceNames(std.testing.allocator, case.output, "", case.excluded);
+        defer {
+            for (names) |name| std.testing.allocator.free(name);
+            std.testing.allocator.free(names);
+        }
+        try std.testing.expectEqual(@as(usize, 1), names.len);
+        try std.testing.expectEqualStrings(case.included, names[0]);
+    }
+}
+
+test "shared BSD ifconfig parser reads macOS addresses after a link-local address" {
+    const macos =
+        \\en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+        \\    inet6 fe80::1%en0 prefixlen 64 secured scopeid 0x4
+        \\    inet 192.0.2.10 netmask 0xffffff00 broadcast 192.0.2.255
+        \\    inet6 2001:db8::10 prefixlen 64 autoconf secured
+    ;
+    const parsed = freebsd.parseIfconfigLocalIp(macos, "en0", "");
+    try std.testing.expectEqualStrings("192.0.2.10", parsed.ipv4);
+    try std.testing.expectEqualStrings("2001:db8::10", parsed.ipv6);
+}

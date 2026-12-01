@@ -30,9 +30,7 @@ const builtin = @import("builtin");
 ///
 /// 反之，走 `std.c.*` 的调用返回的是有符号类型，`rc == -1` 成立，
 /// 继续用 `std.posix.errno` 即可。
-pub fn rawErrno(rc: usize) std.posix.E {
-    return std.os.linux.errno(rc);
-}
+pub const rawErrno = std.os.linux.errno;
 
 pub fn closeFd(fd: std.posix.fd_t) void {
     if (builtin.os.tag == .linux) {
@@ -206,4 +204,22 @@ pub fn setsid() !std.posix.pid_t {
         .SUCCESS => @intCast(rc),
         else => |err| std.posix.unexpectedErrno(err),
     };
+}
+
+pub fn writeFdOnce(fd: std.posix.fd_t, bytes: []const u8) !usize {
+    if (comptime builtin.os.tag == .linux and !builtin.link_libc) {
+        const rc = std.os.linux.write(@intCast(fd), bytes.ptr, bytes.len);
+        return switch (rawErrno(rc)) {
+            .SUCCESS => rc,
+            .INTR => error.Interrupted,
+            else => error.WriteFailed,
+        };
+    }
+    const rc = std.c.write(@intCast(fd), bytes.ptr, bytes.len);
+    if (rc < 0) {
+        const err = @as(std.posix.E, @enumFromInt(std.c._errno().*));
+        if (err == .INTR) return error.Interrupted;
+        return error.WriteFailed;
+    }
+    return @intCast(rc);
 }

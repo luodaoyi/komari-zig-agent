@@ -128,3 +128,10 @@ pub fn readAll(file: std.Io.File, buf: []u8) !usize {
     }
     return total;
 }
+
+pub fn readSmallFile(path: []const u8, buf: []u8) ?[]const u8 {
+    const file = openFile(path, .{}) catch return null;
+    defer file.close(std.Options.debug_io);
+    const n = readAll(file, buf) catch return null;
+    return buf[0..n];
+}
