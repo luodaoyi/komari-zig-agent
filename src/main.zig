@@ -109,6 +109,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         defer freeStringSlice(allocator, nics);
         if (netstatic.startOrContinueWithConfig(.{ .nics = nics, .host_proc = cfg.host_proc })) |_| {
             netstatic_active.store(true, .release);
+            netstatic.save() catch |err|
+                try stdout.print("Failed to save netstatic state: {s}\n", .{@errorName(err)});
         } else |err| {
             try stdout.print("Failed to start netstatic monitoring: {s}; existing state file was not modified\n", .{@errorName(err)});
         }

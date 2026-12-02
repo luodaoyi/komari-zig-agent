@@ -149,17 +149,26 @@ fn startRuntime(rt: *Runtime, initial_cfg: NetStaticConfig) !void {
     rt.stop_event.reset();
     // Unlock before rollback so a newly spawned worker can observe the stop event.
     errdefer joinWorkers(rt);
-    rt.mutex.lock();
-    defer rt.mutex.unlock();
-    std.mem.swap(SampleMap, &rt.interfaces, &loaded.interfaces);
-    std.mem.swap(NetStaticConfig, &rt.config, &loaded.config);
-    errdefer {
-        std.mem.swap(NetStaticConfig, &rt.config, &loaded.config);
+    {
+        rt.mutex.lock();
+        defer rt.mutex.unlock();
         std.mem.swap(SampleMap, &rt.interfaces, &loaded.interfaces);
+        std.mem.swap(NetStaticConfig, &rt.config, &loaded.config);
+        errdefer {
+            std.mem.swap(NetStaticConfig, &rt.config, &loaded.config);
+            std.mem.swap(SampleMap, &rt.interfaces, &loaded.interfaces);
+        }
+        rt.sampler_thread = try std.Thread.spawn(.{ .stack_size = worker_stack_size }, sampleLoop, .{rt});
+        rt.saver_thread = try std.Thread.spawn(.{ .stack_size = worker_stack_size }, saveLoop, .{rt});
+        rt.monthly.valid = false;
     }
-    rt.sampler_thread = try std.Thread.spawn(.{ .stack_size = worker_stack_size }, sampleLoop, .{rt});
-    rt.saver_thread = try std.Thread.spawn(.{ .stack_size = worker_stack_size }, saveLoop, .{rt});
-    rt.monthly.valid = false;
+}
+
+/// Persists the current netstatic state without flushing pending samples.
+pub fn save() !void {
+    runtime.lifecycle_mutex.lock();
+    defer runtime.lifecycle_mutex.unlock();
+    try saveToFile(&runtime, false);
 }
 
 pub fn stop() !void {
