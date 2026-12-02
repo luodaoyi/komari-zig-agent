@@ -14,6 +14,7 @@ pub const NetStaticConfig = struct {
     detect_interval: f64 = 2,
     save_interval: f64 = 600,
     nics: []const []const u8 = &.{},
+    host_proc: []const u8 = "",
 };
 
 pub const Store = struct {
@@ -80,6 +81,8 @@ const MIB_IF_TABLE2 = extern struct {
     Table: [1]MIB_IF_ROW2,
 };
 
+const IF_OPER_STATUS_UP: u32 = 1;
+const IF_ROW_FILTER_INTERFACE: u8 = 1 << 1;
 const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 const NET_IF_ACCESS_LOOPBACK: u32 = 1;
 
@@ -87,169 +90,245 @@ extern "iphlpapi" fn GetIfTable2(table: *?*MIB_IF_TABLE2) callconv(.winapi) wind
 
 extern "iphlpapi" fn FreeMibTable(memory: *anyopaque) callconv(.winapi) void;
 
+const io = std.Options.debug_io;
+const state_file = "net_static.json";
+
 const Runtime = struct {
     allocator: std.mem.Allocator,
+    state_dir: ?std.Io.Dir = null,
+    lifecycle_mutex: compat.Mutex = .{},
+    save_mutex: compat.Mutex = .{},
     mutex: compat.Mutex = .{},
-    running: bool = false,
-    stop_requested: bool = false,
-    interfaces: SampleMap,
-    cache: SampleMap,
-    last: CounterMap,
+    stop_event: std.Io.Event = .unset,
+    sampler_thread: ?std.Thread = null,
+    saver_thread: ?std.Thread = null,
+    interfaces: SampleMap = .empty,
+    cache: SampleMap = .empty,
+    last: CounterMap = .empty,
     config: NetStaticConfig = .{},
+    config_generation: u64 = 0,
+    monthly: MonthlyCache = .{},
 };
 
-var runtime: ?*Runtime = null;
+var runtime: Runtime = .{ .allocator = std.heap.page_allocator };
 
 pub fn startOrContinue() !void {
-    const allocator = std.heap.page_allocator;
-    const rt = try getRuntime(allocator);
-    {
-        rt.mutex.lock();
-        defer rt.mutex.unlock();
-        if (rt.running) return;
-        try loadFromFileLocked(rt);
-        rt.running = true;
-        rt.stop_requested = false;
+    try startRuntime(&runtime);
+}
+
+fn startRuntime(rt: *Runtime) !void {
+    rt.lifecycle_mutex.lock();
+    defer rt.lifecycle_mutex.unlock();
+    if (rt.sampler_thread != null) return;
+
+    var loaded: Runtime = .{ .allocator = rt.allocator, .config = rt.config };
+    defer deinitSampleMap(&loaded.interfaces, rt.allocator);
+    const dir = rt.state_dir orelse std.Io.Dir.cwd();
+    const bytes = dir.readFileAlloc(io, state_file, rt.allocator, .limited(64 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    if (bytes) |data| {
+        defer rt.allocator.free(data);
+        try parseNetStaticJsonInto(&loaded, data);
+        purgeExpiredLocked(&loaded, nowUnix());
     }
 
-    const sampler = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, sampleLoop, .{rt});
-    sampler.detach();
-    const saver = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, saveLoop, .{rt});
-    saver.detach();
+    rt.stop_event.reset();
+    // Unlock before rollback so a newly spawned worker can observe the stop event.
+    errdefer joinWorkers(rt);
+    rt.mutex.lock();
+    defer rt.mutex.unlock();
+    rt.sampler_thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, sampleLoop, .{rt});
+    rt.saver_thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, saveLoop, .{rt});
+    std.mem.swap(SampleMap, &rt.interfaces, &loaded.interfaces);
+    rt.config = loaded.config;
+    rt.monthly.valid = false;
 }
 
 pub fn stop() !void {
-    const rt = runtime orelse return;
+    try stopRuntime(&runtime);
+}
+
+fn stopRuntime(rt: *Runtime) !void {
+    rt.lifecycle_mutex.lock();
+    defer rt.lifecycle_mutex.unlock();
+    const running = rt.sampler_thread != null;
+    joinWorkers(rt);
+    defer clearRuntime(rt);
+    if (running) try saveToFile(rt, true);
+}
+
+fn joinWorkers(rt: *Runtime) void {
+    rt.stop_event.set(io);
+    if (rt.sampler_thread) |thread| thread.join();
+    if (rt.saver_thread) |thread| thread.join();
+    rt.sampler_thread = null;
+    rt.saver_thread = null;
+}
+
+fn clearRuntime(rt: *Runtime) void {
     rt.mutex.lock();
-    rt.stop_requested = true;
-    flushCacheLocked(rt, nowUnix());
-    purgeExpiredLocked(rt);
-    try saveToFileLocked(rt);
-    rt.running = false;
-    rt.mutex.unlock();
+    defer rt.mutex.unlock();
+    deinitSampleMap(&rt.interfaces, rt.allocator);
+    deinitSampleMap(&rt.cache, rt.allocator);
+    deinitCounterMap(&rt.last, rt.allocator);
+    rt.last = .empty;
+    freeNics(rt.allocator, rt.config.nics);
+    rt.allocator.free(rt.config.host_proc);
+    rt.config = .{};
+    rt.allocator.free(rt.monthly.include_nics);
+    rt.allocator.free(rt.monthly.exclude_nics);
+    rt.monthly = .{};
 }
 
 pub fn setNewConfig(new_cfg: NetStaticConfig) !void {
-    const rt = try getRuntime(std.heap.page_allocator);
+    try configureRuntime(&runtime, new_cfg);
+}
+
+fn configureRuntime(rt: *Runtime, new_cfg: NetStaticConfig) !void {
+    rt.lifecycle_mutex.lock();
+    defer rt.lifecycle_mutex.unlock();
+    try applyConfig(rt, new_cfg);
+    try saveToFile(rt, false);
+}
+
+fn applyConfig(rt: *Runtime, new_cfg: NetStaticConfig) !void {
+    const nics = try copyNics(rt.allocator, new_cfg.nics);
+    errdefer freeNics(rt.allocator, nics);
+    const host_proc = try rt.allocator.dupe(u8, new_cfg.host_proc);
+
     rt.mutex.lock();
     defer rt.mutex.unlock();
     if (new_cfg.data_preserve_day != 0) rt.config.data_preserve_day = new_cfg.data_preserve_day;
     if (new_cfg.detect_interval != 0) rt.config.detect_interval = new_cfg.detect_interval;
     if (new_cfg.save_interval != 0) rt.config.save_interval = new_cfg.save_interval;
-    rt.config.nics = new_cfg.nics;
+    if (!std.mem.eql(u8, rt.config.host_proc, host_proc)) {
+        deinitCounterMap(&rt.last, rt.allocator);
+        rt.last = .empty;
+    }
+    freeNics(rt.allocator, rt.config.nics);
+    rt.allocator.free(rt.config.host_proc);
+    rt.config.nics = nics;
+    rt.config.host_proc = host_proc;
+    rt.config_generation += 1;
     pruneUnmonitoredLocked(rt);
-    purgeExpiredLocked(rt);
-    try saveToFileLocked(rt);
+    purgeExpiredLocked(rt, nowUnix());
+}
+
+fn copyNics(allocator: std.mem.Allocator, nics: []const []const u8) ![]const []const u8 {
+    const owned = try allocator.alloc([]const u8, nics.len);
+    errdefer allocator.free(owned);
+    var count: usize = 0;
+    errdefer for (owned[0..count]) |nic| allocator.free(nic);
+    for (nics, owned) |nic, *copy| {
+        copy.* = try allocator.dupe(u8, nic);
+        count += 1;
+    }
+    return owned;
+}
+
+fn freeNics(allocator: std.mem.Allocator, nics: []const []const u8) void {
+    for (nics) |nic| allocator.free(nic);
+    allocator.free(nics);
 }
 
 pub fn applyMonthlyTotalsFiltered(allocator: std.mem.Allocator, reset_day: i32, include_nics: []const u8, exclude_nics: []const u8) Totals {
+    _ = allocator;
     if (reset_day < 1 or reset_day > 31) return .{ .up = 0, .down = 0 };
-    startOrContinue() catch {};
-    const start: u64 = @intCast(lastResetDate(reset_day, compat.unixTimestamp()));
-    const end: u64 = @intCast(compat.unixTimestamp());
-    return totalTrafficBetween(allocator, start, end, include_nics, exclude_nics) catch .{ .up = 0, .down = 0 };
+    startOrContinue() catch |err| std.log.warn("netstatic start failed: {s}", .{@errorName(err)});
+    runtime.mutex.lock();
+    defer runtime.mutex.unlock();
+    const end = nowUnix();
+    const start: u64 = @intCast(lastResetDate(reset_day, @intCast(end)));
+    return monthlyTotalsLocked(&runtime, start, end, include_nics, exclude_nics) catch |err| {
+        std.log.warn("netstatic monthly cache failed: {s}", .{@errorName(err)});
+        return trafficBetweenLocked(&runtime, start, end, include_nics, exclude_nics);
+    };
 }
 
 pub fn totalTrafficBetween(allocator: std.mem.Allocator, start: u64, end: u64, include_nics: []const u8, exclude_nics: []const u8) !Totals {
     _ = allocator;
-    const rt = try getRuntime(std.heap.page_allocator);
-    rt.mutex.lock();
-    defer rt.mutex.unlock();
+    runtime.mutex.lock();
+    defer runtime.mutex.unlock();
+    return trafficBetweenLocked(&runtime, start, end, include_nics, exclude_nics);
+}
+
+fn trafficBetweenLocked(rt: *Runtime, start: u64, end: u64, include_nics: []const u8, exclude_nics: []const u8) Totals {
     var totals = Totals{ .up = 0, .down = 0 };
-    sumMapBetween(&totals, rt.interfaces, start, end, include_nics, exclude_nics);
-    sumMapBetween(&totals, rt.cache, start, end, include_nics, exclude_nics);
+    _ = sumMapBetween(&totals, rt.interfaces, start, end, include_nics, exclude_nics);
+    _ = sumMapBetween(&totals, rt.cache, start, end, include_nics, exclude_nics);
     return totals;
 }
 
-fn getRuntime(allocator: std.mem.Allocator) !*Runtime {
-    if (runtime) |rt| return rt;
-    const rt = try allocator.create(Runtime);
-    rt.* = .{
-        .allocator = allocator,
-        .interfaces = .empty,
-        .cache = .empty,
-        .last = .empty,
-    };
-    runtime = rt;
-    return rt;
+fn waitForStop(rt: *Runtime, seconds: f64) bool {
+    const interval_ms: i64 = @intFromFloat(seconds * 1000);
+    const timeout: std.Io.Timeout = .{ .duration = .{
+        .raw = .fromMilliseconds(interval_ms),
+        .clock = .awake,
+    } };
+    const deadline = timeout.toDeadline(io);
+    while (!rt.stop_event.isSet()) {
+        rt.stop_event.waitTimeout(io, deadline) catch |err| switch (err) {
+            error.Canceled => return true,
+            error.Timeout => {
+                if (deadline.deadline.untilNow(io).raw.nanoseconds >= 0) {
+                    return rt.stop_event.isSet();
+                }
+            },
+        };
+    }
+    return true;
 }
 
 fn sampleLoop(rt: *Runtime) void {
     while (true) {
         rt.mutex.lock();
-        const stop_requested = rt.stop_requested;
-        const interval_ms: u64 = @intFromFloat(@max(rt.config.detect_interval, 0.1) * 1000);
+        const seconds = @max(rt.config.detect_interval, 0.1);
         rt.mutex.unlock();
-        if (stop_requested) return;
-        compat.sleep(interval_ms * std.time.ns_per_ms);
-        rt.mutex.lock();
-        sampleOnceLocked(rt) catch {};
-        rt.mutex.unlock();
+        if (waitForStop(rt, seconds)) return;
+        sampleOnce(rt) catch |err| std.log.warn("netstatic sample failed: {s}", .{@errorName(err)});
     }
 }
 
 fn saveLoop(rt: *Runtime) void {
     while (true) {
         rt.mutex.lock();
-        const stop_requested = rt.stop_requested;
-        const interval_ms: u64 = @intFromFloat(@max(rt.config.save_interval, 1) * 1000);
+        const seconds = @max(rt.config.save_interval, 1);
         rt.mutex.unlock();
-        if (stop_requested) return;
-        compat.sleep(interval_ms * std.time.ns_per_ms);
+        if (waitForStop(rt, seconds)) return;
+        saveToFile(rt, true) catch |err| std.log.warn("netstatic save failed: {s}", .{@errorName(err)});
+    }
+}
+
+fn sampleOnce(rt: *Runtime) !void {
+    const config = blk: {
         rt.mutex.lock();
-        flushCacheLocked(rt, nowUnix());
-        purgeExpiredLocked(rt);
-        saveToFileLocked(rt) catch {};
-        rt.mutex.unlock();
-    }
-}
-
-fn sampleOnceLocked(rt: *Runtime) !void {
-    if (builtin.os.tag == .windows) {
-        var counters = try readWindowsCounters(rt.allocator);
-        defer deinitCounterMap(&counters, rt.allocator);
-        return sampleCounterMapLocked(rt, &counters);
-    }
-    if (builtin.os.tag != .freebsd and builtin.os.tag != .macos) {
-        return sampleProcNetDevOnceLocked(rt);
-    }
-    var counters = try readProcNetDev(rt.allocator);
+        defer rt.mutex.unlock();
+        break :blk .{
+            .generation = rt.config_generation,
+            .host_proc = try rt.allocator.dupe(u8, rt.config.host_proc),
+        };
+    };
+    defer rt.allocator.free(config.host_proc);
+    var counters = switch (builtin.os.tag) {
+        .windows => try readWindowsCounters(rt.allocator),
+        .freebsd, .macos => try readNetstatCounters(rt.allocator),
+        else => try readProcNetDev(rt.allocator, config.host_proc),
+    };
     defer deinitCounterMap(&counters, rt.allocator);
-    try sampleCounterMapLocked(rt, &counters);
+
+    rt.mutex.lock();
+    defer rt.mutex.unlock();
+    if (rt.stop_event.isSet() or config.generation != rt.config_generation) return;
+    try sampleCounterMapLocked(rt, &counters, nowUnix());
 }
 
-fn sampleCounterMapLocked(rt: *Runtime, counters: *CounterMap) !void {
-    const ts = nowUnix();
+fn sampleCounterMapLocked(rt: *Runtime, counters: *CounterMap, ts: u64) !void {
+    advanceMonthlyLocked(rt, ts);
     var it = counters.iterator();
     while (it.next()) |entry| {
         try sampleCounterLocked(rt, ts, entry.key_ptr.*, entry.value_ptr.*);
-    }
-}
-
-fn sampleProcNetDevOnceLocked(rt: *Runtime) !void {
-    var buf: [64 * 1024]u8 = undefined;
-    const bytes = compat.readSmallFile("/proc/net/dev", &buf) orelse return;
-    if (bytes.len == buf.len) {
-        var counters = try readProcNetDev(rt.allocator);
-        defer deinitCounterMap(&counters, rt.allocator);
-        return sampleCounterMapLocked(rt, &counters);
-    }
-    const ts = nowUnix();
-    var lines = std.mem.splitScalar(u8, bytes, '\n');
-    while (lines.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const name = std.mem.trim(u8, line[0..colon], " \t");
-        var fields = std.mem.tokenizeAny(u8, line[colon + 1 ..], " \t");
-        const rx = std.fmt.parseInt(u64, fields.next() orelse "0", 10) catch 0;
-        var idx: usize = 1;
-        var tx: u64 = 0;
-        while (fields.next()) |field| : (idx += 1) {
-            if (idx == 8) {
-                tx = std.fmt.parseInt(u64, field, 10) catch 0;
-                break;
-            }
-        }
-        try sampleCounterLocked(rt, ts, name, .{ .tx = tx, .rx = rx });
     }
 }
 
@@ -259,84 +338,158 @@ fn sampleCounterLocked(rt: *Runtime, ts: u64, name: []const u8, current: Counter
         const previous = rt.last.values()[idx];
         const dtx = safeDelta(current.tx, previous.tx);
         const drx = safeDelta(current.rx, previous.rx);
-        if (dtx != 0 or drx != 0) try appendSample(&rt.cache, rt.allocator, name, .{ .timestamp = ts, .tx = dtx, .rx = drx });
+        if (dtx != 0 or drx != 0) {
+            const sample: TrafficData = .{ .timestamp = ts, .tx = dtx, .rx = drx };
+            try appendSample(&rt.cache, rt.allocator, name, sample);
+            adjustMonthlyLocked(rt, name, sample, .add);
+        }
         rt.last.values()[idx] = current;
     } else {
-        try rt.last.put(rt.allocator, try rt.allocator.dupe(u8, name), current);
+        const entry = try getOwnedEntry(&rt.last, rt.allocator, name);
+        entry.value_ptr.* = current;
     }
 }
 
-fn readProcNetDev(allocator: std.mem.Allocator) !CounterMap {
-    if (builtin.os.tag == .freebsd or builtin.os.tag == .macos) return readNetstatCounters(allocator);
-    var result: CounterMap = .empty;
-    const bytes = compat.readFileAlloc(allocator, "/proc/net/dev", 1024 * 1024) catch return result;
+fn getOwnedEntry(map: anytype, allocator: std.mem.Allocator, name: []const u8) !@TypeOf(map.*).GetOrPutResult {
+    const entry = try map.getOrPut(allocator, name);
+    if (!entry.found_existing) {
+        errdefer _ = map.orderedRemoveAt(map.count() - 1);
+        entry.key_ptr.* = try allocator.dupe(u8, name);
+    }
+    return entry;
+}
+
+fn readProcNetDev(allocator: std.mem.Allocator, host_proc: []const u8) !CounterMap {
+    const path = try std.fs.path.join(allocator, &.{ if (host_proc.len == 0) "/proc" else host_proc, "net", "dev" });
+    defer allocator.free(path);
+    var buffer: [16 * 1024]u8 = undefined;
+    const len = blk: {
+        const file = try compat.openFile(path, .{});
+        defer file.close(io);
+        break :blk try compat.readAll(file, &buffer);
+    };
+    if (len < buffer.len) return parseProcNetDev(allocator, buffer[0..len]);
+
+    const bytes = try compat.readFileAlloc(allocator, path, 1024 * 1024);
     defer allocator.free(bytes);
+    return parseProcNetDev(allocator, bytes);
+}
+
+/// Returns owned interface names from the configured Linux proc root.
+pub fn listProcNics(allocator: std.mem.Allocator, host_proc: []const u8, include_nics: []const u8, exclude_nics: []const u8) ![]const []const u8 {
+    var counters = try readProcNetDev(allocator, host_proc);
+    defer counters.deinit(allocator);
+    errdefer for (counters.keys()) |name| allocator.free(name);
+    var nics: std.ArrayList([]const u8) = .empty;
+    defer nics.deinit(allocator);
+    for (counters.keys()) |name| {
+        if (shouldInclude(name, include_nics, exclude_nics)) try nics.append(allocator, name);
+    }
+    const owned = try nics.toOwnedSlice(allocator);
+    for (counters.keys()) |name| {
+        if (!shouldInclude(name, include_nics, exclude_nics)) allocator.free(name);
+    }
+    return owned;
+}
+
+fn parseProcNetDev(allocator: std.mem.Allocator, bytes: []const u8) !CounterMap {
+    var result: CounterMap = .empty;
+    errdefer deinitCounterMap(&result, allocator);
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     while (lines.next()) |line| {
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
         const name = std.mem.trim(u8, line[0..colon], " \t");
-        var fields = std.mem.tokenizeAny(u8, line[colon + 1 ..], " \t");
-        const rx = std.fmt.parseInt(u64, fields.next() orelse "0", 10) catch 0;
-        var idx: usize = 1;
-        var tx: u64 = 0;
-        while (fields.next()) |field| : (idx += 1) {
-            if (idx == 8) {
-                tx = std.fmt.parseInt(u64, field, 10) catch 0;
-                break;
-            }
-        }
-        try result.put(allocator, try allocator.dupe(u8, name), .{ .tx = tx, .rx = rx });
+        var fields = std.mem.tokenizeAny(u8, line[colon + 1 ..], " \t\r");
+        const rx = std.fmt.parseInt(u64, fields.next() orelse continue, 10) catch continue;
+        for (0..7) |_| _ = fields.next();
+        const tx = std.fmt.parseInt(u64, fields.next() orelse continue, 10) catch continue;
+        const entry = try getOwnedEntry(&result, allocator, name);
+        entry.value_ptr.* = .{ .tx = tx, .rx = rx };
     }
     return result;
 }
 
 fn readNetstatCounters(allocator: std.mem.Allocator) !CounterMap {
-    var result: CounterMap = .empty;
-    const out = commandOutput(allocator, &.{ "netstat", "-ibn" }) catch return result;
+    const out = try commandOutput(allocator, &.{ "netstat", "-ibn" });
     defer allocator.free(out);
-    var lines = std.mem.splitScalar(u8, out, '\n');
-    _ = lines.next();
-    while (lines.next()) |line| {
-        var fields = std.mem.tokenizeAny(u8, line, " \t");
-        const name = fields.next() orelse continue;
-        if (std.mem.eql(u8, name, "lo0")) continue;
-        var vals: [12][]const u8 = undefined;
-        var n: usize = 0;
-        while (fields.next()) |f| : (n += 1) {
-            if (n < vals.len) vals[n] = f;
+    return parseNetstatCounters(allocator, out);
+}
+
+fn parseNetstatCounters(allocator: std.mem.Allocator, bytes: []const u8) !CounterMap {
+    var result: CounterMap = .empty;
+    errdefer deinitCounterMap(&result, allocator);
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    var header = std.mem.tokenizeAny(u8, lines.next() orelse return result, " \t\r");
+    var columns: usize = 0;
+    var rx_column: ?usize = null;
+    var tx_column: ?usize = null;
+    while (header.next()) |field| : (columns += 1) {
+        if (std.mem.eql(u8, field, "Ibytes")) rx_column = columns;
+        if (std.mem.eql(u8, field, "Obytes")) tx_column = columns;
+    }
+    const rx_from_end = columns - (rx_column orelse return error.InvalidNetstatHeader);
+    const tx_from_end = columns - (tx_column orelse return error.InvalidNetstatHeader);
+
+    // A link row contains full interface counters. Prefer it regardless of row order.
+    const data = lines.rest();
+    for ([_]bool{ true, false }) |want_link| {
+        lines = std.mem.splitScalar(u8, data, '\n');
+        while (lines.next()) |line| {
+            var fields = std.mem.tokenizeAny(u8, line, " \t\r");
+            const name = std.mem.trimEnd(u8, fields.next() orelse continue, "*");
+            if (std.mem.eql(u8, name, "lo0")) continue;
+            _ = fields.next() orelse continue; // MTU
+            const network = fields.next() orelse continue;
+            if (std.mem.startsWith(u8, network, "<Link#") != want_link) continue;
+
+            // Count from the right because the Address column can be blank.
+            var stats = std.mem.tokenizeAny(u8, fields.rest(), " \t\r");
+            var count: usize = 0;
+            while (stats.next()) |_| count += 1;
+            if (count < @max(rx_from_end, tx_from_end)) continue;
+            stats.reset();
+            var counters: Counters = .{};
+            var index: usize = 0;
+            while (stats.next()) |field| : (index += 1) {
+                if (count - index == rx_from_end) counters.rx = std.fmt.parseInt(u64, field, 10) catch 0;
+                if (count - index == tx_from_end) counters.tx = std.fmt.parseInt(u64, field, 10) catch 0;
+            }
+            const entry = try getOwnedEntry(&result, allocator, name);
+            if (!entry.found_existing) entry.value_ptr.* = counters;
         }
-        if (n < 10) continue;
-        const rx = std.fmt.parseInt(u64, vals[5], 10) catch 0;
-        const tx = std.fmt.parseInt(u64, vals[8], 10) catch 0;
-        try result.put(allocator, try allocator.dupe(u8, name), .{ .tx = tx, .rx = rx });
     }
     return result;
 }
 
 fn readWindowsCounters(allocator: std.mem.Allocator) !CounterMap {
-    var result: CounterMap = .empty;
     var table_ptr: ?*MIB_IF_TABLE2 = null;
-    if (GetIfTable2(&table_ptr) != 0 or table_ptr == null) return result;
-    defer FreeMibTable(@ptrCast(table_ptr.?));
+    if (GetIfTable2(&table_ptr) != 0) return error.GetIfTableFailed;
+    const table = table_ptr orelse return error.GetIfTableFailed;
+    defer FreeMibTable(@ptrCast(table));
 
-    const table = table_ptr.?;
     const rows: [*]const MIB_IF_ROW2 = @ptrCast(&table.Table[0]);
-    for (0..table.NumEntries) |i| {
-        const row = rows[i];
-        const name = windowsInterfaceName(allocator, row) catch continue;
-        errdefer allocator.free(name);
-        if (name.len == 0) {
-            allocator.free(name);
-            continue;
-        }
-        if (isWindowsLoopbackInterface(row, name)) {
-            allocator.free(name);
-            continue;
-        }
-        try result.put(allocator, name, .{
-            .tx = row.OutOctets,
-            .rx = row.InOctets,
-        });
+    return parseWindowsCounters(allocator, rows[0..table.NumEntries]);
+}
+
+fn parseWindowsCounters(allocator: std.mem.Allocator, rows: []const MIB_IF_ROW2) !CounterMap {
+    var result: CounterMap = .empty;
+    errdefer deinitCounterMap(&result, allocator);
+    var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer seen.deinit(allocator);
+    for (rows) |row| {
+        if (row.OperStatus != IF_OPER_STATUS_UP) continue;
+        if (row.InterfaceAndOperStatusFlags & IF_ROW_FILTER_INTERFACE != 0) continue;
+        if (row.Type == IF_TYPE_SOFTWARE_LOOPBACK or row.AccessType == NET_IF_ACCESS_LOOPBACK) continue;
+        if (seen.contains(row.InterfaceLuid)) continue;
+        const name = windowsInterfaceName(allocator, row) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.DanglingSurrogateHalf, error.ExpectedSecondSurrogateHalf, error.UnexpectedSecondSurrogateHalf => continue,
+        };
+        defer allocator.free(name);
+        if (name.len == 0 or std.ascii.indexOfIgnoreCase(name, "loopback") != null) continue;
+        try seen.put(allocator, row.InterfaceLuid, {});
+        const entry = try getOwnedEntry(&result, allocator, name);
+        if (!entry.found_existing) entry.value_ptr.* = .{ .tx = row.OutOctets, .rx = row.InOctets };
     }
     return result;
 }
@@ -347,12 +500,6 @@ fn windowsInterfaceName(allocator: std.mem.Allocator, row: MIB_IF_ROW2) ![]const
     const desc_end = compat.utf16BufLen(&row.Description);
     if (desc_end != 0) return std.unicode.utf16LeToUtf8Alloc(allocator, row.Description[0..desc_end]);
     return allocator.dupe(u8, "");
-}
-
-fn isWindowsLoopbackInterface(row: MIB_IF_ROW2, name: []const u8) bool {
-    if (row.Type == IF_TYPE_SOFTWARE_LOOPBACK) return true;
-    if (row.AccessType == NET_IF_ACCESS_LOOPBACK) return true;
-    return std.ascii.indexOfIgnoreCase(name, "loopback") != null;
 }
 
 fn commandOutput(allocator: std.mem.Allocator, argv: []const []const u8) ![]u8 {
@@ -371,35 +518,43 @@ fn appendSample(map: *SampleMap, allocator: std.mem.Allocator, name: []const u8,
         return;
     }
     var list = SampleList.empty;
+    errdefer list.deinit(allocator);
     try list.append(allocator, sample);
-    try map.put(allocator, try allocator.dupe(u8, name), list);
+    const entry = try getOwnedEntry(map, allocator, name);
+    entry.value_ptr.* = list;
 }
 
-fn flushCacheLocked(rt: *Runtime, ts: u64) void {
+fn flushCacheLocked(rt: *Runtime, ts: u64) !void {
+    advanceMonthlyLocked(rt, ts);
     var it = rt.cache.iterator();
     while (it.next()) |entry| {
-        var tx: u64 = 0;
-        var rx: u64 = 0;
-        for (entry.value_ptr.items) |sample| {
-            tx += sample.tx;
-            rx += sample.rx;
+        const name = entry.key_ptr.*;
+        const list = entry.value_ptr;
+        var combined: TrafficData = .{ .timestamp = ts, .tx = 0, .rx = 0 };
+        for (list.items) |sample| {
+            combined.tx += sample.tx;
+            combined.rx += sample.rx;
         }
-        if (tx != 0 or rx != 0) appendSample(&rt.interfaces, rt.allocator, entry.key_ptr.*, .{ .timestamp = ts, .tx = tx, .rx = rx }) catch {};
-        entry.value_ptr.clearRetainingCapacity();
+        if (combined.tx != 0 or combined.rx != 0) {
+            try appendSample(&rt.interfaces, rt.allocator, name, combined);
+        }
+        for (list.items) |sample| adjustMonthlyLocked(rt, name, sample, .remove);
+        if (combined.tx != 0 or combined.rx != 0) adjustMonthlyLocked(rt, name, combined, .add);
+        list.clearRetainingCapacity();
     }
 }
 
-fn purgeExpiredLocked(rt: *Runtime) void {
-    const ttl: i64 = @intFromFloat(@max(rt.config.data_preserve_day, 1) * 24 * 3600);
-    const cutoff: u64 = @intCast(@max(compat.unixTimestamp() - ttl, 0));
-    purgeMap(rt.interfaces, cutoff);
-    purgeMap(rt.cache, cutoff);
+fn purgeExpiredLocked(rt: *Runtime, ts: u64) void {
+    const ttl: u64 = @intFromFloat(@max(rt.config.data_preserve_day, 1) * std.time.s_per_day);
+    const cutoff = ts -| ttl;
+    purgeMap(rt, rt.interfaces, cutoff);
+    purgeMap(rt, rt.cache, cutoff);
 }
 
 fn pruneUnmonitoredLocked(rt: *Runtime) void {
     if (rt.config.nics.len == 0) return;
     pruneCounterMap(&rt.last, rt.allocator, rt.config);
-    pruneSampleMap(&rt.cache, rt.allocator, rt.config);
+    pruneCacheLocked(rt);
 }
 
 fn pruneCounterMap(map: *CounterMap, allocator: std.mem.Allocator, cfg: NetStaticConfig) void {
@@ -415,21 +570,23 @@ fn pruneCounterMap(map: *CounterMap, allocator: std.mem.Allocator, cfg: NetStati
     }
 }
 
-fn pruneSampleMap(map: *SampleMap, allocator: std.mem.Allocator, cfg: NetStaticConfig) void {
+fn pruneCacheLocked(rt: *Runtime) void {
     var i: usize = 0;
-    while (i < map.count()) {
-        const name = map.keys()[i];
-        if (isNicAllowed(cfg, name)) {
+    while (i < rt.cache.count()) {
+        const name = rt.cache.keys()[i];
+        if (isNicAllowed(rt.config, name)) {
             i += 1;
             continue;
         }
-        map.values()[i].deinit(allocator);
-        allocator.free(name);
-        _ = map.orderedRemoveAt(i);
+        const list = &rt.cache.values()[i];
+        for (list.items) |sample| adjustMonthlyLocked(rt, name, sample, .remove);
+        list.deinit(rt.allocator);
+        rt.allocator.free(name);
+        rt.cache.orderedRemoveAt(i);
     }
 }
 
-fn purgeMap(map: SampleMap, cutoff: u64) void {
+fn purgeMap(rt: *Runtime, map: SampleMap, cutoff: u64) void {
     var it = map.iterator();
     while (it.next()) |entry| {
         var kept: usize = 0;
@@ -437,33 +594,105 @@ fn purgeMap(map: SampleMap, cutoff: u64) void {
             if (sample.timestamp >= cutoff) {
                 entry.value_ptr.items[kept] = sample;
                 kept += 1;
+            } else {
+                adjustMonthlyLocked(rt, entry.key_ptr.*, sample, .remove);
             }
         }
         entry.value_ptr.shrinkRetainingCapacity(kept);
     }
 }
 
-fn sumMapBetween(out: *Totals, map: SampleMap, start: u64, end: u64, include_nics: []const u8, exclude_nics: []const u8) void {
+// Cache one active reset window and filter pair. Range queries still read the sample history.
+const MonthlyCache = struct {
+    include_nics: []const u8 = "",
+    exclude_nics: []const u8 = "",
+    valid: bool = false,
+    start: u64 = 0,
+    end: u64 = 0,
+    next_sample: ?u64 = null,
+    totals: Totals = .{ .up = 0, .down = 0 },
+};
+
+fn monthlyTotalsLocked(rt: *Runtime, start: u64, end: u64, include_nics: []const u8, exclude_nics: []const u8) !Totals {
+    const monthly = &rt.monthly;
+    if (!std.mem.eql(u8, monthly.include_nics, include_nics) or
+        !std.mem.eql(u8, monthly.exclude_nics, exclude_nics))
+    {
+        const include = try rt.allocator.dupe(u8, include_nics);
+        errdefer rt.allocator.free(include);
+        const exclude = try rt.allocator.dupe(u8, exclude_nics);
+        rt.allocator.free(monthly.include_nics);
+        rt.allocator.free(monthly.exclude_nics);
+        monthly.include_nics = include;
+        monthly.exclude_nics = exclude;
+        monthly.valid = false;
+    }
+
+    advanceMonthlyLocked(rt, end);
+    if (!monthly.valid or monthly.start != start) {
+        monthly.start = start;
+        monthly.end = end;
+        monthly.totals = .{ .up = 0, .down = 0 };
+        monthly.next_sample = null;
+        for ([_]SampleMap{ rt.interfaces, rt.cache }) |map| {
+            monthly.next_sample = earlierSample(
+                monthly.next_sample,
+                sumMapBetween(&monthly.totals, map, start, end, include_nics, exclude_nics),
+            );
+        }
+        monthly.valid = true;
+    }
+    return monthly.totals;
+}
+
+fn advanceMonthlyLocked(rt: *Runtime, end: u64) void {
+    const monthly = &rt.monthly;
+    if (!monthly.valid) return;
+    // Persisted history can contain samples from before a wall-clock correction.
+    if (end < monthly.end or (monthly.next_sample != null and end >= monthly.next_sample.?)) {
+        monthly.valid = false;
+        return;
+    }
+    monthly.end = end;
+}
+
+fn adjustMonthlyLocked(rt: *Runtime, name: []const u8, sample: TrafficData, op: enum { add, remove }) void {
+    const monthly = &rt.monthly;
+    if (!monthly.valid or sample.timestamp < monthly.start or sample.timestamp > monthly.end) return;
+    if (!shouldInclude(name, monthly.include_nics, monthly.exclude_nics)) return;
+    switch (op) {
+        .add => {
+            monthly.totals.up += sample.tx;
+            monthly.totals.down += sample.rx;
+        },
+        .remove => {
+            monthly.totals.up -= sample.tx;
+            monthly.totals.down -= sample.rx;
+        },
+    }
+}
+
+fn earlierSample(current: ?u64, candidate: ?u64) ?u64 {
+    const ts = candidate orelse return current;
+    return @min(current orelse ts, ts);
+}
+
+fn sumMapBetween(out: *Totals, map: SampleMap, start: u64, end: u64, include_nics: []const u8, exclude_nics: []const u8) ?u64 {
+    var next_sample: ?u64 = null;
     var it = map.iterator();
     while (it.next()) |entry| {
         if (!shouldInclude(entry.key_ptr.*, include_nics, exclude_nics)) continue;
         for (entry.value_ptr.items) |sample| {
-            if ((start == 0 or sample.timestamp >= start) and (end == 0 or sample.timestamp <= end)) {
-                out.up += sample.tx;
-                out.down += sample.rx;
+            if (sample.timestamp < start) continue;
+            if (end != 0 and sample.timestamp > end) {
+                next_sample = earlierSample(next_sample, sample.timestamp);
+                continue;
             }
+            out.up += sample.tx;
+            out.down += sample.rx;
         }
     }
-}
-
-fn loadFromFileLocked(rt: *Runtime) !void {
-    const bytes = compat.readFileAlloc(rt.allocator, saveFilePath(), 64 * 1024 * 1024) catch |err| switch (err) {
-        error.FileNotFound => return,
-        else => return err,
-    };
-    defer rt.allocator.free(bytes);
-    try parseNetStaticJsonInto(rt, bytes);
-    purgeExpiredLocked(rt);
+    return next_sample;
 }
 
 fn parseNetStaticJsonInto(rt: *Runtime, bytes: []const u8) !void {
@@ -483,6 +712,7 @@ fn parseNetStaticJsonInto(rt: *Runtime, bytes: []const u8) !void {
     while (it.next()) |entry| {
         if (entry.value_ptr.* != .array) continue;
         var list = SampleList.empty;
+        errdefer list.deinit(rt.allocator);
         for (entry.value_ptr.array.items) |item| {
             if (item != .object) continue;
             try list.append(rt.allocator, .{
@@ -491,7 +721,8 @@ fn parseNetStaticJsonInto(rt: *Runtime, bytes: []const u8) !void {
                 .rx = @intCast(jsonInt(item.object.get("rx")) orelse 0),
             });
         }
-        try rt.interfaces.put(rt.allocator, try rt.allocator.dupe(u8, entry.key_ptr.*), list);
+        const stored = try getOwnedEntry(&rt.interfaces, rt.allocator, entry.key_ptr.*);
+        stored.value_ptr.* = list;
     }
 }
 
@@ -510,12 +741,19 @@ pub fn validatePersistedState(allocator: std.mem.Allocator, bytes: []const u8) !
     if (interfaces != .object) return error.InvalidNetStaticState;
 }
 
-fn saveToFileLocked(rt: *Runtime) !void {
-    var writer = std.Io.Writer.Allocating.init(rt.allocator);
+fn saveToFile(rt: *Runtime, flush: bool) !void {
+    rt.save_mutex.lock();
+    defer rt.save_mutex.unlock();
+
+    var arena = std.heap.ArenaAllocator.init(rt.allocator);
+    defer arena.deinit();
+    const snapshot = try snapshotForSave(rt, arena.allocator(), flush);
+
+    var writer = std.Io.Writer.Allocating.init(arena.allocator());
     defer writer.deinit();
     try writer.writer.writeAll("{\"interfaces\":{");
     var first_iface = true;
-    var it = rt.interfaces.iterator();
+    var it = snapshot.interfaces.iterator();
     while (it.next()) |entry| {
         if (!first_iface) try writer.writer.writeByte(',');
         first_iface = false;
@@ -526,19 +764,44 @@ fn saveToFileLocked(rt: *Runtime) !void {
         }
         try writer.writer.writeByte(']');
     }
-    try writer.writer.print("}},\"config\":{{\"data_preserve_day\":{d},\"detect_interval\":{d},\"save_interval\":{d},\"nics\":[", .{ rt.config.data_preserve_day, rt.config.detect_interval, rt.config.save_interval });
-    for (rt.config.nics, 0..) |nic, i| {
+    const cfg = snapshot.config;
+    try writer.writer.print("}},\"config\":{{\"data_preserve_day\":{d},\"detect_interval\":{d},\"save_interval\":{d},\"nics\":[", .{ cfg.data_preserve_day, cfg.detect_interval, cfg.save_interval });
+    for (cfg.nics, 0..) |nic, i| {
         if (i != 0) try writer.writer.writeByte(',');
         try writer.writer.print("{f}", .{std.json.fmt(nic, .{})});
     }
     try writer.writer.writeAll("]}}");
-    const bytes = try writer.toOwnedSlice();
-    defer rt.allocator.free(bytes);
-    const tmp = "net_static.json.tmp";
-    try std.Io.Dir.cwd().writeFile(std.Options.debug_io, .{ .sub_path = tmp, .data = bytes });
-    std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), saveFilePath(), std.Options.debug_io) catch {
-        try std.Io.Dir.cwd().writeFile(std.Options.debug_io, .{ .sub_path = saveFilePath(), .data = bytes });
-    };
+
+    const dir = rt.state_dir orelse std.Io.Dir.cwd();
+    var file = try dir.createFileAtomic(io, state_file, .{ .replace = true });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, writer.written());
+    try file.replace(io);
+}
+
+fn snapshotForSave(rt: *Runtime, allocator: std.mem.Allocator, flush: bool) !struct {
+    interfaces: SampleMap,
+    config: NetStaticConfig,
+} {
+    rt.mutex.lock();
+    defer rt.mutex.unlock();
+    if (flush) {
+        const ts = nowUnix();
+        try flushCacheLocked(rt, ts);
+        purgeExpiredLocked(rt, ts);
+    }
+    var interfaces: SampleMap = .empty;
+    try interfaces.ensureTotalCapacity(allocator, rt.interfaces.count());
+    var it = rt.interfaces.iterator();
+    while (it.next()) |entry| {
+        const name = try allocator.dupe(u8, entry.key_ptr.*);
+        var list = SampleList.empty;
+        try list.appendSlice(allocator, entry.value_ptr.items);
+        interfaces.putAssumeCapacityNoClobber(name, list);
+    }
+    var config = rt.config;
+    config.nics = try copyNics(allocator, config.nics);
+    return .{ .interfaces = interfaces, .config = config };
 }
 
 pub fn parseStore(bytes: []const u8) !Store {
@@ -591,6 +854,16 @@ fn shouldInclude(name: []const u8, include_nics: []const u8, exclude_nics: []con
     return true;
 }
 
+fn deinitSampleMap(map: *SampleMap, allocator: std.mem.Allocator) void {
+    var it = map.iterator();
+    while (it.next()) |entry| {
+        allocator.free(entry.key_ptr.*);
+        entry.value_ptr.deinit(allocator);
+    }
+    map.deinit(allocator);
+    map.* = .empty;
+}
+
 fn deinitCounterMap(map: *CounterMap, allocator: std.mem.Allocator) void {
     var it = map.iterator();
     while (it.next()) |entry| allocator.free(entry.key_ptr.*);
@@ -625,6 +898,26 @@ pub fn lastResetDate(reset_day: i32, now: i64) i64 {
     const prev_reset_date = actualResetDate(prev_year, prev_month, reset_day);
     return utcTimestamp(prev_reset_date.year, prev_reset_date.month, prev_reset_date.day) catch now;
 }
+
+pub const Testing = if (builtin.is_test) struct {
+    pub const State = Runtime;
+    pub const WindowsRow = MIB_IF_ROW2;
+    pub const start = startRuntime;
+    pub const stop = stopRuntime;
+    pub const configure = configureRuntime;
+    pub const clear = clearRuntime;
+    pub const sample = sampleCounterMapLocked;
+    pub const flush = flushCacheLocked;
+    pub const purge = purgeExpiredLocked;
+    pub const monthlyTotals = monthlyTotalsLocked;
+    pub const trafficBetween = trafficBetweenLocked;
+    pub const readProc = readProcNetDev;
+    pub const parseProc = parseProcNetDev;
+    pub const parseNetstat = parseNetstatCounters;
+    pub const parseWindows = parseWindowsCounters;
+    pub const freeCounters = deinitCounterMap;
+    pub const loadJson = parseNetStaticJsonInto;
+} else struct {};
 
 pub const CivilDate = compat.CivilDate;
 pub const civilFromTimestamp = compat.civilFromTimestamp;

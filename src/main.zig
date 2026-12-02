@@ -98,16 +98,27 @@ pub fn main(init: std.process.Init.Minimal) !void {
         return;
     }
 
+    defer if (netstatic_active.load(.acquire)) netstatic.stop() catch |err| {
+        std.log.warn("Failed to save netstatic state at shutdown: {s}", .{@errorName(err)});
+    };
     if (cfg.month_rotate != 0) {
+        const list = if (builtin.os.tag == .linux and cfg.host_proc.len != 0)
+            netstatic.listProcNics(allocator, cfg.host_proc, cfg.include_nics, cfg.exclude_nics)
+        else
+            provider.interfaceList(allocator, cfg.include_nics, cfg.exclude_nics);
+        const nics = list catch |err| blk: {
+            try stdout.print("Failed to list netstatic interfaces: {s}\n", .{@errorName(err)});
+            break :blk &.{};
+        };
+        defer freeStringSlice(allocator, nics);
         if (netstatic.startOrContinue()) |_| {
-            const nics = provider.interfaceList(allocator, cfg.include_nics, cfg.exclude_nics) catch &.{};
-            netstatic.setNewConfig(.{ .nics = nics }) catch |err| try stdout.print("Failed to set netstatic config: {s}\n", .{@errorName(err)});
             netstatic_active.store(true, .release);
+            netstatic.setNewConfig(.{ .nics = nics, .host_proc = cfg.host_proc }) catch |err|
+                try stdout.print("Failed to set netstatic config: {s}\n", .{@errorName(err)});
         } else |err| {
             try stdout.print("Failed to start netstatic monitoring: {s}; existing state file was not modified\n", .{@errorName(err)});
         }
     }
-    defer if (netstatic_active.load(.acquire)) netstatic.stop() catch {};
 
     if (!cfg.disable_auto_update) {
         const has_pending_update = update.hasPendingUpdate(allocator);

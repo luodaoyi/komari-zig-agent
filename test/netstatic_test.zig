@@ -1,6 +1,10 @@
 const std = @import("std");
 const compat = @import("compat");
 const netstatic = @import("report_netstatic");
+const testing = netstatic.Testing;
+const gpa = std.testing.allocator;
+const io = std.testing.io;
+const state_file = "net_static.json";
 
 test "last reset date returns current timestamp for invalid reset day" {
     const now = try netstatic.utcTimestamp(2026, 5, 2);
@@ -78,18 +82,12 @@ test "UTC timestamps round trip across leap days and year boundaries" {
 
 test "last reset date handles January and February boundaries" {
     const cases = [_]struct { day: i32, now: i64, expected: i64 }{
-        .{ .day = 31, .now = try netstatic.utcTimestamp(2024, 1, 1),
-           .expected = try netstatic.utcTimestamp(2023, 12, 31) },
-        .{ .day = 29, .now = try netstatic.utcTimestamp(2024, 2, 28),
-           .expected = try netstatic.utcTimestamp(2024, 1, 29) },
-        .{ .day = 29, .now = try netstatic.utcTimestamp(2024, 2, 29),
-           .expected = try netstatic.utcTimestamp(2024, 2, 29) },
-        .{ .day = 29, .now = try netstatic.utcTimestamp(2024, 3, 1),
-           .expected = try netstatic.utcTimestamp(2024, 2, 29) },
-        .{ .day = 29, .now = try netstatic.utcTimestamp(2023, 2, 28),
-           .expected = try netstatic.utcTimestamp(2023, 1, 29) },
-        .{ .day = 29, .now = try netstatic.utcTimestamp(2023, 3, 1),
-           .expected = try netstatic.utcTimestamp(2023, 3, 1) },
+        .{ .day = 31, .now = try netstatic.utcTimestamp(2024, 1, 1), .expected = try netstatic.utcTimestamp(2023, 12, 31) },
+        .{ .day = 29, .now = try netstatic.utcTimestamp(2024, 2, 28), .expected = try netstatic.utcTimestamp(2024, 1, 29) },
+        .{ .day = 29, .now = try netstatic.utcTimestamp(2024, 2, 29), .expected = try netstatic.utcTimestamp(2024, 2, 29) },
+        .{ .day = 29, .now = try netstatic.utcTimestamp(2024, 3, 1), .expected = try netstatic.utcTimestamp(2024, 2, 29) },
+        .{ .day = 29, .now = try netstatic.utcTimestamp(2023, 2, 28), .expected = try netstatic.utcTimestamp(2023, 1, 29) },
+        .{ .day = 29, .now = try netstatic.utcTimestamp(2023, 3, 1), .expected = try netstatic.utcTimestamp(2023, 3, 1) },
     };
     for (cases) |case| {
         try std.testing.expectEqual(case.expected, netstatic.lastResetDate(case.day, case.now));
@@ -132,6 +130,267 @@ test "empty traffic history and disabled monthly resets return zero totals" {
     try std.testing.expectEqual(empty, try netstatic.totalTrafficBetween(allocator, 10, 20, "eth0", "lo"));
     for ([_]i32{ 0, 32 }) |day| {
         try std.testing.expectEqual(empty, netstatic.applyMonthlyTotalsFiltered(allocator, day, "", ""));
+    }
+}
+
+const proc_rows =
+    "eth0: 10 0 0 0 0 0 0 0 20\n" ++
+    "eth0: 30 0 0 0 0 0 0 0 40\n" ++
+    "eth1: 50 0 0 0 0 0 0 0 60\n";
+const netstat_rows =
+    "Name Mtu Network Address Ipkts Ierrs Idrop Ibytes Opkts Oerrs Obytes Coll\n" ++
+    "em0 1500 10.0.0.0 10.0.0.1 1 - - 7 1 - 8 -\n" ++
+    "em0 1500 <Link#1> 00:01:02:03:04:05 1 0 0 70 1 0 80 0\n" ++
+    "em0 1500 10.0.0.0 10.0.0.2 1 - - 9 1 - 10 -\n" ++
+    "utun0 1500 <Link#2> 1 0 0 90 1 0 100 0\n";
+
+fn checkProcDuplicates(alloc: std.mem.Allocator) !void {
+    var counters = try testing.parseProc(alloc, proc_rows);
+    defer testing.freeCounters(&counters, alloc);
+    try std.testing.expectEqual(@as(usize, 2), counters.count());
+    try std.testing.expectEqual(netstatic.Counters{ .rx = 30, .tx = 40 }, counters.get("eth0").?);
+    try std.testing.expectEqual(netstatic.Counters{ .rx = 50, .tx = 60 }, counters.get("eth1").?);
+}
+
+fn checkNetstatDuplicates(alloc: std.mem.Allocator) !void {
+    var counters = try testing.parseNetstat(alloc, netstat_rows);
+    defer testing.freeCounters(&counters, alloc);
+    try std.testing.expectEqual(@as(usize, 2), counters.count());
+    try std.testing.expectEqual(netstatic.Counters{ .rx = 70, .tx = 80 }, counters.get("em0").?);
+    try std.testing.expectEqual(netstatic.Counters{ .rx = 90, .tx = 100 }, counters.get("utun0").?);
+}
+
+fn windowsRow(name: []const u8, luid: u64) testing.WindowsRow {
+    var row = std.mem.zeroes(testing.WindowsRow);
+    for (name, 0..) |char, i| row.Alias[i] = char;
+    row.InterfaceLuid = luid;
+    row.OperStatus = 1;
+    row.InOctets = luid * 10;
+    row.OutOctets = luid * 20;
+    return row;
+}
+
+fn checkWindowsDuplicates(alloc: std.mem.Allocator) !void {
+    var down = windowsRow("down", 3);
+    down.OperStatus = 2;
+    var filter = windowsRow("filter", 4);
+    filter.InterfaceAndOperStatusFlags = 1 << 1;
+    var loopback = windowsRow("loop", 5);
+    loopback.Type = 24;
+    var loopback_access = windowsRow("access", 6);
+    loopback_access.AccessType = 1;
+    var counters = try testing.parseWindows(alloc, &.{
+        down,
+        filter,
+        loopback,
+        loopback_access,
+        windowsRow("Loopback Alias", 7),
+        windowsRow("Ethernet", 1),
+        windowsRow("Same LUID", 1),
+        windowsRow("Ethernet", 2),
+        windowsRow("Other NIC", 8),
+    });
+    defer testing.freeCounters(&counters, alloc);
+    try std.testing.expectEqual(@as(usize, 2), counters.count());
+    try std.testing.expectEqual(netstatic.Counters{ .rx = 10, .tx = 20 }, counters.get("Ethernet").?);
+    try std.testing.expectEqual(netstatic.Counters{ .rx = 80, .tx = 160 }, counters.get("Other NIC").?);
+}
+
+test "duplicate counter keys are leak-free and select the expected rows" {
+    try checkProcDuplicates(gpa);
+    try checkNetstatDuplicates(gpa);
+    try checkWindowsDuplicates(gpa);
+}
+
+test "counter readers free all allocations at each injected allocation failure" {
+    try std.testing.checkAllAllocationFailures(gpa, checkProcDuplicates, .{});
+    try std.testing.checkAllAllocationFailures(gpa, checkNetstatDuplicates, .{});
+    try std.testing.checkAllAllocationFailures(gpa, checkWindowsDuplicates, .{});
+}
+
+const saved_state =
+    "{\"interfaces\":{\"eth0\":[]},\"config\":{\"detect_interval\":3600,\"save_interval\":3600,\"nics\":[]}}";
+
+test "start and stop join sleeping workers and support restarting" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = state_file, .data = saved_state });
+    var rt: testing.State = .{ .allocator = gpa, .state_dir = tmp.dir };
+    defer testing.stop(&rt) catch unreachable;
+
+    for (0..2) |_| {
+        try testing.start(&rt);
+        const sampler = rt.sampler_thread.?.getHandle();
+        const saver = rt.saver_thread.?.getHandle();
+        try testing.start(&rt);
+        try std.testing.expectEqual(sampler, rt.sampler_thread.?.getHandle());
+        try std.testing.expectEqual(saver, rt.saver_thread.?.getHandle());
+        try testing.stop(&rt);
+        try std.testing.expect(rt.sampler_thread == null);
+        try std.testing.expect(rt.saver_thread == null);
+    }
+    const saved = try tmp.dir.readFileAlloc(io, state_file, gpa, .limited(4096));
+    defer gpa.free(saved);
+    try netstatic.validatePersistedState(gpa, saved);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "\"detect_interval\":3600") != null);
+}
+
+test "stop handles final save OOM without holding the lock or replacing prior state" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = state_file, .data = saved_state });
+    var failing = std.testing.FailingAllocator.init(gpa, .{});
+    var rt: testing.State = .{ .allocator = failing.allocator(), .state_dir = tmp.dir };
+    defer testing.stop(&rt) catch unreachable;
+    try testing.start(&rt);
+
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, testing.stop(&rt));
+    try std.testing.expect(rt.sampler_thread == null);
+    try std.testing.expect(rt.saver_thread == null);
+    rt.mutex.lock();
+    rt.mutex.unlock();
+    try testing.stop(&rt);
+    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+
+    const saved = try tmp.dir.readFileAlloc(io, state_file, gpa, .limited(4096));
+    defer gpa.free(saved);
+    try std.testing.expectEqualStrings(saved_state, saved);
+}
+
+test "stop releases both threads and the mutex when atomic replacement fails" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rt: testing.State = .{ .allocator = gpa, .state_dir = tmp.dir };
+    defer testing.stop(&rt) catch unreachable;
+    try testing.configure(&rt, .{ .detect_interval = 3600, .save_interval = 3600 });
+    try testing.start(&rt);
+    try tmp.dir.rename(state_file, tmp.dir, "prior.json", io);
+    try tmp.dir.createDir(io, state_file, .default_dir);
+
+    if (testing.stop(&rt)) |_| return error.ExpectedSaveFailure else |_| {}
+    try std.testing.expect(rt.sampler_thread == null);
+    try std.testing.expect(rt.saver_thread == null);
+    rt.mutex.lock();
+    rt.mutex.unlock();
+    const saved = try tmp.dir.readFileAlloc(io, "prior.json", gpa, .limited(4096));
+    defer gpa.free(saved);
+    try netstatic.validatePersistedState(gpa, saved);
+}
+
+test "reconfigure copies NICs and proc root and releases the old allocation" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var failing = std.testing.FailingAllocator.init(gpa, .{});
+    var rt: testing.State = .{ .allocator = failing.allocator(), .state_dir = tmp.dir };
+    defer testing.stop(&rt) catch unreachable;
+    var name = "eth0".*;
+    var root = "/host/proc".*;
+    var nics = [_][]const u8{&name};
+    try testing.configure(&rt, .{ .nics = &nics, .host_proc = &root });
+    name[0] = 'x';
+    nics[0] = "other";
+    root[1] = 'x';
+    try std.testing.expectEqualStrings("eth0", rt.config.nics[0]);
+    try std.testing.expectEqualStrings("/host/proc", rt.config.host_proc);
+    const bytes_before = failing.allocated_bytes - failing.freed_bytes;
+    failing.fail_index = failing.alloc_index + 2;
+    try std.testing.expectError(error.OutOfMemory, testing.configure(&rt, .{ .nics = &.{ "eth1", "eth2" } }));
+    try std.testing.expectEqual(bytes_before, failing.allocated_bytes - failing.freed_bytes);
+    try std.testing.expectEqualStrings("eth0", rt.config.nics[0]);
+    failing.fail_index = std.math.maxInt(usize);
+    try testing.configure(&rt, .{ .nics = &.{ "eth1", "eth2" } });
+    try std.testing.expectEqualStrings("eth2", rt.config.nics[1]);
+    try std.testing.expectEqualStrings("", rt.config.host_proc);
+    try testing.stop(&rt);
+    try std.testing.expectEqual(@as(usize, 0), rt.config.nics.len);
+    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+}
+
+fn testTimestamp(year: i32, month: i32, day: i32) !u64 {
+    return @intCast(try netstatic.utcTimestamp(year, month, day));
+}
+
+fn checkMonthlyAt(rt: *testing.State, reset_day: i32, now: u64, include: []const u8, exclude: []const u8) !netstatic.Totals {
+    const start: u64 = @intCast(netstatic.lastResetDate(reset_day, @intCast(now)));
+    const cached = try testing.monthlyTotals(rt, start, now, include, exclude);
+    try std.testing.expectEqual(testing.trafficBetween(rt, start, now, include, exclude), cached);
+    return cached;
+}
+
+test "monthly totals match history across resets, leap days and clock corrections" {
+    var rt: testing.State = .{ .allocator = gpa };
+    defer testing.clear(&rt);
+    const dec31 = try testTimestamp(2023, 12, 31);
+    const jan1 = try testTimestamp(2024, 1, 1);
+    const feb28 = try testTimestamp(2024, 2, 28);
+    const feb29 = try testTimestamp(2024, 2, 29);
+    const mar1 = try testTimestamp(2024, 3, 1);
+    const history = try std.fmt.allocPrint(
+        gpa,
+        "{{\"interfaces\":{{\"eth0\":[{{\"timestamp\":{d},\"tx\":7,\"rx\":3}},{{\"timestamp\":{d},\"tx\":8,\"rx\":4}},{{\"timestamp\":{d},\"tx\":10,\"rx\":5}},{{\"timestamp\":{d},\"tx\":20,\"rx\":9}},{{\"timestamp\":{d},\"tx\":30,\"rx\":13}}],\"eth1\":[{{\"timestamp\":{d},\"tx\":40,\"rx\":15}}],\"lo\":[{{\"timestamp\":{d},\"tx\":50,\"rx\":17}}]}}}}",
+        .{ dec31, jan1, feb28, feb29, mar1, feb29, feb29 },
+    );
+    defer gpa.free(history);
+    try testing.loadJson(&rt, history);
+    try std.testing.expectEqual(@as(u64, 7), (try checkMonthlyAt(&rt, 1, dec31, "", "")).up);
+    try std.testing.expectEqual(@as(u64, 8), (try checkMonthlyAt(&rt, 1, jan1, "", "")).up);
+    try std.testing.expectEqual(@as(u64, 10), (try checkMonthlyAt(&rt, 29, feb28, "", "")).up);
+    try std.testing.expectEqual(@as(u64, 60), (try checkMonthlyAt(&rt, 29, feb29, "", "")).up);
+    try std.testing.expectEqual(@as(u64, 90), (try checkMonthlyAt(&rt, 29, mar1, "", "")).up);
+    try std.testing.expectEqual(@as(u64, 60), (try checkMonthlyAt(&rt, 29, feb29, "", "")).up);
+    try std.testing.expectEqual(@as(u64, 20), (try checkMonthlyAt(&rt, 29, feb29, "eth0", "eth0")).up);
+    try std.testing.expectEqual(@as(u64, 40), (try checkMonthlyAt(&rt, 29, feb29, "", "eth0")).up);
+    try std.testing.expectEqual(@as(u64, 30), (try checkMonthlyAt(&rt, 31, mar1, "", "")).up);
+}
+
+test "monthly totals track running deltas, flush timestamps and TTL removal" {
+    var rt: testing.State = .{ .allocator = gpa, .config = .{ .data_preserve_day = 1 } };
+    defer testing.clear(&rt);
+    const feb29 = try testTimestamp(2024, 2, 29);
+    const mar1 = try testTimestamp(2024, 3, 1);
+    var baseline = try testing.parseProc(gpa, "eth0: 10 0 0 0 0 0 0 0 20\n");
+    defer testing.freeCounters(&baseline, gpa);
+    var next = try testing.parseProc(gpa, "eth0: 60 0 0 0 0 0 0 0 90\n");
+    defer testing.freeCounters(&next, gpa);
+    try testing.sample(&rt, &baseline, feb29);
+    _ = try checkMonthlyAt(&rt, 1, feb29, "eth*", "");
+    try testing.sample(&rt, &next, mar1 - 1);
+    try std.testing.expectEqual(netstatic.Totals{ .up = 70, .down = 50 }, (try checkMonthlyAt(&rt, 1, mar1 - 1, "eth*", "")));
+    try std.testing.expectEqual(@as(u64, 0), (try checkMonthlyAt(&rt, 1, mar1, "eth*", "")).up);
+    try testing.flush(&rt, mar1);
+    try std.testing.expectEqual(@as(u64, 70), (try checkMonthlyAt(&rt, 1, mar1, "eth*", "")).up);
+    const later = mar1 + std.time.s_per_day + 1;
+    testing.purge(&rt, later);
+    try std.testing.expectEqual(@as(u64, 0), (try checkMonthlyAt(&rt, 1, later, "eth*", "")).up);
+}
+
+test "custom host_proc reads net/dev under the configured root including heap-sized files" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "net", .default_dir);
+    var path_buffer: [4096]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buffer);
+    const host_proc = path_buffer[0..root_len];
+    var rt: testing.State = .{ .allocator = gpa, .state_dir = tmp.dir };
+    defer testing.stop(&rt) catch unreachable;
+    try testing.configure(&rt, .{ .host_proc = host_proc });
+
+    const large = ("header\n".* ** 2500) ++ proc_rows.*;
+    for ([_][]const u8{ proc_rows, &large }) |contents| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "net/dev", .data = contents });
+        const nics = try netstatic.listProcNics(gpa, rt.config.host_proc, "eth1", "");
+        defer {
+            for (nics) |nic| gpa.free(nic);
+            gpa.free(nics);
+        }
+        try std.testing.expectEqual(@as(usize, 1), nics.len);
+        try std.testing.expectEqualStrings("eth1", nics[0]);
+
+        var counters = try testing.readProc(gpa, rt.config.host_proc);
+        defer testing.freeCounters(&counters, gpa);
+        try std.testing.expectEqual(@as(usize, 2), counters.count());
+        try std.testing.expectEqual(netstatic.Counters{ .rx = 50, .tx = 60 }, counters.get("eth1").?);
     }
 }
 
