@@ -114,16 +114,25 @@ const Runtime = struct {
 var runtime: Runtime = .{ .allocator = std.heap.page_allocator };
 
 pub fn startOrContinue() !void {
-    try startRuntime(&runtime);
+    try startOrContinueWithConfig(.{});
 }
 
-fn startRuntime(rt: *Runtime) !void {
+/// Starts monitoring with an owned copy of the configuration.
+pub fn startOrContinueWithConfig(initial_cfg: NetStaticConfig) !void {
+    try startRuntime(&runtime, initial_cfg);
+}
+
+fn startRuntime(rt: *Runtime, initial_cfg: NetStaticConfig) !void {
     rt.lifecycle_mutex.lock();
     defer rt.lifecycle_mutex.unlock();
     if (rt.sampler_thread != null) return;
 
-    var loaded: Runtime = .{ .allocator = rt.allocator, .config = rt.config };
-    defer deinitSampleMap(&loaded.interfaces, rt.allocator);
+    var loaded: Runtime = .{ .allocator = rt.allocator, .config = .{
+        .data_preserve_day = rt.config.data_preserve_day,
+        .detect_interval = rt.config.detect_interval,
+        .save_interval = rt.config.save_interval,
+    } };
+    defer clearRuntime(&loaded);
     const dir = rt.state_dir orelse std.Io.Dir.cwd();
     const bytes = dir.readFileAlloc(io, state_file, rt.allocator, .limited(64 * 1024 * 1024)) catch |err| switch (err) {
         error.FileNotFound => null,
@@ -132,18 +141,23 @@ fn startRuntime(rt: *Runtime) !void {
     if (bytes) |data| {
         defer rt.allocator.free(data);
         try parseNetStaticJsonInto(&loaded, data);
-        purgeExpiredLocked(&loaded, nowUnix());
     }
+    try applyConfig(&loaded, initial_cfg);
+    pruneSampleMapLocked(&loaded, &loaded.interfaces);
 
     rt.stop_event.reset();
     // Unlock before rollback so a newly spawned worker can observe the stop event.
     errdefer joinWorkers(rt);
     rt.mutex.lock();
     defer rt.mutex.unlock();
+    std.mem.swap(SampleMap, &rt.interfaces, &loaded.interfaces);
+    std.mem.swap(NetStaticConfig, &rt.config, &loaded.config);
+    errdefer {
+        std.mem.swap(NetStaticConfig, &rt.config, &loaded.config);
+        std.mem.swap(SampleMap, &rt.interfaces, &loaded.interfaces);
+    }
     rt.sampler_thread = try std.Thread.spawn(.{ .stack_size = worker_stack_size }, sampleLoop, .{rt});
     rt.saver_thread = try std.Thread.spawn(.{ .stack_size = worker_stack_size }, saveLoop, .{rt});
-    std.mem.swap(SampleMap, &rt.interfaces, &loaded.interfaces);
-    rt.config = loaded.config;
     rt.monthly.valid = false;
 }
 
@@ -303,6 +317,8 @@ fn saveLoop(rt: *Runtime) void {
 }
 
 fn sampleOnce(rt: *Runtime) !void {
+    if (builtin.os.tag == .linux) return sampleProcOnce(rt);
+
     const config = blk: {
         rt.mutex.lock();
         defer rt.mutex.unlock();
@@ -323,6 +339,31 @@ fn sampleOnce(rt: *Runtime) !void {
     defer rt.mutex.unlock();
     if (rt.stop_event.isSet() or config.generation != rt.config_generation) return;
     try sampleCounterMapLocked(rt, &counters, nowUnix());
+}
+
+fn sampleProcOnce(rt: *Runtime) !void {
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const config = blk: {
+        rt.mutex.lock();
+        defer rt.mutex.unlock();
+        break :blk .{
+            .generation = rt.config_generation,
+            .path = try procNetDevPath(rt.config.host_proc, &path_buffer),
+        };
+    };
+    var buffer: [16 * 1024]u8 = undefined;
+    const bytes = try readProcNetDevBytes(rt.allocator, config.path, &buffer);
+    defer if (bytes.ptr != buffer[0..].ptr) rt.allocator.free(bytes);
+
+    rt.mutex.lock();
+    defer rt.mutex.unlock();
+    if (rt.stop_event.isSet() or config.generation != rt.config_generation) return;
+    const ts = nowUnix();
+    advanceMonthlyLocked(rt, ts);
+    var counters: ProcCounters = .{ .lines = std.mem.splitScalar(u8, bytes, '\n') };
+    while (counters.next()) |entry| {
+        try sampleCounterLocked(rt, ts, entry.name, entry.counters);
+    }
 }
 
 fn sampleCounterMapLocked(rt: *Runtime, counters: *CounterMap, ts: u64) !void {
@@ -361,19 +402,28 @@ fn getOwnedEntry(map: anytype, allocator: std.mem.Allocator, name: []const u8) !
 }
 
 fn readProcNetDev(allocator: std.mem.Allocator, host_proc: []const u8) !CounterMap {
-    const path = try std.fs.path.join(allocator, &.{ if (host_proc.len == 0) "/proc" else host_proc, "net", "dev" });
-    defer allocator.free(path);
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try procNetDevPath(host_proc, &path_buffer);
     var buffer: [16 * 1024]u8 = undefined;
+    const bytes = try readProcNetDevBytes(allocator, path, &buffer);
+    defer if (bytes.ptr != buffer[0..].ptr) allocator.free(bytes);
+    return parseProcNetDev(allocator, bytes);
+}
+
+fn procNetDevPath(host_proc: []const u8, buffer: []u8) ![]const u8 {
+    const root = if (host_proc.len == 0) "/proc" else host_proc;
+    return std.fmt.bufPrint(buffer, "{f}", .{std.fs.path.fmtJoin(&.{ root, "net", "dev" })}) catch
+        return error.NameTooLong;
+}
+
+fn readProcNetDevBytes(allocator: std.mem.Allocator, path: []const u8, buffer: []u8) ![]u8 {
     const len = blk: {
         const file = try compat.openFile(path, .{});
         defer file.close(io);
-        break :blk try compat.readAll(file, &buffer);
+        break :blk try compat.readAll(file, buffer);
     };
-    if (len < buffer.len) return parseProcNetDev(allocator, buffer[0..len]);
-
-    const bytes = try compat.readFileAlloc(allocator, path, 1024 * 1024);
-    defer allocator.free(bytes);
-    return parseProcNetDev(allocator, bytes);
+    if (len < buffer.len) return buffer[0..len];
+    return compat.readFileAlloc(allocator, path, 1024 * 1024);
 }
 
 /// Returns owned interface names from the configured Linux proc root.
@@ -393,19 +443,30 @@ pub fn listProcNics(allocator: std.mem.Allocator, host_proc: []const u8, include
     return owned;
 }
 
+const ProcCounters = struct {
+    lines: std.mem.SplitIterator(u8, .scalar),
+
+    fn next(self: *ProcCounters) ?struct { name: []const u8, counters: Counters } {
+        while (self.lines.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            const name = std.mem.trim(u8, line[0..colon], " \t");
+            var fields = std.mem.tokenizeAny(u8, line[colon + 1 ..], " \t\r");
+            const rx = std.fmt.parseInt(u64, fields.next() orelse continue, 10) catch continue;
+            for (0..7) |_| _ = fields.next();
+            const tx = std.fmt.parseInt(u64, fields.next() orelse continue, 10) catch continue;
+            return .{ .name = name, .counters = .{ .tx = tx, .rx = rx } };
+        }
+        return null;
+    }
+};
+
 fn parseProcNetDev(allocator: std.mem.Allocator, bytes: []const u8) !CounterMap {
     var result: CounterMap = .empty;
     errdefer deinitCounterMap(&result, allocator);
-    var lines = std.mem.splitScalar(u8, bytes, '\n');
-    while (lines.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const name = std.mem.trim(u8, line[0..colon], " \t");
-        var fields = std.mem.tokenizeAny(u8, line[colon + 1 ..], " \t\r");
-        const rx = std.fmt.parseInt(u64, fields.next() orelse continue, 10) catch continue;
-        for (0..7) |_| _ = fields.next();
-        const tx = std.fmt.parseInt(u64, fields.next() orelse continue, 10) catch continue;
-        const entry = try getOwnedEntry(&result, allocator, name);
-        entry.value_ptr.* = .{ .tx = tx, .rx = rx };
+    var counters: ProcCounters = .{ .lines = std.mem.splitScalar(u8, bytes, '\n') };
+    while (counters.next()) |row| {
+        const entry = try getOwnedEntry(&result, allocator, row.name);
+        entry.value_ptr.* = row.counters;
     }
     return result;
 }
@@ -555,7 +616,7 @@ fn purgeExpiredLocked(rt: *Runtime, ts: u64) void {
 fn pruneUnmonitoredLocked(rt: *Runtime) void {
     if (rt.config.nics.len == 0) return;
     pruneCounterMap(&rt.last, rt.allocator, rt.config);
-    pruneCacheLocked(rt);
+    pruneSampleMapLocked(rt, &rt.cache);
 }
 
 fn pruneCounterMap(map: *CounterMap, allocator: std.mem.Allocator, cfg: NetStaticConfig) void {
@@ -571,19 +632,19 @@ fn pruneCounterMap(map: *CounterMap, allocator: std.mem.Allocator, cfg: NetStati
     }
 }
 
-fn pruneCacheLocked(rt: *Runtime) void {
+fn pruneSampleMapLocked(rt: *Runtime, map: *SampleMap) void {
     var i: usize = 0;
-    while (i < rt.cache.count()) {
-        const name = rt.cache.keys()[i];
+    while (i < map.count()) {
+        const name = map.keys()[i];
         if (isNicAllowed(rt.config, name)) {
             i += 1;
             continue;
         }
-        const list = &rt.cache.values()[i];
+        const list = &map.values()[i];
         for (list.items) |sample| adjustMonthlyLocked(rt, name, sample, .remove);
         list.deinit(rt.allocator);
         rt.allocator.free(name);
-        rt.cache.orderedRemoveAt(i);
+        map.orderedRemoveAt(i);
     }
 }
 
@@ -750,33 +811,32 @@ fn saveToFile(rt: *Runtime, flush: bool) !void {
     defer arena.deinit();
     const snapshot = try snapshotForSave(rt, arena.allocator(), flush);
 
-    var writer = std.Io.Writer.Allocating.init(arena.allocator());
-    defer writer.deinit();
-    try writer.writer.writeAll("{\"interfaces\":{");
-    var first_iface = true;
-    var it = snapshot.interfaces.iterator();
-    while (it.next()) |entry| {
-        if (!first_iface) try writer.writer.writeByte(',');
-        first_iface = false;
-        try writer.writer.print("{f}:[", .{std.json.fmt(entry.key_ptr.*, .{})});
-        for (entry.value_ptr.items, 0..) |sample, i| {
-            if (i != 0) try writer.writer.writeByte(',');
-            try writer.writer.print("{{\"timestamp\":{d},\"tx\":{d},\"rx\":{d}}}", .{ sample.timestamp, sample.tx, sample.rx });
-        }
-        try writer.writer.writeByte(']');
-    }
-    const cfg = snapshot.config;
-    try writer.writer.print("}},\"config\":{{\"data_preserve_day\":{d},\"detect_interval\":{d},\"save_interval\":{d},\"nics\":[", .{ cfg.data_preserve_day, cfg.detect_interval, cfg.save_interval });
-    for (cfg.nics, 0..) |nic, i| {
-        if (i != 0) try writer.writer.writeByte(',');
-        try writer.writer.print("{f}", .{std.json.fmt(nic, .{})});
-    }
-    try writer.writer.writeAll("]}}");
-
     const dir = rt.state_dir orelse std.Io.Dir.cwd();
     var file = try dir.createFileAtomic(io, state_file, .{ .replace = true });
     defer file.deinit(io);
-    try file.file.writeStreamingAll(io, writer.written());
+    var write_buf: [16 * 1024]u8 = undefined;
+    var writer = compat.fileWriter(file.file, &write_buf);
+    try writer.writeAll("{\"interfaces\":{");
+    var first_iface = true;
+    var it = snapshot.interfaces.iterator();
+    while (it.next()) |entry| {
+        if (!first_iface) try writer.writeAll(",");
+        first_iface = false;
+        try writer.print("{f}:[", .{std.json.fmt(entry.key_ptr.*, .{})});
+        for (entry.value_ptr.items, 0..) |sample, i| {
+            if (i != 0) try writer.writeAll(",");
+            try writer.print("{{\"timestamp\":{d},\"tx\":{d},\"rx\":{d}}}", .{ sample.timestamp, sample.tx, sample.rx });
+        }
+        try writer.writeAll("]");
+    }
+    const cfg = snapshot.config;
+    try writer.print("}},\"config\":{{\"data_preserve_day\":{d},\"detect_interval\":{d},\"save_interval\":{d},\"nics\":[", .{ cfg.data_preserve_day, cfg.detect_interval, cfg.save_interval });
+    for (cfg.nics, 0..) |nic, i| {
+        if (i != 0) try writer.writeAll(",");
+        try writer.print("{f}", .{std.json.fmt(nic, .{})});
+    }
+    try writer.writeAll("]}}");
+    try writer.flush();
     try file.replace(io);
 }
 
@@ -905,9 +965,11 @@ pub const Testing = if (builtin.is_test) struct {
     pub const WindowsRow = MIB_IF_ROW2;
     pub const start = startRuntime;
     pub const stop = stopRuntime;
+    pub const join = joinWorkers;
     pub const configure = configureRuntime;
     pub const clear = clearRuntime;
     pub const sample = sampleCounterMapLocked;
+    pub const sampleProc = sampleProcOnce;
     pub const flush = flushCacheLocked;
     pub const purge = purgeExpiredLocked;
     pub const monthlyTotals = monthlyTotalsLocked;
