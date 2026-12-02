@@ -29,7 +29,10 @@ test "monotonic helpers are nondecreasing and use the same clock" {
     const awake_before = std.Io.Timestamp.now(std.Options.debug_io, .awake).toMilliseconds();
     const before_ms = compat.monotonicMilliTimestamp();
     const before_s = compat.monotonicSeconds();
-    compat.sleep(2 * std.time.ns_per_ms);
+    for (0..10) |_| {
+        compat.sleep(5 * std.time.ns_per_ms);
+        if (compat.monotonicMilliTimestamp() > before_ms) break;
+    }
     const after_s = compat.monotonicSeconds();
     const after_ms = compat.monotonicMilliTimestamp();
     const awake_after = std.Io.Timestamp.now(std.Options.debug_io, .awake).toMilliseconds();
