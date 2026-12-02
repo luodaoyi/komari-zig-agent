@@ -181,8 +181,8 @@ jobs:
             python3 scripts/mock_komari_v2_e2e.py ws zig-out/bin/komari-agent --no-exec
             python3 scripts/mock_komari_v2_e2e.py post-fallback zig-out/bin/komari-agent --no-exec
             python3 scripts/mock_komari_business_e2e.py panel zig-out/bin/komari-agent --netstatic --no-exec
-            zig build -Doptimize=ReleaseSmall -Dversion=dev -Dtarget=x86_64-freebsd
             python3 scripts/mock_komari_v2_e2e.py post-fallback zig-out/bin/komari-agent --no-exec --rpc-error
+            zig build -Doptimize=ReleaseSmall -Dversion=dev -Dtarget=x86_64-freebsd
 
   script-harness:
     name: Deployment Script Harness
