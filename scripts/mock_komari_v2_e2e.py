@@ -464,6 +464,7 @@ def make_ws_handler(state):
 def make_post_fallback_handler(state, recover_ws=False, rpc_error=False):
     expected_ack_ids = ["ev-msg-1", "ev-ping-1", "ev-exec-1"]
     error_sent = threading.Event()
+    ack_accepted = threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -501,7 +502,7 @@ def make_post_fallback_handler(state, recover_ws=False, rpc_error=False):
             return parse_qs(parsed.query).get("token", [""])[0] == state.token
 
         def handle_ack_retry(self, payload, ack_ids, result):
-            expected = [] if state.report_seen.is_set() else expected_ack_ids
+            expected = [] if ack_accepted.is_set() else expected_ack_ids
             if ack_ids != expected:
                 state.set_error(f"{payload['method']}: expected ACKs {expected!r}, got {ack_ids!r}")
                 send_plain(self, 400, b"bad ACKs")
@@ -514,10 +515,12 @@ def make_post_fallback_handler(state, recover_ws=False, rpc_error=False):
                     "error": {"code": -32000, "message": "test ACK retry"},
                 })
                 return
-            if not state.report_seen.is_set():
-                state.report_seen.set()
+            if not ack_accepted.is_set():
+                ack_accepted.set()
             elif payload["method"] == "agent.pull":
                 state.second_pull_seen.set()
+            if payload["method"] == "agent.report":
+                state.report_seen.set()
             send_json(self, jsonrpc_success(payload["id"], result))
 
         def handle_rpc(self, parsed):

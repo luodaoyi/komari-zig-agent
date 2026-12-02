@@ -19,8 +19,9 @@ var v2_ack_mutex: compat.Mutex = .{};
 var v2_ack_event_ids: std.ArrayList([]const u8) = .empty;
 var v2_seen_event_ids: std.ArrayList([]const u8) = .empty;
 
+/// Parses a fixture response to request ID "test".
 pub fn processV2ResponseBodyForTest(allocator: std.mem.Allocator, cfg: config.Config, body: []const u8) !void {
-    return processV2ResponseBody(allocator, cfg, body, &.{});
+    return processV2ResponseBody(allocator, cfg, body, "test", &.{});
 }
 
 pub fn postReportPayload(allocator: std.mem.Allocator, cfg: config.Config, report_json: []const u8) !void {
@@ -32,7 +33,7 @@ pub fn postReportPayload(allocator: std.mem.Allocator, cfg: config.Config, repor
     defer allocator.free(request);
     const body = try http.postV2Rpc(allocator, cfg, request);
     defer allocator.free(body);
-    try processV2ResponseBody(allocator, cfg, body, ack_ids);
+    try processV2ResponseBody(allocator, cfg, body, request_id, ack_ids);
     clearV2AckEventIDs(ack_ids);
     v2_state.resetV2ProtocolFailures(2);
 }
@@ -264,7 +265,7 @@ pub fn postV2PullOnce(allocator: std.mem.Allocator, cfg: config.Config) !void {
     defer allocator.free(request);
     const body = try http.postV2Rpc(allocator, cfg, request);
     defer allocator.free(body);
-    try processV2ResponseBody(allocator, cfg, body, ack_ids);
+    try processV2ResponseBody(allocator, cfg, body, request_id, ack_ids);
     clearV2AckEventIDs(ack_ids);
     v2_state.resetV2ProtocolFailures(2);
 }
@@ -273,6 +274,7 @@ fn processV2ResponseBody(
     allocator: std.mem.Allocator,
     cfg: config.Config,
     body: []const u8,
+    expected_request_id: []const u8,
     sent: [][]const u8,
 ) !void {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
@@ -281,30 +283,28 @@ fn processV2ResponseBody(
     const object = parsed.value.object;
     const jsonrpc = object.get("jsonrpc") orelse return error.InvalidV2Response;
     if (jsonrpc != .string or !std.mem.eql(u8, jsonrpc.string, v2.Version)) return error.InvalidV2Response;
-    if (object.get("error")) |err_value| {
-        if (err_value != .object) return error.InvalidV2Response;
-        return error.InvalidV2Response;
-    }
-    if (object.get("result")) |result_value| {
-        if (result_value != .object) return error.InvalidV2EventResult;
-        const result = result_value.object;
-        if (result.get("events")) |events_value| {
-            if (events_value != .array) return error.InvalidV2EventResult;
-            for (events_value.array.items) |item| {
-                if (item != .object) continue;
-                const event = item.object;
-                const event_id = if (event.get("id")) |id_value| if (id_value == .string) id_value.string else "" else "";
-                const method = if (event.get("method")) |method_value| if (method_value == .string) method_value.string else "" else "";
-                const params = event.get("params");
-                if (processV2Event(allocator, null, cfg, method, params, event_id)) {
-                    try addV2AckEventID(std.heap.page_allocator, &v2_ack_event_ids, event_id);
-                    // Keep an ACK pending if the server redelivered its event.
-                    for (sent) |*id| {
-                        if (!std.mem.eql(u8, id.*, event_id)) continue;
-                        allocator.free(id.*);
-                        id.* = "";
-                        break;
-                    }
+    const response_id = object.get("id") orelse return error.InvalidV2Response;
+    if (response_id != .string) return error.InvalidV2Response;
+    if (!std.mem.eql(u8, response_id.string, expected_request_id)) return error.InvalidV2Response;
+    if (object.get("error") != null) return error.InvalidV2Response;
+    const result_value = object.get("result") orelse return error.InvalidV2Response;
+    if (result_value != .object) return error.InvalidV2EventResult;
+    if (result_value.object.get("events")) |events_value| {
+        if (events_value != .array) return error.InvalidV2EventResult;
+        for (events_value.array.items) |item| {
+            if (item != .object) continue;
+            const event = item.object;
+            const event_id = if (event.get("id")) |id_value| if (id_value == .string) id_value.string else "" else "";
+            const method = if (event.get("method")) |method_value| if (method_value == .string) method_value.string else "" else "";
+            const params = event.get("params");
+            if (processV2Event(allocator, null, cfg, method, params, event_id)) {
+                try addV2AckEventID(std.heap.page_allocator, &v2_ack_event_ids, event_id);
+                // Keep an ACK pending if the server redelivered its event.
+                for (sent) |*id| {
+                    if (!std.mem.eql(u8, id.*, event_id)) continue;
+                    allocator.free(id.*);
+                    id.* = "";
+                    break;
                 }
             }
         }
