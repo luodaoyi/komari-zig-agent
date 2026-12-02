@@ -191,6 +191,129 @@ test "basic info v2 falls back to v1 after three invalid rpc responses" {
     try std.testing.expectEqual(@as(i32, 1), basic_info.uploadProtocolVersionForTest());
 }
 
+const prepared_info_json =
+    \\{"cpu_name": "prepared CPU", "kernel_version": "prepared kernel", "cpu_physical_cores": 4}
+;
+const prepared_rpc = "{\"jsonrpc\":\"2.0\",\"method\":\"agent.basicInfo\",\"params\":{\"info\":" ++
+    prepared_info_json ++ "}}";
+const prepared_v1_request_line = "POST /api/clients/uploadBasicInfo?token=tok HTTP/1.1";
+const prepared_v2_request_line = "POST /api/clients/v2/rpc?token=tok HTTP/1.1";
+const ok_response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+test "prepared basic info v2 sends the supplied JSON with gzip" {
+    try expectPreparedV2Upload(false);
+}
+
+test "prepared basic info v2 sends the supplied JSON without compression" {
+    try expectPreparedV2Upload(true);
+}
+
+fn expectPreparedV2Upload(disable_compression: bool) !void {
+    const allocator = std.testing.allocator;
+    var server = try local_http.Server.start(allocator, &.{ok_response});
+    const endpoint = try server.url(allocator, "");
+    defer allocator.free(endpoint);
+    basic_info.initRequestedProtocolVersionForTest(2);
+    basic_info.resetConnectionProtocolVersionForTest();
+    defer basic_info.resetConnectionProtocolVersionForTest();
+
+    const cfg = config.Config{
+        .endpoint = endpoint,
+        .token = "tok",
+        .disable_compression = disable_compression,
+        .max_retries = 0,
+    };
+    try basic_info.uploadPrepared(allocator, cfg, sampleBasicInfo(), prepared_info_json);
+    var completed = try server.finish();
+    defer completed.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), completed.requests.len);
+    const request = completed.requests[0];
+    try std.testing.expectEqualStrings(prepared_v2_request_line, request.requestLine());
+    if (disable_compression) {
+        try std.testing.expectEqual(null, request.header("Content-Encoding"));
+        try std.testing.expectEqualStrings(prepared_rpc, request.body);
+    } else {
+        try std.testing.expectEqualStrings("gzip", request.header("Content-Encoding") orelse "");
+        const decoded = try decompressGzip(allocator, request.body);
+        defer allocator.free(decoded);
+        try std.testing.expectEqualStrings(prepared_rpc, decoded);
+    }
+}
+
+test "prepared basic info v2 reuses the supplied JSON on v1 fallback" {
+    const allocator = std.testing.allocator;
+    const invalid_rpc = "{\"jsonrpc\":\"1.0\"}";
+    const invalid_response = std.fmt.comptimePrint(
+        "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ invalid_rpc.len, invalid_rpc },
+    );
+    const responses = [_][]const u8{ invalid_response, invalid_response, invalid_response, ok_response };
+    var server = try local_http.Server.start(allocator, &responses);
+    const endpoint = try server.url(allocator, "");
+    defer allocator.free(endpoint);
+    basic_info.initRequestedProtocolVersionForTest(2);
+    basic_info.resetConnectionProtocolVersionForTest();
+    defer basic_info.resetConnectionProtocolVersionForTest();
+
+    const cfg = config.Config{
+        .endpoint = endpoint,
+        .token = "tok",
+        .disable_compression = true,
+        .max_retries = 0,
+    };
+    const info = sampleBasicInfo();
+    for (0..2) |_| {
+        try std.testing.expectError(
+            error.InvalidV2Response,
+            basic_info.uploadPrepared(allocator, cfg, info, prepared_info_json),
+        );
+    }
+    try basic_info.uploadPrepared(allocator, cfg, info, prepared_info_json);
+    var completed = try server.finish();
+    defer completed.deinit();
+
+    try std.testing.expectEqual(responses.len, completed.requests.len);
+    for (completed.requests[0..3]) |request| {
+        try std.testing.expectEqualStrings(prepared_v2_request_line, request.requestLine());
+        try std.testing.expectEqualStrings(prepared_rpc, request.body);
+    }
+    const fallback = completed.requests[3];
+    try std.testing.expectEqualStrings(prepared_v1_request_line, fallback.requestLine());
+    try std.testing.expectEqualStrings(prepared_info_json, fallback.body);
+    try std.testing.expectEqual(@as(i32, 1), basic_info.uploadProtocolVersionForTest());
+}
+
+test "prepared basic info v1 uses the supplied JSON and serializes the reduced fallback" {
+    const allocator = std.testing.allocator;
+    const responses = [_][]const u8{
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ok_response,
+    };
+    var server = try local_http.Server.start(allocator, &responses);
+    const endpoint = try server.url(allocator, "");
+    defer allocator.free(endpoint);
+    basic_info.initRequestedProtocolVersionForTest(1);
+    basic_info.resetConnectionProtocolVersionForTest();
+    defer basic_info.initRequestedProtocolVersionForTest(2);
+    defer basic_info.resetConnectionProtocolVersionForTest();
+
+    const cfg = config.Config{ .endpoint = endpoint, .token = "tok", .max_retries = 0 };
+    const info = sampleBasicInfo();
+    try basic_info.uploadPrepared(allocator, cfg, info, prepared_info_json);
+    var completed = try server.finish();
+    defer completed.deinit();
+
+    try std.testing.expectEqual(responses.len, completed.requests.len);
+    for (completed.requests) |request| {
+        try std.testing.expectEqualStrings(prepared_v1_request_line, request.requestLine());
+    }
+    try std.testing.expectEqualStrings(prepared_info_json, completed.requests[0].body);
+    const reduced_json = try basic_info.allocBasicInfoJson(allocator, info, false, false);
+    defer allocator.free(reduced_json);
+    try std.testing.expectEqualStrings(reduced_json, completed.requests[1].body);
+}
+
 fn sampleBasicInfo() basic_info.BasicInfo {
     return .{
         .cpu = .{

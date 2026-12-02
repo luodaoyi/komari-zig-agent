@@ -107,6 +107,36 @@ test "maybeGzip preserves disabled payloads and round-trips enabled payloads" {
     }
 }
 
+test "maybeGzipBorrowed borrows disabled and empty payloads without allocations" {
+    const allocator = std.testing.failing_allocator;
+    for ([_][]const u8{ "payload", "" }, [_]bool{ false, true }) |payload, enabled| {
+        const encoded = try http.maybeGzipBorrowed(allocator, payload, enabled);
+        defer encoded.deinit(allocator);
+        try std.testing.expect(!encoded.owned);
+        try std.testing.expect(!encoded.compressed);
+        try std.testing.expectEqual(payload.ptr, encoded.body.ptr);
+        try std.testing.expectEqual(payload.len, encoded.body.len);
+    }
+}
+
+test "maybeGzipBorrowed round-trips gzip and frees allocations on OOM" {
+    const allocator = std.testing.allocator;
+    const payload = try allocator.alloc(u8, 256 * 1024);
+    defer allocator.free(payload);
+    var prng = std.Random.DefaultPrng.init(0);
+    prng.random().bytes(payload);
+
+    try std.testing.checkAllAllocationFailures(allocator, expectOwnedGzip, .{payload});
+}
+
+fn expectOwnedGzip(allocator: std.mem.Allocator, payload: []const u8) !void {
+    const encoded = try http.maybeGzipBorrowed(allocator, payload, true);
+    defer encoded.deinit(allocator);
+    try std.testing.expect(encoded.owned);
+    try std.testing.expect(encoded.compressed);
+    try expectGzipPayload(payload, encoded.body);
+}
+
 fn expectGzipPayload(expected: []const u8, encoded: []const u8) !void {
     const allocator = std.testing.allocator;
     const flate = std.compress.flate;
@@ -118,9 +148,19 @@ fn expectGzipPayload(expected: []const u8, encoded: []const u8) !void {
     try std.testing.expectEqualStrings(expected, decoded);
 }
 
-test "v2 RPC sends configured compression and Cloudflare headers" {
+test "v2 RPC sends large bodies with configured compression and Cloudflare headers" {
     const allocator = std.testing.allocator;
-    const payload = "{\"method\":\"agent.test\"}";
+    var params: [128 * 1024]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(0);
+    prng.random().bytes(&params);
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    for (&params) |*byte| byte.* = alphabet[byte.* % alphabet.len];
+    const payload = try std.fmt.allocPrint(
+        allocator,
+        "{{\"method\":\"agent.test\",\"params\":\"{s}\"}}",
+        .{&params},
+    );
+    defer allocator.free(payload);
     const ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
     const rejected = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     var server = try local_http.Server.start(allocator, &.{ ok, rejected });
@@ -155,9 +195,32 @@ test "v2 RPC sends configured compression and Cloudflare headers" {
     }
     const compressed, const plain = completed.requests[0..2].*;
     try std.testing.expectEqualStrings("gzip", compressed.header("Content-Encoding").?);
+    try std.testing.expect(compressed.body.len > 64 * 1024);
     try expectGzipPayload(payload, compressed.body);
     try std.testing.expectEqual(null, plain.header("Content-Encoding"));
     try std.testing.expectEqualStrings(payload, plain.body);
+}
+
+test "postJsonRead sends a large uncompressed body" {
+    const allocator = std.testing.allocator;
+    const payload = "{\"data\":\"" ++ "a" ** (64 * 1024) ++ "\"}";
+    const ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+    var server = try local_http.Server.start(allocator, &.{ok});
+    defer if (!server.joined) server.join() catch unreachable;
+
+    const url = try server.url(allocator, "/upload");
+    defer allocator.free(url);
+    const body = try http.postJsonRead(allocator, url, payload, config.Config{ .max_retries = 0 });
+    defer allocator.free(body);
+
+    var completed = try server.finish();
+    defer completed.deinit();
+    try std.testing.expectEqualStrings("{}", body);
+    try std.testing.expectEqual(1, completed.requests.len);
+    const request = completed.requests[0];
+    try std.testing.expectEqualStrings("POST /upload HTTP/1.1", request.requestLine());
+    try std.testing.expectEqual(null, request.header("Content-Encoding"));
+    try std.testing.expectEqualStrings(payload, request.body);
 }
 
 test "http rejects response headers larger than 64 KiB" {

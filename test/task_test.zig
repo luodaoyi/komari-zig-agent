@@ -26,6 +26,57 @@ test "command output normalizes CRLF and preserves bare CR" {
     }
 }
 
+test "CRLF normalizer handles one-byte chunks" {
+    const input = "a\r\n\r\r\nb\rc\r";
+    var buf: [input.len]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    var normalizer: task.CrlfNormalizer = .{};
+    for (0..input.len) |index| {
+        try normalizer.writeChunk(&writer, input[index..][0..1]);
+    }
+    try std.testing.expectEqualStrings("a\n\r\nb\rc", writer.buffered());
+    try normalizer.finish(&writer);
+    try normalizer.finish(&writer);
+    try std.testing.expectEqualStrings("a\n\r\nb\rc\r", writer.buffered());
+}
+
+test "CRLF normalizer handles multi-byte chunks and empty chunks" {
+    const input = "a\r\n\r\r\nb\rc\r";
+    for (0..input.len + 1) |split| {
+        var buf: [input.len]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buf);
+        var normalizer: task.CrlfNormalizer = .{};
+        try normalizer.writeChunk(&writer, input[0..split]);
+        try normalizer.writeChunk(&writer, "");
+        try normalizer.writeChunk(&writer, input[split..]);
+        try normalizer.finish(&writer);
+        try std.testing.expectEqualStrings("a\n\r\nb\rc\r", writer.buffered());
+    }
+}
+
+test "CRLF normalizer carries a trailing CR across 8 KiB chunks" {
+    const first = "a" ** 8191 ++ "\r";
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var normalizer: task.CrlfNormalizer = .{};
+
+    try normalizer.writeChunk(&out.writer, first);
+    try std.testing.expectEqualStrings(first[0..8191], out.written());
+    try normalizer.writeChunk(&out.writer, "\nb\r");
+    try normalizer.finish(&out.writer);
+    try std.testing.expectEqualStrings("a" ** 8191 ++ "\nb\r", out.written());
+}
+
+test "command output without CRLF uses a single exact-size allocation" {
+    const input = "one\rtwo\nthree\r";
+    var buf: [input.len]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buf);
+    const allocator = fixed.allocator();
+    const normalized = try task.normalizeCommandOutput(allocator, input);
+    defer allocator.free(normalized);
+    try std.testing.expectEqualStrings(input, normalized);
+}
+
 test "disabled remote control result does not execute command" {
     const result = try task.disabledRemoteControlResult(std.testing.allocator);
     defer result.deinit(std.testing.allocator);
@@ -48,24 +99,69 @@ test "runCommand returns command stdout" {
 
 test "runCommandDetailed executes real shell command on posix" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    const result = try task.runCommandDetailed(std.testing.allocator, "printf e2e-exec-ok");
+    const result = try task.runCommandDetailed(std.testing.allocator, "printf 'e2e\r\nexec-ok\r'");
     defer result.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("e2e-exec-ok", result.output);
+    try std.testing.expectEqualStrings("e2e\nexec-ok\r", result.output);
     try std.testing.expectEqual(@as(i32, 0), result.exit_code);
 }
 
 test "runCommandDetailed executes real shell command on windows" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
-    const result = try task.runCommandDetailed(std.testing.allocator, "[Console]::Out.Write('e2e-exec-ok')");
+    const result = try task.runCommandDetailed(std.testing.allocator,
+        \\if ([Console]::In.Read() -ne -1) { exit 2 }
+        \\[Console]::Out.Write("e2e`r`n")
+        \\[Console]::Error.Write("exec-ok`r")
+        \\exit 7
+    );
     defer result.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("e2e-exec-ok", result.output);
-    try std.testing.expectEqual(@as(i32, 0), result.exit_code);
+    try std.testing.expectEqualStrings("e2e\nexec-ok\r", result.output);
+    try std.testing.expectEqual(@as(i32, 7), result.exit_code);
 }
 
 test "runCommandDetailed merges stderr and exit code" {
     const result = try task.runCommandDetailedWithRunner(std.testing.allocator, "stderr", stdoutStderrRunner);
     defer result.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("out\nerr", result.output);
+    try std.testing.expectEqual(@as(i32, 7), result.exit_code);
+}
+
+test "runCommandDetailed normalizes CRLF across the runner output separator" {
+    try checkCrlfRunnerOutput(std.testing.allocator);
+}
+
+test "command output normalization and runner merging clean up on allocation failures" {
+    // Exercise cleanup when taking ownership requires a new allocation.
+    var no_remap = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .resize_fail_index = 0,
+    });
+    const allocator = no_remap.allocator();
+    try std.testing.checkAllAllocationFailures(
+        allocator,
+        checkNormalizedOutput,
+        .{ "a\rb\r", "a\rb\r" },
+    );
+    try std.testing.checkAllAllocationFailures(
+        allocator,
+        checkNormalizedOutput,
+        .{ "a\r\nb\r", "a\nb\r" },
+    );
+    try std.testing.checkAllAllocationFailures(allocator, checkCrlfRunnerOutput, .{});
+}
+
+fn checkNormalizedOutput(
+    allocator: std.mem.Allocator,
+    input: []const u8,
+    expected: []const u8,
+) !void {
+    const normalized = try task.normalizeCommandOutput(allocator, input);
+    defer allocator.free(normalized);
+    try std.testing.expectEqualStrings(expected, normalized);
+}
+
+fn checkCrlfRunnerOutput(allocator: std.mem.Allocator) !void {
+    const result = try task.runCommandDetailedWithRunner(allocator, "crlf", crlfRunner);
+    defer result.deinit(allocator);
+    try std.testing.expectEqualStrings("out\nnext\nerr\r\nlast\r", result.output);
     try std.testing.expectEqual(@as(i32, 7), result.exit_code);
 }
 
@@ -80,6 +176,28 @@ test "runCommandDetailed reports oversized output" {
     defer result.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("Command output exceeded 4194304 bytes", result.output);
     try std.testing.expectEqual(@as(i32, -1), result.exit_code);
+}
+
+test "runCommandDetailed accepts the raw output limit and rejects one extra byte" {
+    const allocator = std.testing.allocator;
+    const limit = task.max_command_output_bytes;
+    const command = if (builtin.os.tag == .windows)
+        std.fmt.comptimePrint("[Console]::Out.Write((' ' * {d}) + \"`r`n\")", .{limit - 2})
+    else
+        std.fmt.comptimePrint("printf '%{d}s\\r\\n' ''", .{limit - 2});
+    const extra = if (builtin.os.tag == .windows) "\n[Console]::Out.Write('x')" else "\nprintf x";
+
+    const exact = try task.runCommandDetailed(allocator, command);
+    defer exact.deinit(allocator);
+    try std.testing.expectEqual(@as(i32, 0), exact.exit_code);
+    try std.testing.expectEqual(limit - 1, exact.output.len);
+    try std.testing.expect(std.mem.allEqual(u8, exact.output[0 .. limit - 2], ' '));
+    try std.testing.expectEqual(@as(u8, '\n'), exact.output[limit - 2]);
+
+    const oversized = try task.runCommandDetailed(allocator, command ++ extra);
+    defer oversized.deinit(allocator);
+    try std.testing.expectEqualStrings(std.fmt.comptimePrint("Command output exceeded {d} bytes", .{limit}), oversized.output);
+    try std.testing.expectEqual(@as(i32, -1), oversized.exit_code);
 }
 
 test "runCommandDetailed returns runner errors" {
@@ -244,6 +362,22 @@ fn stdoutStderrRunner(allocator: std.mem.Allocator, env: *std.process.Environ.Ma
     return .{
         .stdout = try allocator.dupe(u8, "out"),
         .stderr = try allocator.dupe(u8, "err"),
+        .term = .{ .exited = 7 },
+    };
+}
+
+fn crlfRunner(
+    allocator: std.mem.Allocator,
+    env: *std.process.Environ.Map,
+    command: []const u8,
+) !std.process.RunResult {
+    _ = env;
+    try std.testing.expectEqualStrings("crlf", command);
+    const stdout = try allocator.dupe(u8, "out\r\nnext\r");
+    errdefer allocator.free(stdout);
+    return .{
+        .stdout = stdout,
+        .stderr = try allocator.dupe(u8, "err\r\r\nlast\r"),
         .term = .{ .exited = 7 },
     };
 }

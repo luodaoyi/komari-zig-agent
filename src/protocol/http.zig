@@ -174,8 +174,8 @@ pub fn getToFileSha256Cfg(allocator: std.mem.Allocator, url: []const u8, cfg: an
 }
 
 pub fn postV2Rpc(allocator: std.mem.Allocator, cfg: anytype, payload: []const u8) ![]u8 {
-    const body = try maybeGzip(allocator, payload, !cfg.disable_compression);
-    defer allocator.free(body.body);
+    const body = try maybeGzipBorrowed(allocator, payload, !cfg.disable_compression);
+    defer body.deinit(allocator);
     var headers = Headers{};
     if (body.compressed) headers.content_encoding = "gzip";
     const url = try v2RpcUrl(allocator, cfg.endpoint, cfg.token);
@@ -208,15 +208,46 @@ pub fn dashboardAddressFamily(cfg: anytype) raw_conn.AddressFamily {
 
 pub fn maybeGzip(allocator: std.mem.Allocator, payload: []const u8, enabled: bool) !struct { body: []u8, compressed: bool } {
     if (!enabled or payload.len == 0) return .{ .body = try allocator.dupe(u8, payload), .compressed = false };
+    return .{ .body = try gzipPayload(allocator, payload), .compressed = true };
+}
 
+/// A request body that either borrows the input or owns gzip bytes.
+pub const EncodedBody = struct {
+    body: []const u8,
+    owned: bool,
+    compressed: bool,
+
+    pub fn deinit(self: EncodedBody, allocator: std.mem.Allocator) void {
+        if (self.owned) allocator.free(self.body);
+    }
+};
+
+/// Borrows the payload when no compression is needed.
+pub fn maybeGzipBorrowed(
+    allocator: std.mem.Allocator,
+    payload: []const u8,
+    enabled: bool,
+) !EncodedBody {
+    if (!enabled or payload.len == 0) {
+        return .{ .body = payload, .owned = false, .compressed = false };
+    }
+
+    // The allocating writer reports allocation failure as WriteFailed.
+    const body = gzipPayload(allocator, payload) catch |err| switch (err) {
+        error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+    };
+    return .{ .body = body, .owned = true, .compressed = true };
+}
+
+fn gzipPayload(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
     var out = try std.Io.Writer.Allocating.initCapacity(allocator, payload.len + 64);
     errdefer out.deinit();
-    const deflate_buf = try allocator.alloc(u8, flate.max_window_len * 2);
+    const deflate_buf = try allocator.alloc(u8, flate.max_window_len);
     defer allocator.free(deflate_buf);
     var gzip = try flate.Compress.init(&out.writer, deflate_buf, .gzip, .default);
     try gzip.writer.writeAll(payload);
     try gzip.finish();
-    return .{ .body = try out.toOwnedSlice(), .compressed = true };
+    return out.toOwnedSlice();
 }
 
 fn requestRead(allocator: std.mem.Allocator, url: []const u8, method: []const u8, payload: []const u8, content_type: []const u8, cfg: anytype) ![]u8 {
@@ -489,10 +520,8 @@ fn requestReadViaRawConnection(
     if (headers.authorization) |authorization| try req.writer.print("Authorization: {s}\r\n", .{authorization});
     if (headers.content_encoding) |content_encoding| try req.writer.print("Content-Encoding: {s}\r\n", .{content_encoding});
     try req.writer.writeAll("\r\n");
-    if (payload.len != 0) try req.writer.writeAll(payload);
-    const request = try req.toOwnedSlice();
-    defer allocator.free(request);
-    try conn.writer().writeAll(request);
+    try conn.writer().writeAll(req.writer.buffered());
+    if (payload.len != 0) try conn.writer().writeAll(payload);
     try conn.flush();
     return try response_helpers.readHttpResponse(allocator, conn.reader());
 }

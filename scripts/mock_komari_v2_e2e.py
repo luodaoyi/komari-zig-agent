@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import base64
+import gzip
 import hashlib
 import json
 import os
@@ -148,19 +149,14 @@ def exec_command():
     return "printf v2-exec-ok"
 
 
-def maybe_decode_gzip(handler, body):
-    if handler.headers.get("Content-Encoding", "").lower() != "gzip":
-        return body
-    import gzip
-    return gzip.decompress(body)
-
-
-def expect_gzip(handler, state, context):
-    if handler.headers.get("Content-Encoding", "").lower() != "gzip":
-        state.set_error(f"{context}: missing gzip content-encoding")
-        send_plain(handler, 400, b"missing gzip")
-        return False
-    return True
+def decode_rpc_body(handler, body, disable_compression):
+    expected = None if disable_compression else "gzip"
+    encoding = handler.headers.get("Content-Encoding")
+    if encoding is not None:
+        encoding = encoding.lower()
+    if encoding != expected:
+        raise ValueError(f"expected Content-Encoding {expected!r}, got {encoding!r}")
+    return json.loads(gzip.decompress(body) if encoding == "gzip" else body)
 
 
 def expect_keys(payload, keys, context):
@@ -262,7 +258,7 @@ def send_json(handler, payload):
     handler.wfile.write(body)
 
 
-def make_ws_handler(state):
+def make_ws_handler(state, disable_compression=False):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -299,7 +295,7 @@ def make_ws_handler(state):
                 return
             body = self.read_body()
             try:
-                payload = json.loads(maybe_decode_gzip(self, body).decode("utf-8"))
+                payload = decode_rpc_body(self, body, disable_compression)
                 if payload.get("method") == "agent.taskResult":
                     validate_task_result_rpc(payload, state.exec_task_id, "v2-exec-ok")
                     state.task_result_seen.set()
@@ -461,7 +457,7 @@ def make_ws_handler(state):
     return Handler
 
 
-def make_post_fallback_handler(state, recover_ws=False, rpc_error=False):
+def make_post_fallback_handler(state, recover_ws=False, rpc_error=False, disable_compression=False):
     expected_ack_ids = ["ev-msg-1", "ev-ping-1", "ev-exec-1"]
     error_sent = threading.Event()
     ack_accepted = threading.Event()
@@ -528,11 +524,9 @@ def make_post_fallback_handler(state, recover_ws=False, rpc_error=False):
                 send_plain(self, 403, b"bad token")
                 state.set_error("bad v2 rpc token")
                 return
-            if not expect_gzip(self, state, "v2 rpc"):
-                return
             body = self.read_body()
             try:
-                payload = json.loads(maybe_decode_gzip(self, body).decode("utf-8"))
+                payload = decode_rpc_body(self, body, disable_compression)
             except Exception as exc:
                 state.set_error(f"bad fallback rpc json: {exc}; body={body!r}")
                 send_plain(self, 400, b"bad payload")
@@ -735,7 +729,7 @@ def make_post_fallback_handler(state, recover_ws=False, rpc_error=False):
     return Handler
 
 
-def run_agent(agent_path, endpoint, token, timeout, protocol_version, no_exec):
+def run_agent(agent_path, endpoint, token, timeout, protocol_version, no_exec, disable_compression):
     cmd = [
         os.path.abspath(agent_path),
         "--endpoint",
@@ -761,6 +755,8 @@ def run_agent(agent_path, endpoint, token, timeout, protocol_version, no_exec):
     ]
     if not no_exec:
         cmd.append("--enable-web-ssh")
+    if disable_compression:
+        cmd.append("--disable-compression")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     output_lines = []
     threading.Thread(target=drain_output, args=(proc.stdout, output_lines), daemon=True).start()
@@ -850,11 +846,11 @@ def run_ws(args):
     threading.Thread(target=tcp.serve_forever, daemon=True).start()
     ping_target = f"127.0.0.1:{tcp.server_address[1]}"
     state = State(token, exec_enabled, exec_task_id, exec_command(), ping_task_id, ping_target, terminal_enabled=args.terminal)
-    server = QuietThreadingHTTPServer(("127.0.0.1", 0), make_ws_handler(state))
+    server = QuietThreadingHTTPServer(("127.0.0.1", 0), make_ws_handler(state, args.disable_compression))
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     endpoint = f"http://127.0.0.1:{server.server_address[1]}"
-    proc, output_lines, deadline = run_agent(args.agent, endpoint, token, args.timeout, 2, not enable_remote_control)
+    proc, output_lines, deadline = run_agent(args.agent, endpoint, token, args.timeout, 2, not enable_remote_control, args.disable_compression)
     try:
         wait_for_ws(state, proc, output_lines, deadline)
         print("mock komari v2 websocket e2e ok")
@@ -870,7 +866,8 @@ def run_ws(args):
         tcp.server_close()
 
 
-def run_post_fallback(args):
+def run_post_fallback(args, disable_compression):
+    encoding = "uncompressed" if disable_compression else "gzip"
     token = "v2-post-token"
     exec_enabled = not args.no_exec
     exec_task_id = "exec-v2-post"
@@ -879,17 +876,18 @@ def run_post_fallback(args):
     threading.Thread(target=tcp.serve_forever, daemon=True).start()
     ping_target = f"127.0.0.1:{tcp.server_address[1]}"
     state = State(token, exec_enabled, exec_task_id, exec_command(), ping_task_id, ping_target)
-    server = QuietThreadingHTTPServer(("127.0.0.1", 0), make_post_fallback_handler(state, rpc_error=args.rpc_error))
+    server = QuietThreadingHTTPServer(("127.0.0.1", 0), make_post_fallback_handler(state, rpc_error=args.rpc_error, disable_compression=disable_compression))
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     endpoint = f"http://127.0.0.1:{server.server_address[1]}"
-    proc, output_lines, deadline = run_agent(args.agent, endpoint, token, args.timeout, 2, args.no_exec)
+    proc, output_lines, deadline = run_agent(args.agent, endpoint, token, args.timeout, 2, args.no_exec, disable_compression)
     try:
         wait_for_post_fallback(state, proc, output_lines, deadline)
-        print("mock komari v2 RPC-error ACK retention e2e ok" if args.rpc_error else "mock komari v2 post fallback e2e ok")
+        scenario = "RPC-error ACK retention" if args.rpc_error else "post fallback"
+        print(f"mock komari v2 {scenario} e2e ok ({encoding})")
         return 0
     except Exception as exc:
-        print(f"v2 post fallback e2e failed: {exc}", file=sys.stderr)
+        print(f"v2 post fallback e2e failed ({encoding}): {exc}", file=sys.stderr)
         return 1
     finally:
         terminate(proc)
@@ -900,6 +898,7 @@ def run_post_fallback(args):
 
 
 def run_post_recover(args):
+    disable_compression = args.disable_compression
     token = "v2-recover-token"
     exec_enabled = not args.no_exec
     exec_task_id = "exec-v2-recover"
@@ -908,11 +907,11 @@ def run_post_recover(args):
     threading.Thread(target=tcp.serve_forever, daemon=True).start()
     ping_target = f"127.0.0.1:{tcp.server_address[1]}"
     state = State(token, exec_enabled, exec_task_id, exec_command(), ping_task_id, ping_target)
-    server = QuietThreadingHTTPServer(("127.0.0.1", 0), make_post_fallback_handler(state, recover_ws=True))
+    server = QuietThreadingHTTPServer(("127.0.0.1", 0), make_post_fallback_handler(state, recover_ws=True, disable_compression=disable_compression))
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     endpoint = f"http://127.0.0.1:{server.server_address[1]}"
-    proc, output_lines, deadline = run_agent(args.agent, endpoint, token, args.timeout, 2, args.no_exec)
+    proc, output_lines, deadline = run_agent(args.agent, endpoint, token, args.timeout, 2, args.no_exec, disable_compression)
     try:
         wait_for_post_recover(state, proc, output_lines, deadline)
         print("mock komari v2 post recovery e2e ok")
@@ -949,11 +948,17 @@ def main():
     recover.add_argument("--timeout", type=float, default=35.0)
     recover.add_argument("--no-exec", action="store_true")
 
+    for mode in (ws, post, recover):
+        mode.add_argument("--disable-compression", action="store_true", help="Run with uncompressed RPC bodies")
+
     args = parser.parse_args()
     if args.mode == "ws":
         return run_ws(args)
     if args.mode == "post-fallback":
-        return run_post_fallback(args)
+        if args.disable_compression or args.rpc_error:
+            return run_post_fallback(args, args.disable_compression)
+        # Existing CI commands exercise both encodings without additional flags.
+        return run_post_fallback(args, False) or run_post_fallback(args, True)
     if args.mode == "post-recover":
         return run_post_recover(args)
     return 2

@@ -12,6 +12,13 @@ pub const RunOutputResult = struct {
 pub const WindowsProcessHandles = struct {
     process: windows.HANDLE,
     thread: windows.HANDLE,
+
+    /// Returns the exit code of a completed process, clamped to the child term range.
+    pub fn exitCode(self: WindowsProcessHandles) !u8 {
+        var exit_code: windows.DWORD = undefined;
+        if (GetExitCodeProcess(self.process, &exit_code) == .FALSE) return error.CommandFailed;
+        return @intCast(@min(exit_code, 255));
+    }
 };
 
 pub const WindowsPipedChild = struct {
@@ -195,9 +202,8 @@ fn runOutputWindowsImpl(allocator: std.mem.Allocator, argv: []const []const u8, 
     read_pipe = null;
 
     if (WaitForSingleObject(process_info.hProcess, INFINITE) == WAIT_FAILED) return error.CommandFailed;
-    var exit_code: windows.DWORD = 1;
-    if (GetExitCodeProcess(process_info.hProcess, &exit_code) == .FALSE) return error.CommandFailed;
-    const child_exit: u8 = @intCast(@min(exit_code, 255));
+    const handles: WindowsProcessHandles = .{ .process = process_info.hProcess, .thread = process_info.hThread };
+    const child_exit = try handles.exitCode();
 
     return .{
         .term = .{ .exited = child_exit },

@@ -1,8 +1,11 @@
 const std = @import("std");
+const common = @import("src/platform/common.zig");
 const config = @import("src/config.zig");
 const json_helpers = @import("test/json_test_helpers.zig");
+const report_json = @import("src/report/report.zig");
 const report_ws = @import("src/protocol/report_ws.zig");
 const report_v2 = @import("src/protocol/report_ws_v2.zig");
+const v2 = @import("src/protocol/v2.zig");
 
 const expectObject = json_helpers.expectObject;
 const expectObjectValue = json_helpers.expectObjectValue;
@@ -404,4 +407,99 @@ test "v2 ping drops a partially allocated task on OOM" {
     try std.testing.expect(failing.has_induced_failure);
     try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
     try expectV2Acks(&.{});
+}
+
+test "v1 and v2 WebSocket reports larger than 4 KiB fit the 8 KiB stack without allocating" {
+    const snap: common.Snapshot = .{ .gpu_json = "{\"name\":\"" ++ "g" ** 4096 ++ "\"}", .message = "ok\nready" };
+    for ([_]i32{ 1, 2 }) |version| {
+        var stack: [8192]u8 = undefined;
+        var overflow: std.Io.Writer.Allocating = .init(std.testing.failing_allocator);
+        defer overflow.deinit();
+        const payload = try report_ws.formatReportMessageForTest(&stack, &overflow, snap, version);
+        try std.testing.expect(payload.len > 4096);
+        try std.testing.expect(payload.ptr == @as([*]const u8, &stack));
+        try std.testing.expectEqual(0, overflow.written().len);
+        try expectReportMessage(payload, snap, version);
+    }
+}
+
+test "v1 and v2 WebSocket reports with oversized GPU JSON skip the stack writer" {
+    const snap: common.Snapshot = .{
+        .gpu_json = "{\"name\":\"" ++ "g" ** 8192 ++ "\"}",
+        .message = "after gpu",
+    };
+    for ([_]i32{ 1, 2 }) |version| {
+        var stack = [_]u8{0} ** 8192;
+        var overflow: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer overflow.deinit();
+        const payload = try report_ws.formatReportMessageForTest(&stack, &overflow, snap, version);
+        try std.testing.expect(payload.len > stack.len);
+        try std.testing.expect(payload.ptr == overflow.written().ptr);
+        try std.testing.expect(std.mem.allEqual(u8, &stack, 0));
+        try expectReportMessage(payload, snap, version);
+    }
+}
+
+test "WebSocket reports fall back to overflow when the message fills the stack" {
+    const snap: common.Snapshot = .{ .message = "m" ** 8192 };
+    var stack = [_]u8{0} ** 8192;
+    var failing: std.Io.Writer.Allocating = .init(std.testing.failing_allocator);
+    defer failing.deinit();
+    try std.testing.expectError(error.OutOfMemory, report_ws.formatReportMessageForTest(&stack, &failing, snap, 2));
+    try std.testing.expectEqual(@as(u8, '{'), stack[0]);
+
+    var overflow: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer overflow.deinit();
+    const payload = try report_ws.formatReportMessageForTest(&stack, &overflow, snap, 2);
+    try std.testing.expect(payload.ptr == overflow.written().ptr);
+    try expectReportMessage(payload, snap, 2);
+}
+
+fn expectReportMessage(payload: []const u8, snap: common.Snapshot, version: i32) !void {
+    var buf: [16384]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    if (version >= 2) {
+        try writer.writeAll(
+            \\{"jsonrpc":"2.0","method":"agent.report","params":{"report":
+        );
+    }
+    try report_json.writeReportJson(&writer, snap);
+    if (version >= 2) try writer.writeAll("}}");
+    try std.testing.expectEqualStrings(writer.buffered(), payload);
+}
+
+test "v2 alloc helpers preserve exact wire bytes and clean up after allocation failures" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkV2AllocWire, .{});
+}
+
+fn checkV2AllocWire(allocator: std.mem.Allocator) !void {
+    const raw = "{ \"n\": 1 }";
+    const id = "r\"1";
+    const acks: []const []const u8 = &.{ "a\n1", "b\\2" };
+    try expectOwnedWire(allocator, try v2.allocReportNotification(allocator, raw),
+        \\{"jsonrpc":"2.0","method":"agent.report","params":{"report":{ "n": 1 }}}
+    );
+    try expectOwnedWire(allocator, try v2.allocReportRequest(allocator, id, raw, acks),
+        \\{"jsonrpc":"2.0","method":"agent.report","params":{"report":{ "n": 1 },"ack_event_ids":["a\n1","b\\2"]},"id":"r\"1"}
+    );
+    try expectOwnedWire(allocator, try v2.allocBasicInfoNotification(allocator, raw),
+        \\{"jsonrpc":"2.0","method":"agent.basicInfo","params":{"info":{ "n": 1 }}}
+    );
+    try expectOwnedWire(allocator, try v2.allocPingResultNotification(allocator, 42, "t\"cp", -5, "now"),
+        \\{"jsonrpc":"2.0","method":"agent.pingResult","params":{"task_id":42,"ping_type":"t\"cp","value":-5,"finished_at":"now"}}
+    );
+    try expectOwnedWire(allocator, try v2.allocTaskResultNotification(allocator, id, "out\n\\", -2, "now\t"),
+        \\{"jsonrpc":"2.0","method":"agent.taskResult","params":{"task_id":"r\"1","result":"out\n\\","exit_code":-2,"finished_at":"now\t"}}
+    );
+    try expectOwnedWire(allocator, try v2.allocPullRequest(allocator, id, .{
+        .capabilities = &.{ "e\"xec", "ping" },
+        .ack_event_ids = acks,
+    }),
+        \\{"jsonrpc":"2.0","method":"agent.pull","params":{"capabilities":["e\"xec","ping"],"ack_event_ids":["a\n1","b\\2"]},"id":"r\"1"}
+    );
+}
+
+fn expectOwnedWire(allocator: std.mem.Allocator, actual: []u8, expected: []const u8) !void {
+    defer allocator.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
 }

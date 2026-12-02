@@ -22,7 +22,7 @@ pub const ServerMessageKind = ws_message.ServerMessageKind;
 pub const ServerMessage = ws_message.ServerMessage;
 pub const parseServerMessage = ws_message.parseServerMessage;
 
-const report_stack_buffer_size = 4096;
+const report_stack_buffer_size = 8192;
 
 pub const processV2ResponseBodyForTest = report_v2.processV2ResponseBodyForTest;
 pub const postV2PullOnceForTest = report_v2.postV2PullOnce;
@@ -79,34 +79,42 @@ pub fn prepareReconnectCycleForTest() void {
 
 fn writeReportOnce(allocator: std.mem.Allocator, ws: *ws_client.Client, cfg: config.Config) !void {
     const snap = try provider.snapshotWithOptions(snapshotOptions(cfg));
-    var owns_gpu_json = true;
-    defer if (owns_gpu_json and snap.gpu_json.len != 0) std.heap.page_allocator.free(snap.gpu_json);
+    defer if (snap.gpu_json.len != 0) std.heap.page_allocator.free(snap.gpu_json);
 
-    const protocol_version = v2_state.uploadProtocolVersion();
     var buf: [report_stack_buffer_size]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&buf);
-    report.writeReportJson(&writer, snap) catch |err| switch (err) {
-        error.WriteFailed => {
-            owns_gpu_json = false;
-            const payload = try report.allocReportJson(allocator, snap);
-            defer allocator.free(payload);
-            if (protocol_version >= 2) {
-                const rpc = try v2.allocReportNotification(allocator, payload);
-                defer allocator.free(rpc);
-                try ws.writeText(rpc);
-            } else {
-                try ws.writeText(payload);
-            }
-            return;
-        },
-    };
-    if (protocol_version >= 2) {
-        const rpc = try v2.allocReportNotification(allocator, writer.buffered());
-        defer allocator.free(rpc);
-        try ws.writeText(rpc);
-    } else {
-        try ws.writeText(writer.buffered());
+    var overflow: std.Io.Writer.Allocating = .init(allocator);
+    defer overflow.deinit();
+    const payload = try formatReportMessage(&buf, &overflow, snap, v2_state.uploadProtocolVersion());
+    try ws.writeText(payload);
+}
+
+/// Formats a borrowed snapshot into buf or into overflow, which must start empty.
+pub const formatReportMessageForTest = formatReportMessage;
+
+fn formatReportMessage(
+    buf: *[report_stack_buffer_size]u8,
+    overflow: *std.Io.Writer.Allocating,
+    snap: common.Snapshot,
+    protocol_version: i32,
+) error{OutOfMemory}![]const u8 {
+    const wrapped = protocol_version >= 2;
+    if (snap.gpu_json.len + 1024 < report_stack_buffer_size) stack: {
+        var writer: std.Io.Writer = .fixed(buf);
+        writeReportMessage(&writer, snap, wrapped) catch break :stack;
+        return writer.buffered();
     }
+    writeReportMessage(&overflow.writer, snap, wrapped) catch return error.OutOfMemory;
+    return overflow.written();
+}
+
+fn writeReportMessage(
+    writer: *std.Io.Writer,
+    snap: common.Snapshot,
+    wrapped: bool,
+) std.Io.Writer.Error!void {
+    if (wrapped) try writer.writeAll(v2.report_notification_prefix);
+    try report.writeReportJson(writer, snap);
+    if (wrapped) try writer.writeAll(v2.report_notification_suffix);
 }
 
 pub const reportIntervalMs = timing.reportIntervalMs;
