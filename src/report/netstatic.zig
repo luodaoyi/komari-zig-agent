@@ -143,6 +143,7 @@ fn startRuntime(rt: *Runtime, initial_cfg: NetStaticConfig) !void {
         try parseNetStaticJsonInto(&loaded, data);
     }
     try applyConfig(&loaded, initial_cfg);
+    purgeExpiredLocked(&loaded, nowUnix());
     pruneSampleMapLocked(&loaded, &loaded.interfaces);
 
     rt.stop_event.reset();
