@@ -1,10 +1,23 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const compat = @import("compat");
 const netstatic = @import("report_netstatic");
 const testing = netstatic.Testing;
 const gpa = std.testing.allocator;
 const io = std.testing.io;
 const state_file = "net_static.json";
+
+test "compat captures child output without runtime init" {
+    const argv: []const []const u8 = if (builtin.os.tag == .windows)
+        &.{ "cmd.exe", "/d", "/c", "echo runtime-io-ok" }
+    else
+        &.{ "/bin/sh", "-c", "printf 'runtime-io-ok\n'" };
+    const result = try compat.runOutputIgnoreStderr(gpa, argv, null, 64);
+    defer gpa.free(result.stdout);
+
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+    try std.testing.expectEqualStrings("runtime-io-ok", std.mem.trimEnd(u8, result.stdout, "\r\n"));
+}
 
 test "last reset date returns current timestamp for invalid reset day" {
     const now = try netstatic.utcTimestamp(2026, 5, 2);

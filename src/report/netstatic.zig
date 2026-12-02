@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const compat = @import("compat");
 const windows = std.os.windows;
 
+const worker_stack_size: usize = if (builtin.mode == .Debug) 1024 * 1024 else 512 * 1024;
 const safe_command_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// Monthly traffic accounting and persistence for network statistics.
@@ -139,8 +140,8 @@ fn startRuntime(rt: *Runtime) !void {
     errdefer joinWorkers(rt);
     rt.mutex.lock();
     defer rt.mutex.unlock();
-    rt.sampler_thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, sampleLoop, .{rt});
-    rt.saver_thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, saveLoop, .{rt});
+    rt.sampler_thread = try std.Thread.spawn(.{ .stack_size = worker_stack_size }, sampleLoop, .{rt});
+    rt.saver_thread = try std.Thread.spawn(.{ .stack_size = worker_stack_size }, saveLoop, .{rt});
     std.mem.swap(SampleMap, &rt.interfaces, &loaded.interfaces);
     rt.config = loaded.config;
     rt.monthly.valid = false;
