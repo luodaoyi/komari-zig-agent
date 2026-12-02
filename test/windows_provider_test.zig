@@ -23,11 +23,19 @@ test "windows provider snapshot does not use linux collector" {
     if (builtin.os.tag != .windows) return;
     const provider = @import("platform_provider");
 
+    const io = std.testing.io;
+    const loopback: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var tcp = try loopback.listen(io, .{});
+    defer tcp.deinit(io);
+    const udp = try loopback.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer udp.close(io);
+
     const snap = try provider.snapshot();
     try std.testing.expect(snap.ram.total > 0);
     try std.testing.expect(snap.disk.total > 0);
     try std.testing.expect(snap.uptime > 0);
-    try std.testing.expect(snap.connections.tcp + snap.connections.udp >= 0);
+    try std.testing.expect(snap.connections.tcp > 0);
+    try std.testing.expect(snap.connections.udp > 0);
 }
 
 test "windows provider exposes filtered interfaces" {
@@ -108,7 +116,35 @@ test "windows connection table shrinks after eight consecutive low-usage reads" 
     try std.testing.expectEqual(12, table.last_good);
 }
 
+test "windows connection table uses row bytes and headroom for shrink capacity" {
+    const net = @import("net");
+    const allocator = std.testing.allocator;
+    const capacity = 512 * 1024;
+    var table: net.WindowsConnectionTable = .{ .last_good = 12 };
+    var reader: GrowingTableReader = .{ .growths = 0, .rows = 3000 };
+    try std.testing.expectEqual(12, table.count(allocator, &reader));
+
+    table.buffer = try allocator.alignedAlloc(u8, .of(u32), capacity);
+    defer allocator.free(table.buffer);
+
+    for (0..7) |_| try std.testing.expectEqual(3000, table.count(allocator, &reader));
+    reader.rows = std.math.maxInt(u32);
+    try std.testing.expectEqual(reader.rows, table.count(allocator, &reader));
+    try std.testing.expectEqual(capacity, table.buffer.len);
+    try std.testing.expectEqual(0, table.low_usage_streak);
+
+    reader.rows = 3000;
+    for (0..7) |_| {
+        try std.testing.expectEqual(3000, table.count(allocator, &reader));
+        try std.testing.expectEqual(capacity, table.buffer.len);
+    }
+    try std.testing.expectEqual(3000, table.count(allocator, &reader));
+    try std.testing.expectEqual(4 + 3000 * 24 + 1024, table.buffer.len);
+    try std.testing.expectEqual(3000, table.last_good);
+}
+
 const GrowingTableReader = struct {
+    row_size: usize = 24,
     growths: usize,
     rows: u32,
     calls: usize = 0,
@@ -123,8 +159,8 @@ const GrowingTableReader = struct {
             size.* += 128;
             return 122; // ERROR_INSUFFICIENT_BUFFER
         }
-        std.mem.writeInt(u32, buffer[0..4], self.rows, .little);
-        size.* = 4;
+        if (buffer.len >= @sizeOf(u32)) std.mem.writeInt(u32, buffer[0..4], self.rows, .little);
+        // Leave size unchanged on success, as Win32 is allowed to do.
         return 0;
     }
 };

@@ -759,18 +759,73 @@ fn connectionsInfo() common.ConnectionInfo {
 
     const allocator = std.heap.page_allocator;
     const value: common.ConnectionInfo = .{
-        .tcp = tcp4_table.count(allocator, TableReader{ .tcp = true, .family = AF_INET }) +
-            tcp6_table.count(allocator, TableReader{ .tcp = true, .family = AF_INET6 }),
-        .udp = udp4_table.count(allocator, TableReader{ .tcp = false, .family = AF_INET }) +
-            udp6_table.count(allocator, TableReader{ .tcp = false, .family = AF_INET6 }),
+        .tcp = tcp4_table.count(allocator, TableReader{
+            .tcp = true,
+            .family = AF_INET,
+            .row_size = @sizeOf(MIB_TCPROW_OWNER_PID),
+        }) + tcp6_table.count(allocator, TableReader{
+            .tcp = true,
+            .family = AF_INET6,
+            .row_size = @sizeOf(MIB_TCP6ROW_OWNER_PID),
+        }),
+        .udp = udp4_table.count(allocator, TableReader{
+            .tcp = false,
+            .family = AF_INET,
+            .row_size = @sizeOf(MIB_UDPROW_OWNER_PID),
+        }) + udp6_table.count(allocator, TableReader{
+            .tcp = false,
+            .family = AF_INET6,
+            .row_size = @sizeOf(MIB_UDP6ROW_OWNER_PID),
+        }),
     };
     connection_cache.put(compat.monotonicMilliTimestamp(), connections_ttl_ms, value);
     return value;
 }
 
+const MIB_TCPROW_OWNER_PID = extern struct {
+    dwState: u32,
+    dwLocalAddr: u32,
+    dwLocalPort: u32,
+    dwRemoteAddr: u32,
+    dwRemotePort: u32,
+    dwOwningPid: u32,
+};
+
+const MIB_TCP6ROW_OWNER_PID = extern struct {
+    ucLocalAddr: [16]u8,
+    dwLocalScopeId: u32,
+    dwLocalPort: u32,
+    ucRemoteAddr: [16]u8,
+    dwRemoteScopeId: u32,
+    dwRemotePort: u32,
+    dwState: u32,
+    dwOwningPid: u32,
+};
+
+const MIB_UDPROW_OWNER_PID = extern struct {
+    dwLocalAddr: u32,
+    dwLocalPort: u32,
+    dwOwningPid: u32,
+};
+
+const MIB_UDP6ROW_OWNER_PID = extern struct {
+    ucLocalAddr: [16]u8,
+    dwLocalScopeId: u32,
+    dwLocalPort: u32,
+    dwOwningPid: u32,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(MIB_TCPROW_OWNER_PID) == 24);
+    std.debug.assert(@sizeOf(MIB_TCP6ROW_OWNER_PID) == 56);
+    std.debug.assert(@sizeOf(MIB_UDPROW_OWNER_PID) == 12);
+    std.debug.assert(@sizeOf(MIB_UDP6ROW_OWNER_PID) == 28);
+}
+
 const TableReader = struct {
     tcp: bool,
     family: u32,
+    row_size: usize,
 
     pub fn read(self: TableReader, buffer: []u8, size: *u32) u32 {
         const ptr: ?*anyopaque = if (buffer.len == 0) null else buffer.ptr;

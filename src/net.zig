@@ -28,7 +28,8 @@ pub const WindowsConnectionTable = struct {
     last_good: u32 = 0,
     low_usage_streak: u8 = 0,
 
-    /// The caller serializes access. The reader follows the GetExtended*Table size contract.
+    /// The caller serializes access. The reader follows the GetExtended*Table size contract
+    /// and provides the size of one table row in bytes as `row_size`.
     pub fn count(self: *WindowsConnectionTable, allocator: std.mem.Allocator, table_reader: anytype) u64 {
         const insufficient_buffer = @intFromEnum(std.os.windows.Win32Error.INSUFFICIENT_BUFFER);
         const max_retries = 4;
@@ -38,14 +39,21 @@ pub const WindowsConnectionTable = struct {
             var size: u32 = @intCast(self.buffer.len);
             switch (table_reader.read(self.buffer, &size)) {
                 0 => {
-                    if (size >= @sizeOf(u32) and size <= self.buffer.len) {
-                        self.last_good = std.mem.readInt(u32, self.buffer[0..4], .little);
+                    // Win32 can leave size unchanged on success.
+                    var used_bytes = self.buffer.len;
+                    if (self.buffer.len >= @sizeOf(u32)) {
+                        const num_entries = std.mem.readInt(u32, self.buffer[0..4], .little);
+                        self.last_good = num_entries;
+                        used_bytes = @min(
+                            self.buffer.len,
+                            @sizeOf(u32) +| @as(usize, num_entries) *| table_reader.row_size,
+                        );
                     }
-                    if (self.buffer.len > min_shrink_bytes and size <= self.buffer.len / 4) {
+                    if (self.buffer.len > min_shrink_bytes and used_bytes <= self.buffer.len / 4) {
                         self.low_usage_streak += 1;
                         if (self.low_usage_streak >= 8) {
                             self.low_usage_streak = 0;
-                            const capacity = @max(size +| headroom_bytes, min_shrink_bytes);
+                            const capacity = @max(used_bytes +| headroom_bytes, min_shrink_bytes);
                             self.buffer = allocator.realloc(self.buffer, capacity) catch break;
                         }
                     } else {
