@@ -452,13 +452,17 @@ fn startZigPty(allocator: std.mem.Allocator) !ShellSession {
         .use_utf8 = true,
     });
     const pty_file = std.Io.File{ .handle = result.fd, .flags = .{ .nonblocking = false } };
+    return finishZigPty(pty_file, result.pid, compat.waitPid);
+}
+
+pub const finishZigPtyForTest = finishZigPty;
+
+fn finishZigPty(pty_file: std.Io.File, pid: std.posix.pid_t, comptime wait_pid: anytype) !ShellSession {
+    errdefer pty_file.close(std.Options.debug_io);
     compat.sleep(50 * std.time.ns_per_ms);
-    const wait_result = compat.waitPid(result.pid, childNoHangFlag()) catch return error.ShellExitedEarly;
-    if (wait_result.pid != 0) {
-        pty_file.close(std.Options.debug_io);
-        return error.ShellExitedEarly;
-    }
-    return .{ .input = pty_file, .output = pty_file, .pid = result.pid };
+    const wait_result = wait_pid(pid, childNoHangFlag()) catch return error.ShellExitedEarly;
+    if (wait_result.pid != 0) return error.ShellExitedEarly;
+    return .{ .input = pty_file, .output = pty_file, .pid = pid };
 }
 
 fn startBsdPty(allocator: std.mem.Allocator) !ShellSession {
@@ -523,7 +527,8 @@ fn childNoHangFlag() u32 {
 fn startPipeFallback(allocator: std.mem.Allocator) !ShellSession {
     if (builtin.os.tag == .windows) return startWindowsPipeFallback(allocator);
 
-    const shell = shellPath();
+    const shell = try shellPathFallbackAlloc(allocator);
+    defer allocator.free(shell);
     const env = try terminalEnv(allocator);
     defer {
         env.deinit();
@@ -555,7 +560,7 @@ fn startPipeFallback(allocator: std.mem.Allocator) !ShellSession {
 fn startWindowsPipeFallback(allocator: std.mem.Allocator) !ShellSession {
     const cwd = try terminalCwdAlloc(allocator);
     defer allocator.free(cwd);
-    const child = try compat.spawnWindowsPiped(allocator, &.{ shellPath(), "-NoLogo" }, cwd);
+    const child = try compat.spawnWindowsPiped(allocator, &.{ "powershell.exe", "-NoLogo" }, cwd);
     return .{
         .input = child.stdin,
         .output = child.stdout,
@@ -577,12 +582,16 @@ fn tiocscttyRequest() c_ulong {
     };
 }
 
-fn shellPath() []const u8 {
-    if (builtin.os.tag == .windows) return "powershell.exe";
-    if (compat.getEnvVarOwned(std.heap.page_allocator, "SHELL")) |value| {
+pub const shellPathFallbackAllocForTest = shellPathFallbackAlloc;
+
+fn shellPathFallbackAlloc(allocator: std.mem.Allocator) ![]const u8 {
+    if (compat.getEnvVarOwned(allocator, "SHELL")) |value| {
         if (value.len != 0) return value;
-    } else |_| {}
-    return "/bin/sh";
+        allocator.free(value);
+    } else |err| {
+        if (err != error.EnvironmentVariableMissing) return err;
+    }
+    return allocator.dupe(u8, "/bin/sh");
 }
 
 fn shellPathAlloc(allocator: std.mem.Allocator) ![]const u8 {

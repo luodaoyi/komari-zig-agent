@@ -39,3 +39,52 @@ test "windows provider exposes filtered interfaces" {
     const nics = try provider.interfaceList(arena.allocator(), "", "");
     try std.testing.expect(nics.len > 0);
 }
+
+test "windows connection tables retry growth and keep independent last-good counts" {
+    const net = @import("net");
+    const allocator = std.testing.allocator;
+    var tcp: net.WindowsConnectionTable = .{};
+    defer allocator.free(tcp.buffer);
+    var udp: net.WindowsConnectionTable = .{};
+    defer allocator.free(udp.buffer);
+
+    var tcp_reader: GrowingTableReader = .{ .growths = 4, .rows = 12 };
+    var udp_reader: GrowingTableReader = .{ .growths = 1, .rows = 3 };
+    try std.testing.expectEqual(12, tcp.count(allocator, &tcp_reader));
+    try std.testing.expectEqual(5, tcp_reader.calls);
+    try std.testing.expectEqual(3, udp.count(allocator, &udp_reader));
+    const udp_buffer = udp.buffer.ptr;
+
+    tcp_reader.failed = true;
+    udp_reader.rows = 4;
+    try std.testing.expectEqual(12, tcp.count(allocator, &tcp_reader));
+    try std.testing.expectEqual(4, udp.count(allocator, &udp_reader));
+    try std.testing.expectEqual(udp_buffer, udp.buffer.ptr);
+    try std.testing.expectEqual(3, udp_reader.calls);
+
+    tcp_reader = .{ .growths = 5, .rows = 99 };
+    try std.testing.expectEqual(12, tcp.count(allocator, &tcp_reader));
+    try std.testing.expectEqual(5, tcp_reader.calls);
+    try std.testing.expectEqual(99, tcp.count(allocator, &tcp_reader));
+}
+
+const GrowingTableReader = struct {
+    growths: usize,
+    rows: u32,
+    calls: usize = 0,
+    failed: bool = false,
+
+    pub fn read(self: *GrowingTableReader, buffer: []u8, size: *u32) u32 {
+        self.calls += 1;
+        std.debug.assert(size.* == buffer.len);
+        if (self.failed) return 5; // ERROR_ACCESS_DENIED
+        if (self.growths != 0) {
+            self.growths -= 1;
+            size.* += 128;
+            return 122; // ERROR_INSUFFICIENT_BUFFER
+        }
+        std.mem.writeInt(u32, buffer[0..4], self.rows, .little);
+        size.* = 4;
+        return 0;
+    }
+};

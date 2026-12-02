@@ -17,6 +17,16 @@ pub fn nanoTimestamp() i128 {
     return std.Io.Timestamp.now(std.Options.debug_io, .real).toNanoseconds();
 }
 
+/// Monotonic milliseconds for elapsed-time measurements.
+pub fn monotonicMilliTimestamp() i64 {
+    return std.Io.Timestamp.now(std.Options.debug_io, .awake).toMilliseconds();
+}
+
+/// Monotonic seconds for elapsed-time measurements.
+pub fn monotonicSeconds() i64 {
+    return std.Io.Timestamp.now(std.Options.debug_io, .awake).toSeconds();
+}
+
 pub const CivilDate = struct {
     year: i32,
     month: i32,

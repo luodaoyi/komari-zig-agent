@@ -241,7 +241,8 @@ test "v2 notifications and pull requests encode their wire payloads" {
             ,
         },
         .{
-            v2.allocPullRequest, .{ "pull-1", v2.PullParams{
+            v2.allocPullRequest,
+            .{ "pull-1", v2.PullParams{
                 .capabilities = &.{ "ping", "exec" },
                 .ack_event_ids = &.{ "event-1", "event-2" },
             } },
@@ -257,17 +258,19 @@ test "v2 notifications and pull requests encode their wire payloads" {
 }
 
 test "v2 response parser distinguishes results, RPC errors and invalid input" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
+    const allocator = std.testing.allocator;
 
-    const result = try v2.parseResponse(allocator, "{\"jsonrpc\":\"2.0\",\"result\":{\"status\":\"ok\"}}");
+    var body = "{\"jsonrpc\":\"2.0\",\"result\":{\"status\":\"ok\"}}".*;
+    const result = try v2.parseResponse(allocator, &body);
+    defer result.deinit();
+    @memset(&body, 0);
     try std.testing.expectEqual(null, result.rpc_error);
     try json_helpers.expectStringField(try json_helpers.expectObject(result.result orelse return error.TestUnexpectedResult), "status", "ok");
 
     const failure = try v2.parseResponse(allocator,
         \\{"jsonrpc":"2.0","error":{"code":-32000,"message":"request failed"}}
     );
+    defer failure.deinit();
     try std.testing.expectEqual(null, failure.result);
     const rpc_error = failure.rpc_error orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(-32000, rpc_error.code);
@@ -361,4 +364,51 @@ test "platform network samples track only the collector's active inputs" {
     try std.testing.expect(platform_common.networkSampleMatches(sample, options));
     options.exclude_nics = "";
     try std.testing.expect(!platform_common.networkSampleMatches(sample, options));
+}
+
+test "v2 event results release partially allocated fields on OOM" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\{"status":"ok","events":[{"id":"evt-1","method":"agent.ping"},{"id":"evt-2","method":"agent.message"}]}
+    , .{});
+    defer parsed.deinit();
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, parseAndFreeEvents, .{parsed.value});
+}
+
+fn parseAndFreeEvents(allocator: std.mem.Allocator, value: std.json.Value) !void {
+    const result = try v2.parseEventResult(allocator, value);
+    defer v2.deinitEventResult(allocator, result);
+    try std.testing.expectEqual(@as(usize, 2), result.events.len);
+}
+
+test "provider formats and releases owned mount fields on success and OOM" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, formatAndFreeMounts, .{});
+}
+
+fn formatAndFreeMounts(allocator: std.mem.Allocator) !void {
+    const provider = @import("src/platform/provider.zig");
+    const disks = try allocator.alloc(provider.common.DiskMount, 1);
+    {
+        errdefer allocator.free(disks);
+        const mountpoint = try allocator.dupe(u8, "/data");
+        errdefer allocator.free(mountpoint);
+        disks[0] = .{ .mountpoint = mountpoint, .fstype = try allocator.dupe(u8, "zfs") };
+    }
+    const names = try provider.formatMonitoringDisksForTest(allocator, disks);
+    defer {
+        for (names) |name| allocator.free(name);
+        allocator.free(names);
+    }
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"/data (zfs)"}), names);
+}
+
+test "macOS monitoring disk list releases native mount fields" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const darwin = @import("src/platform/darwin.zig");
+    const allocator = std.testing.allocator;
+    const names = try darwin.monitoringDiskList(allocator, "");
+    defer {
+        for (names) |name| allocator.free(name);
+        allocator.free(names);
+    }
+    try std.testing.expect(names.len != 0);
 }

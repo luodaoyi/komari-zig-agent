@@ -461,8 +461,9 @@ def make_ws_handler(state):
     return Handler
 
 
-def make_post_fallback_handler(state, recover_ws=False):
+def make_post_fallback_handler(state, recover_ws=False, rpc_error=False):
     expected_ack_ids = ["ev-msg-1", "ev-ping-1", "ev-exec-1"]
+    error_sent = threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -498,6 +499,26 @@ def make_post_fallback_handler(state, recover_ws=False):
 
         def token_ok(self, parsed):
             return parse_qs(parsed.query).get("token", [""])[0] == state.token
+
+        def handle_ack_retry(self, payload, ack_ids, result):
+            expected = [] if state.report_seen.is_set() else expected_ack_ids
+            if ack_ids != expected:
+                state.set_error(f"{payload['method']}: expected ACKs {expected!r}, got {ack_ids!r}")
+                send_plain(self, 400, b"bad ACKs")
+                return
+            if not error_sent.is_set():
+                error_sent.set()
+                send_json(self, {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "error": {"code": -32000, "message": "test ACK retry"},
+                })
+                return
+            if not state.report_seen.is_set():
+                state.report_seen.set()
+            elif payload["method"] == "agent.pull":
+                state.second_pull_seen.set()
+            send_json(self, jsonrpc_success(payload["id"], result))
 
         def handle_rpc(self, parsed):
             if not self.token_ok(parsed):
@@ -571,6 +592,9 @@ def make_post_fallback_handler(state, recover_ws=False):
                     ]
                     send_json(self, jsonrpc_success(payload.get("id"), {"events": events, "status": "ok"}))
                     return
+                if rpc_error:
+                    self.handle_ack_retry(payload, ack_ids, {"events": [], "status": "ok"})
+                    return
                 if not state.report_seen.is_set():
                     state.set_error(f"pull before report ack drain: {ack_ids!r}")
                     send_plain(self, 400, b"bad payload")
@@ -591,6 +615,9 @@ def make_post_fallback_handler(state, recover_ws=False):
                     send_plain(self, 400, b"bad payload")
                     return
                 ack_ids = params.get("ack_event_ids")
+                if rpc_error and state.first_pull_seen.is_set():
+                    self.handle_ack_retry(payload, ack_ids, {"status": "ok"})
+                    return
                 if ack_ids == expected_ack_ids:
                     state.report_seen.set()
                 elif ack_ids == []:
@@ -849,14 +876,14 @@ def run_post_fallback(args):
     threading.Thread(target=tcp.serve_forever, daemon=True).start()
     ping_target = f"127.0.0.1:{tcp.server_address[1]}"
     state = State(token, exec_enabled, exec_task_id, exec_command(), ping_task_id, ping_target)
-    server = QuietThreadingHTTPServer(("127.0.0.1", 0), make_post_fallback_handler(state))
+    server = QuietThreadingHTTPServer(("127.0.0.1", 0), make_post_fallback_handler(state, rpc_error=args.rpc_error))
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     endpoint = f"http://127.0.0.1:{server.server_address[1]}"
     proc, output_lines, deadline = run_agent(args.agent, endpoint, token, args.timeout, 2, args.no_exec)
     try:
         wait_for_post_fallback(state, proc, output_lines, deadline)
-        print("mock komari v2 post fallback e2e ok")
+        print("mock komari v2 RPC-error ACK retention e2e ok" if args.rpc_error else "mock komari v2 post fallback e2e ok")
         return 0
     except Exception as exc:
         print(f"v2 post fallback e2e failed: {exc}", file=sys.stderr)
@@ -912,6 +939,7 @@ def main():
     post.add_argument("agent")
     post.add_argument("--timeout", type=float, default=30.0)
     post.add_argument("--no-exec", action="store_true")
+    post.add_argument("--rpc-error", action="store_true", help="Verify ACK retry after an HTTP 200 JSON-RPC error")
 
     recover = sub.add_parser("post-recover")
     recover.add_argument("agent")

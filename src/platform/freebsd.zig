@@ -55,34 +55,63 @@ pub fn snapshot(options: common.SnapshotOptions) !common.Snapshot {
 }
 
 pub fn diskList(allocator: std.mem.Allocator) ![]common.DiskMount {
-    const out = bsd_common.commandOutput(allocator, &.{ "mount", "-p" }) catch return allocator.alloc(common.DiskMount, 0);
+    const out = bsd_common.commandOutput(allocator, &.{ "mount", "-p" }) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return allocator.alloc(common.DiskMount, 0);
+    };
     defer allocator.free(out);
     var list: std.ArrayList(common.DiskMount) = .empty;
+    errdefer {
+        for (list.items) |disk| {
+            allocator.free(disk.mountpoint);
+            allocator.free(disk.fstype);
+        }
+        list.deinit(allocator);
+    }
     var lines = std.mem.splitScalar(u8, out, '\n');
     while (lines.next()) |line| {
         var fields = std.mem.tokenizeAny(u8, line, " \t");
         _ = fields.next() orelse continue;
         const mountpoint = fields.next() orelse continue;
         const fstype = fields.next() orelse "";
-        try list.append(allocator, .{ .mountpoint = try allocator.dupe(u8, mountpoint), .fstype = try allocator.dupe(u8, fstype) });
+        try list.ensureUnusedCapacity(allocator, 1);
+        const owned_mountpoint = try allocator.dupe(u8, mountpoint);
+        errdefer allocator.free(owned_mountpoint);
+        list.appendAssumeCapacity(.{
+            .mountpoint = owned_mountpoint,
+            .fstype = try allocator.dupe(u8, fstype),
+        });
     }
     return list.toOwnedSlice(allocator);
 }
 
 pub fn monitoringDiskList(allocator: std.mem.Allocator, include_mountpoints: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (out.items) |item| allocator.free(item);
+        out.deinit(allocator);
+    }
     if (include_mountpoints.len != 0) {
         var mounts = std.mem.splitScalar(u8, include_mountpoints, ';');
         while (mounts.next()) |raw| {
             const mountpoint = std.mem.trim(u8, raw, " \t\r\n");
-            if (mountpoint.len != 0) try out.append(allocator, try allocator.dupe(u8, mountpoint));
+            if (mountpoint.len == 0) continue;
+            try out.ensureUnusedCapacity(allocator, 1);
+            out.appendAssumeCapacity(try allocator.dupe(u8, mountpoint));
         }
         return out.toOwnedSlice(allocator);
     }
     const disks = try diskList(allocator);
-    defer allocator.free(disks);
+    defer {
+        for (disks) |disk| {
+            allocator.free(disk.mountpoint);
+            allocator.free(disk.fstype);
+        }
+        allocator.free(disks);
+    }
     for (disks) |disk| {
-        try out.append(allocator, try std.fmt.allocPrint(allocator, "{s} ({s})", .{ disk.mountpoint, disk.fstype }));
+        try out.ensureUnusedCapacity(allocator, 1);
+        out.appendAssumeCapacity(try std.fmt.allocPrint(allocator, "{s} ({s})", .{ disk.mountpoint, disk.fstype }));
     }
     return out.toOwnedSlice(allocator);
 }

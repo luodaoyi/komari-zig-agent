@@ -1,6 +1,7 @@
 const std = @import("std");
 const types = @import("types.zig");
 const http_url = @import("http/url.zig");
+const http_response = @import("http/response.zig");
 const builtin = @import("builtin");
 const dns = @import("dns");
 const raw_conn = @import("raw_conn.zig");
@@ -499,7 +500,7 @@ fn httpPing(allocator: std.mem.Allocator, target: []const u8, custom_dns: []cons
     const addrs = try dns.resolveHost(allocator, parsed.host, parsed.port, custom_dns);
     defer allocator.free(addrs);
 
-    const start = compat.milliTimestamp();
+    const start = std.Io.Timestamp.now(std.Options.debug_io, .awake).toMilliseconds();
     for (addrs) |addr| {
         var conn = raw_conn.RawConn.connectResolved(allocator, addr, parsed.host, parsed.use_tls, false, ping_connect_timeout_ms) catch continue;
         defer conn.close();
@@ -508,10 +509,14 @@ fn httpPing(allocator: std.mem.Allocator, target: []const u8, custom_dns: []cons
         try conn.writer().writeAll(request);
         try conn.flush();
         var buf: [64]u8 = undefined;
-        const n = try conn.reader().readSliceShort(&buf);
-        const elapsed = compat.milliTimestamp() - start;
-        if (n >= 12 and std.mem.startsWith(u8, buf[0..n], "HTTP/1.")) return elapsed;
-        return -1;
+        const len = try http_response.readLine(conn.reader(), &buf);
+        const line = buf[0..len];
+        if (len < 12 or !std.mem.startsWith(u8, line, "HTTP/1.")) return -1;
+        if (!std.ascii.isDigit(line[7]) or line[8] != ' ') return -1;
+        if (line[9] < '1' or line[9] > '5') return -1;
+        if (!std.ascii.isDigit(line[10]) or !std.ascii.isDigit(line[11])) return -1;
+        if (len > 12 and line[12] != ' ') return -1;
+        return std.Io.Timestamp.now(std.Options.debug_io, .awake).toMilliseconds() - start;
     }
     return error.ConnectFailed;
 }

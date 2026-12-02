@@ -1,5 +1,21 @@
 const std = @import("std");
 const ip = @import("protocol_ip");
+const timing = @import("protocol_report_timing");
+
+test "coverage converts valid report intervals and clamps unsafe ones" {
+    try std.testing.expectEqual(@as(u64, 1000), timing.reportIntervalMs(std.math.nan(f64)));
+    try std.testing.expectEqual(@as(u64, 1000), timing.reportIntervalMs(std.math.inf(f64)));
+    try std.testing.expectEqual(@as(u64, 1000), timing.reportIntervalMs(-1));
+    try std.testing.expectEqual(@as(u64, 1000), timing.reportIntervalMs(0.5));
+    try std.testing.expectEqual(@as(u64, 1000), timing.reportIntervalMs(0x1p64));
+    try std.testing.expectEqual(@as(u64, 2500), timing.reportIntervalMs(2.5));
+}
+
+test "coverage handles time before the start, inside the interval, and at the deadline" {
+    try std.testing.expectEqual(@as(u64, 1000), timing.remainingSleepMs(1000, 1000, 900));
+    try std.testing.expectEqual(@as(u64, 900), timing.remainingSleepMs(1000, 1000, 1100));
+    try std.testing.expectEqual(@as(u64, 0), timing.remainingSleepMs(1000, 1000, 2000));
+}
 
 test "coverage extracts ipv4 from trace and json bodies" {
     try std.testing.expectEqualStrings("203.0.113.8", ip.findIPv4("fl=1\nip=203.0.113.8\n") orelse "");

@@ -1,5 +1,6 @@
 const std = @import("std");
 const timing = @import("protocol_report_timing");
+const compat = @import("compat");
 
 test "report interval clamps to at least one second" {
     try std.testing.expectEqual(@as(u64, 1000), timing.reportIntervalMs(0));
@@ -7,6 +8,38 @@ test "report interval clamps to at least one second" {
     try std.testing.expectEqual(@as(u64, 1000), timing.reportIntervalMs(0.5));
     try std.testing.expectEqual(@as(u64, 1000), timing.reportIntervalMs(1));
     try std.testing.expectEqual(@as(u64, 2500), timing.reportIntervalMs(2.5));
+}
+
+test "invalid report intervals avoid float-to-integer overflow" {
+    const limit_seconds: f64 = @as(f64, 0x1p64) / @as(f64, std.time.ms_per_s);
+    const largest_valid = std.math.nextAfter(f64, limit_seconds, 0);
+    try std.testing.expectEqual(@as(u64, 0xffff_ffff_ffff_f000), timing.reportIntervalMs(largest_valid));
+    for ([_]f64{
+        std.math.nan(f64),
+        std.math.inf(f64),
+        -std.math.inf(f64),
+        limit_seconds,
+        std.math.floatMax(f64),
+    }) |interval| {
+        try std.testing.expectEqual(@as(u64, 1000), timing.reportIntervalMs(interval));
+    }
+}
+
+test "monotonic helpers are nondecreasing and use the same clock" {
+    const awake_before = std.Io.Timestamp.now(std.Options.debug_io, .awake).toMilliseconds();
+    const before_ms = compat.monotonicMilliTimestamp();
+    const before_s = compat.monotonicSeconds();
+    compat.sleep(2 * std.time.ns_per_ms);
+    const after_s = compat.monotonicSeconds();
+    const after_ms = compat.monotonicMilliTimestamp();
+    const awake_after = std.Io.Timestamp.now(std.Options.debug_io, .awake).toMilliseconds();
+
+    try std.testing.expect(before_ms >= awake_before);
+    try std.testing.expect(after_ms <= awake_after);
+    try std.testing.expect(after_ms > before_ms);
+    try std.testing.expect(before_s >= @divTrunc(before_ms, std.time.ms_per_s));
+    try std.testing.expect(after_s >= before_s);
+    try std.testing.expect(@divTrunc(after_ms, std.time.ms_per_s) >= after_s);
 }
 
 test "remaining report sleep uses elapsed work time" {
