@@ -4,6 +4,7 @@ const windows = std.os.windows;
 const common = @import("common.zig");
 const gpu = @import("gpu.zig");
 const compat = @import("compat");
+const net = @import("net");
 const report_netstatic = @import("report_netstatic");
 
 pub const normalizeArch = common.normalizeArch;
@@ -157,7 +158,6 @@ const AF_UNSPEC: u32 = 0;
 const AF_INET: u32 = 2;
 const AF_INET6: u32 = 23;
 const ERROR_BUFFER_OVERFLOW: windows.DWORD = 111;
-const ERROR_INSUFFICIENT_BUFFER: windows.DWORD = 122;
 const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 const NET_IF_ACCESS_LOOPBACK: u32 = 1;
 const IF_OPER_STATUS_UP: u32 = 1;
@@ -302,7 +302,7 @@ pub fn snapshot(options: common.SnapshotOptions) !common.Snapshot {
         .load = .{},
         .disk = diskInfoWithMountpoints(std.heap.page_allocator, options.include_mountpoints) catch .{},
         .network = networkInfo(options) catch .{},
-        .connections = connectionsInfo() catch .{},
+        .connections = connectionsInfo(),
         .uptime = uptime(),
         .process = processCount() catch 0,
         .gpu_json = if (options.enable_gpu) detailedGpuJson(std.heap.page_allocator) catch "" else "",
@@ -634,45 +634,36 @@ fn freeInterfaceCounters(allocator: std.mem.Allocator, counters: []InterfaceCoun
     allocator.free(counters);
 }
 
-fn connectionsInfo() !common.ConnectionInfo {
+var connection_mutex: compat.Mutex = .{};
+var tcp4_table: net.WindowsConnectionTable = .{};
+var tcp6_table: net.WindowsConnectionTable = .{};
+var udp4_table: net.WindowsConnectionTable = .{};
+var udp6_table: net.WindowsConnectionTable = .{};
+
+fn connectionsInfo() common.ConnectionInfo {
+    connection_mutex.lock();
+    defer connection_mutex.unlock();
+    const allocator = std.heap.page_allocator;
     return .{
-        .tcp = try tcpConnectionCount(),
-        .udp = try udpConnectionCount(),
+        .tcp = tcp4_table.count(allocator, TableReader{ .tcp = true, .family = AF_INET }) +
+            tcp6_table.count(allocator, TableReader{ .tcp = true, .family = AF_INET6 }),
+        .udp = udp4_table.count(allocator, TableReader{ .tcp = false, .family = AF_INET }) +
+            udp6_table.count(allocator, TableReader{ .tcp = false, .family = AF_INET6 }),
     };
 }
 
-fn tcpConnectionCount() !u64 {
-    return try extendedTableCount(.tcp, AF_INET, TCP_TABLE_OWNER_PID_ALL) +
-        try extendedTableCount(.tcp, AF_INET6, TCP_TABLE_OWNER_PID_ALL);
-}
+const TableReader = struct {
+    tcp: bool,
+    family: u32,
 
-fn udpConnectionCount() !u64 {
-    return try extendedTableCount(.udp, AF_INET, UDP_TABLE_OWNER_PID) +
-        try extendedTableCount(.udp, AF_INET6, UDP_TABLE_OWNER_PID);
-}
-
-const TableKind = enum { tcp, udp };
-
-fn extendedTableCount(kind: TableKind, family: u32, table_class: u32) !u64 {
-    var size: windows.DWORD = 0;
-    const first = switch (kind) {
-        .tcp => GetExtendedTcpTable(null, &size, .FALSE, family, table_class, 0),
-        .udp => GetExtendedUdpTable(null, &size, .FALSE, family, table_class, 0),
-    };
-    if (first != 0 and first != ERROR_INSUFFICIENT_BUFFER) return error.WinApiFailed;
-    if (size < @sizeOf(windows.DWORD)) return 0;
-
-    const buf = try std.heap.page_allocator.alloc(u8, size);
-    defer std.heap.page_allocator.free(buf);
-
-    var actual_size = size;
-    const rc = switch (kind) {
-        .tcp => GetExtendedTcpTable(buf.ptr, &actual_size, .FALSE, family, table_class, 0),
-        .udp => GetExtendedUdpTable(buf.ptr, &actual_size, .FALSE, family, table_class, 0),
-    };
-    if (rc != 0 or actual_size < @sizeOf(windows.DWORD)) return error.WinApiFailed;
-    return std.mem.readInt(u32, buf[0..4], .little);
-}
+    pub fn read(self: TableReader, buffer: []u8, size: *u32) u32 {
+        const ptr: ?*anyopaque = if (buffer.len == 0) null else buffer.ptr;
+        return if (self.tcp)
+            GetExtendedTcpTable(ptr, size, .FALSE, self.family, TCP_TABLE_OWNER_PID_ALL, 0)
+        else
+            GetExtendedUdpTable(ptr, size, .FALSE, self.family, UDP_TABLE_OWNER_PID, 0);
+    }
+};
 
 fn processCount() !u64 {
     const snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -802,7 +793,9 @@ fn fillLocalIp(allocator: std.mem.Allocator, info: *common.BasicInfo) void {
 fn detectLocalIpFromInterfaces(allocator: std.mem.Allocator, include_nics: []const u8, exclude_nics: []const u8) !common.LocalIpInfo {
     const work_allocator = std.heap.page_allocator;
     var ipv4: []const u8 = "";
+    errdefer allocator.free(ipv4);
     var ipv6: []const u8 = "";
+    errdefer allocator.free(ipv6);
 
     var size: windows.DWORD = 16 * 1024;
     var buf = try work_allocator.alignedAlloc(u8, comptime std.mem.Alignment.fromByteUnits(@alignOf(IP_ADAPTER_ADDRESSES_LH)), size);
@@ -812,21 +805,27 @@ fn detectLocalIpFromInterfaces(allocator: std.mem.Allocator, include_nics: []con
         const rc = GetAdaptersAddresses(AF_UNSPEC, 0, null, @ptrCast(buf.ptr), &size);
         if (rc == 0) break;
         if (rc != ERROR_BUFFER_OVERFLOW) return error.WinApiFailed;
+        const next_buf = try work_allocator.alignedAlloc(u8, comptime std.mem.Alignment.fromByteUnits(@alignOf(IP_ADAPTER_ADDRESSES_LH)), size);
         work_allocator.free(buf);
-        buf = try work_allocator.alignedAlloc(u8, comptime std.mem.Alignment.fromByteUnits(@alignOf(IP_ADAPTER_ADDRESSES_LH)), size);
+        buf = next_buf;
     }
 
     var adapter: ?*IP_ADAPTER_ADDRESSES_LH = @ptrCast(buf.ptr);
     while (adapter) |current| : (adapter = current.Next) {
-        const nic_name = adapterFriendlyName(allocator, current) catch continue;
+        const nic_name = adapterFriendlyName(allocator, current) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
         defer allocator.free(nic_name);
         if (!common.shouldIncludeNetworkInterface(nic_name, include_nics, exclude_nics, .windows)) continue;
 
         var unicast = current.FirstUnicastAddress;
         while (unicast) |entry| : (unicast = entry.Next) {
             const sockaddr = entry.Address.lpSockaddr orelse continue;
-            const ip = formatSocketIp(allocator, sockaddr) catch continue;
-            errdefer allocator.free(ip);
+            const ip = formatSocketIp(allocator, sockaddr) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
 
             if (ipv4.len == 0 and isUsableIpv4(ip)) {
                 ipv4 = ip;
