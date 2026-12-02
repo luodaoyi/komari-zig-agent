@@ -78,3 +78,32 @@ test "terminal treats out-of-range resize dimensions independently" {
     try std.testing.expectEqual(@as(u16, 0), input.resize.cols);
     try std.testing.expectEqual(@as(u16, 65535), input.resize.rows);
 }
+
+test "pipe fallback returns an owned default shell and propagates OOM" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkFallbackShell, .{});
+}
+
+fn checkFallbackShell(allocator: std.mem.Allocator) !void {
+    const shell = try terminal.shellPathFallbackAllocForTest(allocator);
+    defer allocator.free(shell);
+    try std.testing.expectEqualStrings("/bin/sh", shell);
+}
+
+test "PTY descriptor closes when waitPid fails" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = std.Options.debug_io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "pty-fd", .{});
+    try std.testing.expectError(
+        error.ShellExitedEarly,
+        terminal.finishZigPtyForTest(file, 1, failPtyWait),
+    );
+    const rc = std.os.linux.fcntl(file.handle, std.os.linux.F.GETFD, 0);
+    const errno: std.os.linux.E = @enumFromInt(-@as(isize, @bitCast(rc)));
+    try std.testing.expectEqual(std.os.linux.E.BADF, errno);
+}
+
+fn failPtyWait(_: std.posix.pid_t, _: u32) error{NoChild}!@import("compat").WaitPidResult {
+    return error.NoChild;
+}

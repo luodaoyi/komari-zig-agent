@@ -1060,19 +1060,35 @@ pub fn diskList(allocator: std.mem.Allocator) ![]common.DiskMount {
 }
 
 pub fn monitoringDiskList(allocator: std.mem.Allocator, include_mountpoints: []const u8) ![]const []const u8 {
-    var out: std.ArrayList([]const u8) = .empty;
     if (include_mountpoints.len != 0) {
+        var out: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (out.items) |item| allocator.free(item);
+            out.deinit(allocator);
+        }
         var mounts = std.mem.splitScalar(u8, include_mountpoints, ';');
         while (mounts.next()) |raw| {
             const mountpoint = std.mem.trim(u8, raw, " \t\r\n");
-            if (mountpoint.len != 0) try out.append(allocator, try allocator.dupe(u8, mountpoint));
+            if (mountpoint.len == 0) continue;
+            try out.ensureUnusedCapacity(allocator, 1);
+            out.appendAssumeCapacity(try allocator.dupe(u8, mountpoint));
         }
         return out.toOwnedSlice(allocator);
     }
 
-    const bytes = compat.readFileAlloc(allocator, "/proc/mounts", 1024 * 1024) catch return out.toOwnedSlice(allocator);
+    const bytes = compat.readFileAlloc(allocator, "/proc/mounts", 1024 * 1024) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return &.{};
+    };
     defer allocator.free(bytes);
+    return monitoringDiskListFromMounts(allocator, bytes);
+}
+
+pub const monitoringDiskListFromMountsForTest = monitoringDiskListFromMounts;
+
+fn monitoringDiskListFromMounts(allocator: std.mem.Allocator, bytes: []const u8) ![]const []const u8 {
     var by_device = std.StringHashMap(common.DiskMount).init(allocator);
+    defer by_device.deinit();
     var it = std.mem.splitScalar(u8, bytes, '\n');
     while (it.next()) |line| {
         var fields = std.mem.tokenizeAny(u8, line, " \t");
@@ -1081,21 +1097,20 @@ pub fn monitoringDiskList(allocator: std.mem.Allocator, include_mountpoints: []c
         const fstype = fields.next() orelse continue;
         if (!isPhysicalMount(mountpoint, fstype, device)) continue;
         const key = diskDeviceKey(device, fstype);
-        if (by_device.getPtr(key)) |existing| {
-            if (mountpoint.len < existing.mountpoint.len) {
-                existing.mountpoint = try allocator.dupe(u8, mountpoint);
-                existing.fstype = try allocator.dupe(u8, fstype);
-            }
-        } else {
-            try by_device.put(try allocator.dupe(u8, key), .{
-                .mountpoint = try allocator.dupe(u8, mountpoint),
-                .fstype = try allocator.dupe(u8, fstype),
-            });
+        const entry = try by_device.getOrPut(key);
+        if (!entry.found_existing or mountpoint.len < entry.value_ptr.mountpoint.len) {
+            entry.value_ptr.* = .{ .mountpoint = mountpoint, .fstype = fstype };
         }
+    }
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (out.items) |item| allocator.free(item);
+        out.deinit(allocator);
     }
     var values = by_device.valueIterator();
     while (values.next()) |mount| {
-        try out.append(allocator, try std.fmt.allocPrint(allocator, "{s} ({s})", .{ mount.mountpoint, mount.fstype }));
+        try out.ensureUnusedCapacity(allocator, 1);
+        out.appendAssumeCapacity(try std.fmt.allocPrint(allocator, "{s} ({s})", .{ mount.mountpoint, mount.fstype }));
     }
     return out.toOwnedSlice(allocator);
 }
@@ -1113,10 +1128,16 @@ pub fn interfaceList(allocator: std.mem.Allocator, include_nics: []const u8, exc
     return out.toOwnedSlice(allocator);
 }
 
+pub const readFirstLineForTest = readFirstLine;
+
 fn readFirstLine(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
-    const bytes = compat.readFileAlloc(allocator, path, 4096) catch return allocator.dupe(u8, "");
-    if (std.mem.indexOfScalar(u8, bytes, '\n')) |idx| return bytes[0..idx];
-    return bytes;
+    const bytes = compat.readFileAlloc(allocator, path, 4096) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return allocator.dupe(u8, "");
+    };
+    defer allocator.free(bytes);
+    const end = std.mem.indexOfScalar(u8, bytes, '\n') orelse bytes.len;
+    return allocator.dupe(u8, bytes[0..end]);
 }
 
 fn diskInfo() !common.DiskInfo {
@@ -1400,7 +1421,8 @@ pub fn parseCpuStat(bytes: []const u8) ?CpuStat {
     const label = fields.next() orelse return null;
     if (!std.mem.eql(u8, label, "cpu")) return null;
 
-    var values: [10]u64 = .{0} ** 10;
+    // Linux already includes guest and guest_nice in user and nice.
+    var values: [8]u64 = .{0} ** 8;
     var count: usize = 0;
     while (fields.next()) |field| {
         if (count >= values.len) break;

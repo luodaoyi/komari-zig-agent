@@ -19,24 +19,26 @@ var v2_ack_mutex: compat.Mutex = .{};
 var v2_ack_event_ids: std.ArrayList([]const u8) = .empty;
 var v2_seen_event_ids: std.ArrayList([]const u8) = .empty;
 
+/// Parses a fixture response to request ID "test".
 pub fn processV2ResponseBodyForTest(allocator: std.mem.Allocator, cfg: config.Config, body: []const u8) !void {
-    return processV2ResponseBody(allocator, cfg, body);
+    return processV2ResponseBody(allocator, cfg, body, "test", &.{});
 }
 
 pub fn postReportPayload(allocator: std.mem.Allocator, cfg: config.Config, report_json: []const u8) !void {
     const ack_ids = try snapshotV2AckEventIDs(allocator);
-    defer allocator.free(ack_ids);
+    defer freeAckSnapshot(allocator, ack_ids);
     const request_id = try std.fmt.allocPrint(allocator, "report-{d}", .{compat.nanoTimestamp()});
     defer allocator.free(request_id);
     const request = try v2.allocReportRequest(allocator, request_id, report_json, ack_ids);
     defer allocator.free(request);
     const body = try http.postV2Rpc(allocator, cfg, request);
     defer allocator.free(body);
+    try processV2ResponseBody(allocator, cfg, body, request_id, ack_ids);
     clearV2AckEventIDs(ack_ids);
-    try processV2ResponseBody(allocator, cfg, body);
     v2_state.resetV2ProtocolFailures(2);
 }
 
+/// The caller frees each ID and the snapshot slice.
 pub fn snapshotV2AckEventIDsForTest(allocator: std.mem.Allocator) ![]const []const u8 {
     return snapshotV2AckEventIDs(allocator);
 }
@@ -249,7 +251,7 @@ fn runExecTask(allocator: std.mem.Allocator, args: ExecTaskArgs) void {
 
 pub fn postV2PullOnce(allocator: std.mem.Allocator, cfg: config.Config) !void {
     const ack_ids = try snapshotV2AckEventIDs(allocator);
-    defer allocator.free(ack_ids);
+    defer freeAckSnapshot(allocator, ack_ids);
     const request_id = try std.fmt.allocPrint(allocator, "pull-{d}", .{compat.nanoTimestamp()});
     defer allocator.free(request_id);
     const capabilities: []const []const u8 = if (cfg.disable_web_ssh)
@@ -263,36 +265,46 @@ pub fn postV2PullOnce(allocator: std.mem.Allocator, cfg: config.Config) !void {
     defer allocator.free(request);
     const body = try http.postV2Rpc(allocator, cfg, request);
     defer allocator.free(body);
+    try processV2ResponseBody(allocator, cfg, body, request_id, ack_ids);
     clearV2AckEventIDs(ack_ids);
-    try processV2ResponseBody(allocator, cfg, body);
     v2_state.resetV2ProtocolFailures(2);
 }
 
-fn processV2ResponseBody(allocator: std.mem.Allocator, cfg: config.Config, body: []const u8) !void {
-    if (body.len == 0) return;
+fn processV2ResponseBody(
+    allocator: std.mem.Allocator,
+    cfg: config.Config,
+    body: []const u8,
+    expected_request_id: []const u8,
+    sent: [][]const u8,
+) !void {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidV2Response;
     const object = parsed.value.object;
     const jsonrpc = object.get("jsonrpc") orelse return error.InvalidV2Response;
     if (jsonrpc != .string or !std.mem.eql(u8, jsonrpc.string, v2.Version)) return error.InvalidV2Response;
-    if (object.get("error")) |err_value| {
-        if (err_value != .object) return error.InvalidV2Response;
-        return error.InvalidV2Response;
-    }
-    if (object.get("result")) |result_value| {
-        if (result_value != .object) return error.InvalidV2EventResult;
-        const result = result_value.object;
-        if (result.get("events")) |events_value| {
-            if (events_value != .array) return error.InvalidV2EventResult;
-            for (events_value.array.items) |item| {
-                if (item != .object) continue;
-                const event = item.object;
-                const event_id = if (event.get("id")) |id_value| if (id_value == .string) id_value.string else "" else "";
-                const method = if (event.get("method")) |method_value| if (method_value == .string) method_value.string else "" else "";
-                const params = event.get("params");
-                if (processV2Event(allocator, null, cfg, method, params, event_id)) {
-                    try addV2AckEventID(allocator, event_id);
+    const response_id = object.get("id") orelse return error.InvalidV2Response;
+    if (response_id != .string) return error.InvalidV2Response;
+    if (!std.mem.eql(u8, response_id.string, expected_request_id)) return error.InvalidV2Response;
+    if (object.get("error") != null) return error.InvalidV2Response;
+    const result_value = object.get("result") orelse return error.InvalidV2Response;
+    if (result_value != .object) return error.InvalidV2EventResult;
+    if (result_value.object.get("events")) |events_value| {
+        if (events_value != .array) return error.InvalidV2EventResult;
+        for (events_value.array.items) |item| {
+            if (item != .object) continue;
+            const event = item.object;
+            const event_id = if (event.get("id")) |id_value| if (id_value == .string) id_value.string else "" else "";
+            const method = if (event.get("method")) |method_value| if (method_value == .string) method_value.string else "" else "";
+            const params = event.get("params");
+            if (processV2Event(allocator, null, cfg, method, params, event_id)) {
+                try addV2AckEventID(std.heap.page_allocator, &v2_ack_event_ids, event_id);
+                // Keep an ACK pending if the server redelivered its event.
+                for (sent) |*id| {
+                    if (!std.mem.eql(u8, id.*, event_id)) continue;
+                    allocator.free(id.*);
+                    id.* = "";
+                    break;
                 }
             }
         }
@@ -381,9 +393,11 @@ fn borrowJsonString(object: std.json.ObjectMap, key: []const u8) []const u8 {
 
 fn parseV2PingParams(allocator: std.mem.Allocator, params: ?std.json.Value) !struct { ping_task_id: u64, ping_type: []const u8, ping_target: []const u8 } {
     const object = try expectV2Object(params);
+    const ping_type = try dupJsonString(allocator, object, "ping_type");
+    errdefer allocator.free(ping_type);
     return .{
         .ping_task_id = jsonInt(object, "ping_task_id"),
-        .ping_type = try dupJsonString(allocator, object, "ping_type"),
+        .ping_type = ping_type,
         .ping_target = try dupJsonString(allocator, object, "ping_target"),
     };
 }
@@ -412,23 +426,25 @@ fn jsonInt(object: std.json.ObjectMap, key: []const u8) u64 {
     return 0;
 }
 
-fn snapshotV2AckEventIDs(allocator: std.mem.Allocator) ![]const []const u8 {
+fn snapshotV2AckEventIDs(allocator: std.mem.Allocator) ![][]const u8 {
     v2_ack_mutex.lock();
     defer v2_ack_mutex.unlock();
-    var out: std.ArrayList([]const u8) = .empty;
-    for (v2_ack_event_ids.items) |item| try out.append(allocator, item);
-    return out.toOwnedSlice(allocator);
+    const out = try allocator.alloc([]const u8, v2_ack_event_ids.items.len);
+    @memset(out, "");
+    errdefer freeAckSnapshot(allocator, out);
+    for (out, v2_ack_event_ids.items) |*dest, id| dest.* = try allocator.dupe(u8, id);
+    return out;
+}
+
+fn freeAckSnapshot(allocator: std.mem.Allocator, snapshot: []const []const u8) void {
+    for (snapshot) |id| allocator.free(id);
+    allocator.free(snapshot);
 }
 
 fn clearV2AckEventIDs(sent: []const []const u8) void {
     if (sent.len == 0) return;
     v2_ack_mutex.lock();
     defer v2_ack_mutex.unlock();
-    var removed: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (removed.items) |item| std.heap.page_allocator.free(item);
-        removed.deinit(std.heap.page_allocator);
-    }
     var i: usize = 0;
     while (i < v2_ack_event_ids.items.len) {
         const current = v2_ack_event_ids.items[i];
@@ -440,23 +456,29 @@ fn clearV2AckEventIDs(sent: []const []const u8) void {
             }
         }
         if (matched) {
-            removed.append(std.heap.page_allocator, current) catch {};
-            _ = v2_ack_event_ids.orderedRemove(i);
+            std.heap.page_allocator.free(v2_ack_event_ids.orderedRemove(i));
             continue;
         }
         i += 1;
     }
 }
 
-fn addV2AckEventID(allocator: std.mem.Allocator, id: []const u8) !void {
-    _ = allocator;
+pub const addV2AckEventIDForTest = addV2AckEventID;
+
+fn addV2AckEventID(
+    allocator: std.mem.Allocator,
+    ids: *std.ArrayList([]const u8),
+    id: []const u8,
+) !void {
     if (id.len == 0) return;
     v2_ack_mutex.lock();
     defer v2_ack_mutex.unlock();
-    for (v2_ack_event_ids.items) |item| {
+    for (ids.items) |item| {
         if (std.mem.eql(u8, item, id)) return;
     }
-    try v2_ack_event_ids.append(std.heap.page_allocator, try std.heap.page_allocator.dupe(u8, id));
+    const owned_id = try allocator.dupe(u8, id);
+    errdefer allocator.free(owned_id);
+    try ids.append(allocator, owned_id);
 }
 
 const max_v2_seen_event_ids: usize = 256;

@@ -103,3 +103,27 @@ test "shared BSD ifconfig parser reads macOS addresses after a link-local addres
     try std.testing.expectEqualStrings("192.0.2.10", parsed.ipv4);
     try std.testing.expectEqualStrings("2001:db8::10", parsed.ipv6);
 }
+
+test "FreeBSD monitoring disk list releases configured names on OOM" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkConfiguredMounts, .{});
+}
+
+fn checkConfiguredMounts(allocator: std.mem.Allocator) !void {
+    const names = try freebsd.monitoringDiskList(allocator, " / ; ; /data ");
+    defer {
+        for (names) |name| allocator.free(name);
+        allocator.free(names);
+    }
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "/", "/data" }), names);
+}
+
+test "FreeBSD monitoring disk list releases native mount fields" {
+    if (@import("builtin").os.tag != .freebsd) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const names = try freebsd.monitoringDiskList(allocator, "");
+    defer {
+        for (names) |name| allocator.free(name);
+        allocator.free(names);
+    }
+    try std.testing.expect(names.len != 0);
+}

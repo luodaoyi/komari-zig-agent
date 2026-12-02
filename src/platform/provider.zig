@@ -29,11 +29,27 @@ pub fn diskList(allocator: std.mem.Allocator) ![]common.DiskMount {
 
 pub fn monitoringDiskList(allocator: std.mem.Allocator, include_mountpoints: []const u8) ![]const []const u8 {
     if (@hasDecl(impl, "monitoringDiskList")) return impl.monitoringDiskList(allocator, include_mountpoints);
-    const disks = try impl.diskList(allocator);
-    defer allocator.free(disks);
+    return formatMonitoringDisks(allocator, try impl.diskList(allocator));
+}
+
+pub const formatMonitoringDisksForTest = formatMonitoringDisks;
+
+fn formatMonitoringDisks(allocator: std.mem.Allocator, disks: []common.DiskMount) ![]const []const u8 {
+    defer {
+        for (disks) |disk| {
+            allocator.free(disk.mountpoint);
+            allocator.free(disk.fstype);
+        }
+        allocator.free(disks);
+    }
     var out: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (out.items) |item| allocator.free(item);
+        out.deinit(allocator);
+    }
     for (disks) |disk| {
-        try out.append(allocator, try std.fmt.allocPrint(allocator, "{s} ({s})", .{ disk.mountpoint, disk.fstype }));
+        try out.ensureUnusedCapacity(allocator, 1);
+        out.appendAssumeCapacity(try std.fmt.allocPrint(allocator, "{s} ({s})", .{ disk.mountpoint, disk.fstype }));
     }
     return out.toOwnedSlice(allocator);
 }

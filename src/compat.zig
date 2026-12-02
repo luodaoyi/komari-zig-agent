@@ -102,6 +102,8 @@ pub const sleep = time.sleep;
 pub const unixTimestamp = time.unixTimestamp;
 pub const milliTimestamp = time.milliTimestamp;
 pub const nanoTimestamp = time.nanoTimestamp;
+pub const monotonicMilliTimestamp = time.monotonicMilliTimestamp;
+pub const monotonicSeconds = time.monotonicSeconds;
 pub const CivilDate = time.CivilDate;
 pub const civilFromTimestamp = time.civilFromTimestamp;
 

@@ -1,6 +1,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const ping = @import("protocol_ping");
+const net = @import("net");
 
 test "tcp target parser defaults to port 80" {
     const parsed = try ping.parseTcpTarget("example.com");
@@ -128,4 +129,108 @@ test "http ping target validation rejects header injection and non-http schemes"
 
 test "HTTP ping target accepts an encoded query without a path" {
     try ping.validateHttpPingTargetForTest(std.testing.allocator, "https://[2001:db8::1]?key=a%2Fb");
+}
+
+test "TCP socket accepts receive and send timeout options" {
+    if (builtin.os.tag != .windows and builtin.os.tag != .linux) return error.SkipZigTest;
+    try net.socketTimeoutSmoke(100);
+}
+
+test "Windows TCP connect wait times out without network traffic" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const start = std.Io.Timestamp.now(io, .awake);
+    try std.testing.expectError(error.Timeout, net.waitForConnectTimeoutForTest(20));
+    const elapsed = start.durationTo(.now(io, .awake)).toMilliseconds();
+    try std.testing.expect(elapsed >= 10);
+    try std.testing.expect(elapsed < 1000);
+}
+
+test "Windows TCP read times out while its loopback peer holds the connection open" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const addr = net.initIp4(.{ 127, 0, 0, 1 }, 0);
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+
+    const client = try net.connectWithTimeout(listener.socket.address, 100);
+    defer net.close(client);
+    const peer = try listener.accept(io);
+    var hold = io.concurrent(holdPeer, .{ io, peer }) catch |err| {
+        peer.close(io);
+        return err;
+    };
+    defer hold.cancel(io) catch |err| switch (err) {
+        error.Canceled => {},
+    };
+
+    var buffer: [64]u8 = undefined;
+    var input = net.reader(client, &buffer);
+    try std.testing.expectError(error.ReadFailed, input.interface.takeByte());
+    try std.testing.expectEqual(error.Timeout, input.err.?);
+}
+
+fn holdPeer(io: std.Io, peer: std.Io.net.Stream) std.Io.Cancelable!void {
+    defer peer.close(io);
+    try io.sleep(.fromSeconds(3), .awake);
+}
+
+test "HTTP ping returns after the status line while loopback responses stay open" {
+    try expectHttpPingResponse(&.{"HTTP/1.1 200 OK\r\n\r\n"});
+}
+
+test "HTTP ping accepts a long reason phrase" {
+    const reason = "A" ** 96;
+    try expectHttpPingResponse(&.{"HTTP/1.1 200 " ++ reason ++ "\r\n"});
+}
+
+test "HTTP ping accepts a status line fragmented across TCP writes" {
+    try expectHttpPingResponse(&.{ "HT", "TP/1.", "1 2", "00 OK\r", "\n" });
+}
+
+fn expectHttpPingResponse(chunks: []const []const u8) !void {
+    const io = std.testing.io;
+    const addr = net.initIp4(.{ 127, 0, 0, 1 }, 0);
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+
+    var served: std.Io.Event = .unset;
+    var server = try io.concurrent(replyAndHold, .{ io, &listener, &served, chunks });
+    defer server.cancel(io) catch |err| {
+        if (err != error.Canceled) std.debug.print("HTTP test peer: {t}\n", .{err});
+    };
+    var buffer: [64]u8 = undefined;
+    const target = try std.fmt.bufPrint(&buffer, "http://127.0.0.1:{d}", .{
+        listener.socket.address.getPort(),
+    });
+    try std.testing.expect(ping.measure(std.testing.allocator, "http", target, "") >= 0);
+    try served.waitTimeout(io, .{ .duration = .{
+        .raw = .fromSeconds(3),
+        .clock = .awake,
+    } });
+}
+
+fn replyAndHold(
+    io: std.Io,
+    listener: *std.Io.net.Server,
+    served: *std.Io.Event,
+    chunks: []const []const u8,
+) !void {
+    var peers: [3]std.Io.net.Stream = undefined;
+    var accepted: usize = 0;
+    defer for (peers[0..accepted]) |peer| peer.close(io);
+    for (&peers) |*peer| {
+        peer.* = try listener.accept(io);
+        accepted += 1;
+        var buffer: [64]u8 = undefined;
+        var output = peer.writer(io, &buffer);
+        for (chunks, 0..) |chunk, index| {
+            if (index != 0) try io.sleep(.fromMilliseconds(10), .awake);
+            try output.interface.writeAll(chunk);
+            try output.interface.flush();
+        }
+    }
+    served.set(io);
+    var done: std.Io.Event = .unset;
+    try done.wait(io);
 }

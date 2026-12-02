@@ -39,6 +39,18 @@ jobs:
         run: go test -v test/gpu_temperature_compat_test.go
       - name: Build native agent
         run: zig build -Doptimize=ReleaseSmall -Dversion=dev
+      - name: Native socket timeout and protocol smoke
+        shell: bash
+        env:
+          AGENT: ${{ runner.os == 'Windows' && 'zig-out/bin/komari-agent.exe' || 'zig-out/bin/komari-agent' }}
+          PYTHON: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
+        run: |
+          set -eu
+          "./$AGENT" socket-timeout-smoke
+          "$PYTHON" scripts/mock_komari_v2_e2e.py ws "$AGENT" --no-exec
+          "$PYTHON" scripts/mock_komari_v2_e2e.py post-fallback "$AGENT" --no-exec
+          "$PYTHON" scripts/mock_komari_business_e2e.py panel "$AGENT" --netstatic --no-exec
+          "$PYTHON" scripts/mock_komari_v2_e2e.py post-fallback "$AGENT" --no-exec --rpc-error
       - name: Native ICMP ping smoke
         if: runner.os == 'Linux'
         run: |
@@ -166,6 +178,10 @@ jobs:
             zig build -Doptimize=ReleaseSmall -Dversion=dev
             zig-out/bin/komari-agent --show-warning
             python3 scripts/mock_komari_business_e2e.py panel zig-out/bin/komari-agent --cf --no-exec
+            python3 scripts/mock_komari_v2_e2e.py ws zig-out/bin/komari-agent --no-exec
+            python3 scripts/mock_komari_v2_e2e.py post-fallback zig-out/bin/komari-agent --no-exec
+            python3 scripts/mock_komari_business_e2e.py panel zig-out/bin/komari-agent --netstatic --no-exec
+            python3 scripts/mock_komari_v2_e2e.py post-fallback zig-out/bin/komari-agent --no-exec --rpc-error
             zig build -Doptimize=ReleaseSmall -Dversion=dev -Dtarget=x86_64-freebsd
 
   script-harness:

@@ -359,6 +359,22 @@ test "config normalize validates IP preference and preserves interval values" {
     }
 }
 
+test "config normalize rejects non-finite and overflowing report intervals" {
+    const limit_seconds: f64 = @as(f64, 0x1p64) / @as(f64, std.time.ms_per_s);
+    for ([_]f64{
+        std.math.nan(f64),
+        std.math.inf(f64),
+        -std.math.inf(f64),
+        limit_seconds,
+        std.math.floatMax(f64),
+    }) |interval| {
+        var cfg = config.Config{ .interval = interval };
+        try std.testing.expectError(error.InvalidInterval, cfg.normalize());
+    }
+    var cfg = config.Config{ .interval = std.math.nextAfter(f64, limit_seconds, 0) };
+    try cfg.normalize();
+}
+
 test "loadJsonFile reports missing files and loads written configuration" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

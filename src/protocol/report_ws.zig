@@ -139,12 +139,12 @@ pub fn loop(allocator: std.mem.Allocator, cfg: config.Config, stop_requested: ?*
             return err;
         };
         startReader(allocator, ws, cfg);
-        var last_heartbeat = compat.unixTimestamp();
+        var last_heartbeat = compat.monotonicSeconds();
         var closed = false;
 
         while (!isStopRequested(stop_requested)) {
-            const report_start_ms = compat.milliTimestamp();
-            const now = compat.unixTimestamp();
+            const report_start_ms = compat.monotonicMilliTimestamp();
+            const now = compat.monotonicSeconds();
             if (now - last_heartbeat >= 30) {
                 ws.writePing() catch |err| {
                     try stdout.print("Failed to send heartbeat: {s}\n", .{@errorName(err)});
@@ -167,7 +167,11 @@ pub fn loop(allocator: std.mem.Allocator, cfg: config.Config, stop_requested: ?*
                 // binary survives long enough to send a regular report.
                 update_confirmed = update.confirmPendingUpdate(allocator) catch false;
             }
-            const sleep_ms = remainingSleepMs(report_start_ms, reportIntervalMs(cfg.interval), compat.milliTimestamp());
+            const sleep_ms = remainingSleepMs(
+                report_start_ms,
+                reportIntervalMs(cfg.interval),
+                compat.monotonicMilliTimestamp(),
+            );
             if (sleepOrStopMs(sleep_ms, stop_requested)) return;
         }
         if (!closed and isStopRequested(stop_requested)) return;
@@ -227,12 +231,13 @@ fn runPostFallback(allocator: std.mem.Allocator, cfg: config.Config, stop_reques
     const report_interval_ms = reportIntervalMs(cfg.interval);
     const pull_interval_ms = std.time.ms_per_s;
     const reconnect_interval_ms = @as(u64, @intCast(reconnectSleepSeconds(cfg.reconnect_interval))) * std.time.ms_per_s;
-    var last_report_ms = compat.milliTimestamp();
-    var last_pull_ms = compat.milliTimestamp() - @as(i64, @intCast(pull_interval_ms));
-    var last_reconnect_ms = compat.milliTimestamp() - @as(i64, @intCast(reconnect_interval_ms));
+    const start_ms = compat.monotonicMilliTimestamp();
+    var last_report_ms = start_ms;
+    var last_pull_ms = start_ms - @as(i64, @intCast(pull_interval_ms));
+    var last_reconnect_ms = start_ms - @as(i64, @intCast(reconnect_interval_ms));
 
     while (!isStopRequested(stop_requested)) {
-        const now_ms = compat.milliTimestamp();
+        const now_ms = compat.monotonicMilliTimestamp();
         if (@as(u64, @intCast(@max(now_ms - last_report_ms, 0))) >= report_interval_ms) {
             last_report_ms = now_ms;
             postV2ReportOnce(allocator, cfg) catch |err| {

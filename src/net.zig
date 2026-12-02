@@ -7,6 +7,53 @@ pub const net = std.Io.net;
 pub const Address = net.IpAddress;
 pub const Stream = net.Stream;
 
+/// Reuses one buffer and preserves the last successful count for one Windows connection table.
+pub const WindowsConnectionTable = struct {
+    buffer: []align(@alignOf(u32)) u8 = &.{},
+    last_good: u32 = 0,
+    low_usage_streak: u8 = 0,
+
+    /// The caller serializes access. The reader follows the GetExtended*Table size contract.
+    pub fn count(self: *WindowsConnectionTable, allocator: std.mem.Allocator, table_reader: anytype) u64 {
+        const insufficient_buffer = @intFromEnum(std.os.windows.Win32Error.INSUFFICIENT_BUFFER);
+        const max_retries = 4;
+        const headroom_bytes = 1024;
+        const min_shrink_bytes = 64 * 1024;
+        for (0..max_retries + 1) |attempt| {
+            var size: u32 = @intCast(self.buffer.len);
+            switch (table_reader.read(self.buffer, &size)) {
+                0 => {
+                    if (size >= @sizeOf(u32) and size <= self.buffer.len) {
+                        self.last_good = std.mem.readInt(u32, self.buffer[0..4], .little);
+                    }
+                    if (self.buffer.len > min_shrink_bytes and size <= self.buffer.len / 4) {
+                        self.low_usage_streak += 1;
+                        if (self.low_usage_streak >= 8) {
+                            self.low_usage_streak = 0;
+                            const capacity = @max(size +| headroom_bytes, min_shrink_bytes);
+                            self.buffer = allocator.realloc(self.buffer, capacity) catch break;
+                        }
+                    } else {
+                        self.low_usage_streak = 0;
+                    }
+                    break;
+                },
+                insufficient_buffer => {
+                    self.low_usage_streak = 0;
+                    if (attempt == max_retries or size <= self.buffer.len) break;
+                    self.buffer = allocator.realloc(self.buffer, size +| headroom_bytes) catch
+                        break;
+                },
+                else => {
+                    self.low_usage_streak = 0;
+                    break;
+                },
+            }
+        }
+        return self.last_good;
+    }
+};
+
 const LinuxSocketTimeval = extern struct {
     sec: c_long,
     usec: c_long,
@@ -85,6 +132,7 @@ pub fn getPort(addr: Address) u16 {
 }
 
 pub fn connect(addr: Address) !Stream {
+    if (builtin.os.tag == .windows) return connectWithTimeoutWindows(addr, 0);
     return addr.connect(std.Options.debug_io, .{ .mode = .stream });
 }
 
@@ -92,6 +140,7 @@ pub fn connectWithTimeout(addr: Address, timeout_ms: u64) !Stream {
     if (timeout_ms == 0) return connect(addr);
     const stream = switch (builtin.os.tag) {
         .linux => try connectWithTimeoutLinux(addr, timeout_ms),
+        .windows => try connectWithTimeoutWindows(addr, timeout_ms),
         else => try connect(addr),
     };
     errdefer close(stream);
@@ -100,15 +149,19 @@ pub fn connectWithTimeout(addr: Address, timeout_ms: u64) !Stream {
 }
 
 pub fn close(stream: Stream) void {
+    if (builtin.os.tag == .windows) {
+        _ = Winsock.closesocket(stream.socket.handle);
+        return;
+    }
     stream.close(std.Options.debug_io);
 }
 
 pub fn reader(stream: Stream, buffer: []u8) Stream.Reader {
-    return stream.reader(std.Options.debug_io, buffer);
+    return stream.reader(if (builtin.os.tag == .windows) Winsock.io else std.Options.debug_io, buffer);
 }
 
 pub fn writer(stream: Stream, buffer: []u8) Stream.Writer {
-    return stream.writer(std.Options.debug_io, buffer);
+    return stream.writer(if (builtin.os.tag == .windows) Winsock.io else std.Options.debug_io, buffer);
 }
 
 pub const SockAddr = struct {
@@ -175,7 +228,19 @@ fn connectWithTimeoutLinux(addr: Address, timeout_ms: u64) !Stream {
 
 fn setStreamTimeouts(stream: Stream, timeout_ms: u64) !void {
     switch (builtin.os.tag) {
-        .windows => return,
+        .windows => {
+            const ms: std.os.windows.DWORD = @intCast(@min(timeout_ms, std.math.maxInt(u32)));
+            const ws2_32 = std.os.windows.ws2_32;
+            for ([_]c_int{ ws2_32.SO.RCVTIMEO, ws2_32.SO.SNDTIMEO }) |option| {
+                if (Winsock.setsockopt(
+                    stream.socket.handle,
+                    ws2_32.SOL.SOCKET,
+                    option,
+                    std.mem.asBytes(&ms),
+                    @sizeOf(@TypeOf(ms)),
+                ) != 0) return Winsock.unexpected(Winsock.WSAGetLastError());
+            }
+        },
         .linux => {
             // SO_{RCV,SND}TIMEO use the kernel's legacy long/long ABI on
             // 32-bit Linux. Zig 0.16's std.posix.timeval is time64 there and
@@ -202,10 +267,18 @@ fn timeoutToLinuxSocketTimeval(timeout_ms: u64) LinuxSocketTimeval {
 }
 
 pub fn socketTimeoutSmoke(timeout_ms: u64) !void {
-    if (builtin.os.tag != .linux) return;
-    const fd = try socketLinux(std.posix.AF.INET, std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC, std.posix.IPPROTO.TCP);
-    defer _ = std.os.linux.close(fd);
-    const stream: Stream = .{ .socket = .{ .handle = fd, .address = initIp4(.{ 127, 0, 0, 1 }, 0) } };
+    const addr = initIp4(.{ 127, 0, 0, 1 }, 0);
+    const fd = switch (builtin.os.tag) {
+        .linux => try socketLinux(
+            std.posix.AF.INET,
+            std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC,
+            std.posix.IPPROTO.TCP,
+        ),
+        .windows => try Winsock.open(addr),
+        else => return,
+    };
+    const stream: Stream = .{ .socket = .{ .handle = fd, .address = addr } };
+    defer close(stream);
     try setStreamTimeouts(stream, timeout_ms);
 }
 
@@ -291,3 +364,193 @@ fn clearNonblockingLinux(fd: std.posix.fd_t) !void {
 fn pollTimeoutMs(timeout_ms: u64) i32 {
     return std.math.cast(i32, timeout_ms) orelse std.math.maxInt(i32);
 }
+
+/// Waits on an unconnected TCP socket with no connect result to report.
+pub fn waitForConnectTimeoutForTest(timeout_ms: u64) !void {
+    const socket = try Winsock.open(initIp4(.{ 127, 0, 0, 1 }, 0));
+    defer _ = Winsock.closesocket(socket);
+    try Winsock.waitForConnect(socket, timeout_ms);
+}
+
+fn connectWithTimeoutWindows(addr: Address, timeout_ms: u64) !Stream {
+    const socket = try Winsock.open(addr);
+    errdefer _ = Winsock.closesocket(socket);
+
+    var nonblocking: u32 = 1;
+    if (timeout_ms != 0) try Winsock.setNonblocking(socket, &nonblocking);
+    const sa = sockAddr(addr);
+    if (Winsock.connect(socket, sa.ptr(), @intCast(sa.len)) != 0) {
+        const code = Winsock.WSAGetLastError();
+        if (timeout_ms == 0 or code != .would_block) return Winsock.connectError(code);
+        try Winsock.waitForConnect(socket, timeout_ms);
+    }
+    if (timeout_ms != 0) {
+        nonblocking = 0;
+        try Winsock.setNonblocking(socket, &nonblocking);
+    }
+    return .{ .socket = .{ .handle = socket, .address = addr } };
+}
+
+const Winsock = struct {
+    const windows = std.os.windows;
+    const ws2_32 = windows.ws2_32;
+    const Socket = windows.HANDLE;
+    const SocketSet = extern struct {
+        count: u32,
+        sockets: [64]Socket,
+    };
+    const Code = enum(c_int) {
+        access_denied = 10013,
+        would_block = 10035,
+        network_down = 10050,
+        network_unreachable = 10051,
+        connection_reset = 10054,
+        no_buffers = 10055,
+        not_connected = 10057,
+        shutdown = 10058,
+        timed_out = 10060,
+        connection_refused = 10061,
+        host_unreachable = 10065,
+        _,
+    };
+
+    extern "ws2_32" fn WSAStartup(u16, *anyopaque) callconv(.winapi) Code;
+    extern "ws2_32" fn WSAGetLastError() callconv(.winapi) Code;
+    extern "ws2_32" fn WSASocketW(c_int, c_int, c_int, ?*anyopaque, u32, u32) callconv(.winapi) Socket;
+    extern "ws2_32" fn closesocket(Socket) callconv(.winapi) c_int;
+    extern "ws2_32" fn ioctlsocket(Socket, c_long, *u32) callconv(.winapi) c_int;
+    extern "ws2_32" fn connect(Socket, *const ws2_32.sockaddr, c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn select(c_int, ?*SocketSet, ?*SocketSet, ?*SocketSet, *const std.posix.timeval) callconv(.winapi) c_int;
+    extern "ws2_32" fn getsockopt(Socket, c_int, c_int, [*]u8, *c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn setsockopt(Socket, c_int, c_int, [*]const u8, c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn recv(Socket, [*]u8, c_int, c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn send(Socket, [*]const u8, c_int, c_int) callconv(.winapi) c_int;
+
+    var startup_mutex: std.Io.Mutex = .init;
+    var started = false;
+
+    // Zig's default Windows stream I/O uses overlapped AFD requests.
+    // The Winsock timeout options apply to synchronous calls on blocking sockets.
+    const io_vtable: std.Io.VTable = blk: {
+        var vtable = std.Io.failing.vtable.*;
+        vtable.netRead = read;
+        vtable.netWrite = write;
+        break :blk vtable;
+    };
+    const io: std.Io = .{ .userdata = null, .vtable = &io_vtable };
+
+    fn open(addr: Address) !Socket {
+        {
+            const debug_io = std.Options.debug_io;
+            startup_mutex.lockUncancelable(debug_io);
+            defer startup_mutex.unlock(debug_io);
+            if (!started) {
+                // WSADATA fits in 512 bytes on both Windows ABIs.
+                var startup_data: [512]u8 align(@alignOf(usize)) = undefined;
+                const code = WSAStartup(0x0202, &startup_data);
+                if (@intFromEnum(code) != 0) return unexpected(code);
+                started = true;
+            }
+        }
+
+        const overlapped = 0x01;
+        const no_handle_inherit = 0x80;
+        const socket = WSASocketW(
+            family(addr),
+            ws2_32.SOCK.STREAM,
+            ws2_32.IPPROTO.TCP,
+            null,
+            0,
+            overlapped | no_handle_inherit,
+        );
+        if (socket == windows.INVALID_HANDLE_VALUE) return connectError(WSAGetLastError());
+        return socket;
+    }
+
+    fn setNonblocking(socket: Socket, enabled: *u32) !void {
+        const fionbio: c_long = @bitCast(@as(u32, 0x8004667e));
+        if (ioctlsocket(socket, fionbio, enabled) != 0) return unexpected(WSAGetLastError());
+    }
+
+    fn waitForConnect(socket: Socket, timeout_ms: u64) !void {
+        var writable: SocketSet = .{ .count = 1, .sockets = undefined };
+        writable.sockets[0] = socket;
+        var failed = writable;
+        const timeout = timeoutToTimeval(timeout_ms);
+        const ready = select(0, null, &writable, &failed, &timeout);
+        if (ready == 0) return error.Timeout;
+        if (ready < 0) return unexpected(WSAGetLastError());
+
+        var code: Code = @enumFromInt(0);
+        var len: c_int = @sizeOf(Code);
+        if (getsockopt(socket, ws2_32.SOL.SOCKET, ws2_32.SO.ERROR, std.mem.asBytes(&code), &len) != 0) {
+            return unexpected(WSAGetLastError());
+        }
+        if (@intFromEnum(code) != 0) return connectError(code);
+        if (writable.count == 0) return error.ConnectionFailed;
+    }
+
+    fn connectError(code: Code) anyerror {
+        return switch (code) {
+            .access_denied => error.AccessDenied,
+            .network_down => error.NetworkDown,
+            .network_unreachable => error.NetworkUnreachable,
+            .host_unreachable => error.HostUnreachable,
+            .no_buffers => error.SystemResources,
+            .connection_refused => error.ConnectionRefused,
+            .timed_out => error.Timeout,
+            else => unexpected(code),
+        };
+    }
+
+    fn unexpected(code: Code) error{Unexpected} {
+        return windows.unexpectedError(@enumFromInt(@as(u32, @bitCast(@intFromEnum(code)))));
+    }
+
+    fn read(_: ?*anyopaque, socket: Socket, data: [][]u8) Stream.Reader.Error!usize {
+        const buffer = for (data) |part| {
+            if (part.len != 0) break part;
+        } else return 0;
+        const length: c_int = @intCast(@min(buffer.len, std.math.maxInt(c_int)));
+        const received = recv(socket, buffer.ptr, length, 0);
+        if (received >= 0) return @intCast(received);
+        return switch (WSAGetLastError()) {
+            .timed_out => error.Timeout,
+            .connection_reset => error.ConnectionResetByPeer,
+            .not_connected, .shutdown => error.SocketUnconnected,
+            .access_denied => error.AccessDenied,
+            .network_down => error.NetworkDown,
+            .no_buffers => error.SystemResources,
+            else => |code| unexpected(code),
+        };
+    }
+
+    fn write(
+        _: ?*anyopaque,
+        socket: Socket,
+        header: []const u8,
+        data: []const []const u8,
+        splat: usize,
+    ) Stream.Writer.Error!usize {
+        const buffer = if (header.len != 0) header else blk: {
+            if (data.len == 0) return 0;
+            for (data[0 .. data.len - @intFromBool(splat == 0)]) |part| {
+                if (part.len != 0) break :blk part;
+            }
+            return 0;
+        };
+        const length: c_int = @intCast(@min(buffer.len, std.math.maxInt(c_int)));
+        const sent = send(socket, buffer.ptr, length, 0);
+        if (sent > 0) return @intCast(sent);
+        if (sent == 0) return error.SocketUnconnected;
+        return switch (WSAGetLastError()) {
+            // SO_SNDTIMEO can yield WSAETIMEDOUT, but Writer.Error has no Timeout.
+            .timed_out => unexpected(.timed_out),
+            .connection_reset => error.ConnectionResetByPeer,
+            .not_connected, .shutdown => error.SocketUnconnected,
+            .network_down => error.NetworkDown,
+            .no_buffers => error.SystemResources,
+            else => |code| unexpected(code),
+        };
+    }
+};
