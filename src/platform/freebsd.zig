@@ -55,7 +55,7 @@ pub fn snapshot(options: common.SnapshotOptions) !common.Snapshot {
 }
 
 pub fn diskList(allocator: std.mem.Allocator) ![]common.DiskMount {
-    const out = bsd_common.commandOutput(allocator, &.{ "mount", "-p" }) catch |err| {
+    const out = bsd_common.commandOutput(allocator, &.{ "/sbin/mount", "-p" }) catch |err| {
         if (err == error.OutOfMemory) return err;
         return allocator.alloc(common.DiskMount, 0);
     };
