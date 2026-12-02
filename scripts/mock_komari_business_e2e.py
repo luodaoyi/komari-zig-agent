@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 
@@ -596,8 +597,8 @@ def write_ws_frame(out, opcode, payload):
     out.sendall(bytes(header) + payload)
 
 
-def run_agent(cmd, env, timeout, output):
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+def run_agent(cmd, env, timeout, output, cwd=None):
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, cwd=cwd)
     threading.Thread(target=lambda: output.extend(proc.stdout or []), daemon=True).start()
     deadline = time.monotonic() + timeout
     return proc, deadline
@@ -700,15 +701,18 @@ def run_panel_e2e(args):
         cmd += ["--enable-web-ssh"]
     if args.cf:
         cmd += ["--cf-access-client-id", CF_ID, "--cf-access-client-secret", CF_SECRET]
+    if args.netstatic:
+        cmd += ["--month-rotate", "1"]
 
     output = []
     terminal_home = tempfile.TemporaryDirectory(prefix="komari-terminal-e2e-") if args.terminal_reconnect else None
+    netstatic_dir = tempfile.TemporaryDirectory(prefix="komari-netstatic-e2e-") if args.netstatic else None
     if terminal_home is not None:
         env["HOME"] = terminal_home.name
         env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1"
     proc = None
     try:
-        proc, deadline = run_agent(cmd, env, timeout, output)
+        proc, deadline = run_agent(cmd, env, timeout, output, cwd=netstatic_dir.name if netstatic_dir else None)
         while time.monotonic() < deadline:
             needed = [state.upload_seen, state.report_seen, state.ping_seen]
             if args.autodiscovery:
@@ -731,6 +735,12 @@ def run_panel_e2e(args):
             if state.error:
                 raise RuntimeError(f"{state.error}\n{''.join(output[-120:])}")
             if all(e.is_set() for e in needed):
+                if netstatic_dir is not None:
+                    state_path = Path(netstatic_dir.name) / "net_static.json"
+                    saved = json.loads(state_path.read_text(encoding="utf-8"))
+                    if not isinstance(saved["interfaces"], dict) or not saved["config"]["nics"]:
+                        raise AssertionError(f"invalid netstatic state: {saved!r}")
+                    print("mock komari netstatic smoke ok")
                 print("mock komari business e2e ok")
                 return 0
             if proc.poll() is not None:
@@ -751,6 +761,8 @@ def run_panel_e2e(args):
             terminate(proc)
         if terminal_home is not None:
             terminal_home.cleanup()
+        if netstatic_dir is not None:
+            netstatic_dir.cleanup()
         server.shutdown()
         server.server_close()
         tcp.shutdown()
@@ -908,6 +920,7 @@ def main():
     panel.add_argument("--autodiscovery", action="store_true")
     panel.add_argument("--proxy", action="store_true")
     panel.add_argument("--cf", action="store_true")
+    panel.add_argument("--netstatic", action="store_true", help="Verify monthly traffic state is persisted")
     panel.add_argument("--custom-dns", action="store_true")
     panel.add_argument("--sudo-agent", action="store_true")
     panel.add_argument("--tcp-ping-count", type=int, default=1)

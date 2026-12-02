@@ -134,6 +134,11 @@ pub const Config = struct {
     }
 
     pub fn normalize(self: *Config) !void {
+        if (std.math.isNan(self.interval) or std.math.isInf(self.interval) or
+            self.interval * std.time.ms_per_s >= 0x1p64)
+        {
+            return error.InvalidInterval;
+        }
         if (self.protocol_version == 0) self.protocol_version = 2;
         if (self.protocol_version != 1 and self.protocol_version != 2) return error.InvalidProtocolVersion;
         if (self.prefer_ip_version.len != 0 and !std.mem.eql(u8, self.prefer_ip_version, "4") and !std.mem.eql(u8, self.prefer_ip_version, "6")) {
