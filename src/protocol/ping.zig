@@ -508,7 +508,7 @@ fn httpPing(allocator: std.mem.Allocator, target: []const u8, custom_dns: []cons
         defer allocator.free(request);
         try conn.writer().writeAll(request);
         try conn.flush();
-        var buf: [64]u8 = undefined;
+        var buf: [8192]u8 = undefined;
         const len = try http_response.readLine(conn.reader(), &buf);
         const line = buf[0..len];
         if (len < 12 or !std.mem.startsWith(u8, line, "HTTP/1.")) return -1;

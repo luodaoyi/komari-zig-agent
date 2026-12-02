@@ -102,19 +102,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
         std.log.warn("Failed to save netstatic state at shutdown: {s}", .{@errorName(err)});
     };
     if (cfg.month_rotate != 0) {
-        const list = if (builtin.os.tag == .linux and cfg.host_proc.len != 0)
-            netstatic.listProcNics(allocator, cfg.host_proc, cfg.include_nics, cfg.exclude_nics)
-        else
-            provider.interfaceList(allocator, cfg.include_nics, cfg.exclude_nics);
-        const nics = list catch |err| blk: {
+        const nics = listMonitoringInterfaces(allocator, cfg) catch |err| blk: {
             try stdout.print("Failed to list netstatic interfaces: {s}\n", .{@errorName(err)});
             break :blk &.{};
         };
         defer freeStringSlice(allocator, nics);
-        if (netstatic.startOrContinue()) |_| {
+        if (netstatic.startOrContinueWithConfig(.{ .nics = nics, .host_proc = cfg.host_proc })) |_| {
             netstatic_active.store(true, .release);
-            netstatic.setNewConfig(.{ .nics = nics, .host_proc = cfg.host_proc }) catch |err|
-                try stdout.print("Failed to set netstatic config: {s}\n", .{@errorName(err)});
         } else |err| {
             try stdout.print("Failed to start netstatic monitoring: {s}; existing state file was not modified\n", .{@errorName(err)});
         }
@@ -200,6 +194,16 @@ fn handleSignal(_: std.posix.SIG) callconv(.c) void {
     if (!netstatic_active.load(.acquire)) std.process.exit(0);
 }
 
+fn listMonitoringInterfaces(
+    allocator: std.mem.Allocator,
+    cfg: config.Config,
+) ![]const []const u8 {
+    if (builtin.os.tag == .linux and cfg.host_proc.len != 0) {
+        return netstatic.listProcNics(allocator, cfg.host_proc, cfg.include_nics, cfg.exclude_nics);
+    }
+    return provider.interfaceList(allocator, cfg.include_nics, cfg.exclude_nics);
+}
+
 fn printMonitoringLists(allocator: std.mem.Allocator, cfg: config.Config) !void {
     var stdout_buf: [4096]u8 = undefined;
     var stdout = compat.fileWriter(std.Io.File.stdout(), &stdout_buf);
@@ -207,7 +211,7 @@ fn printMonitoringLists(allocator: std.mem.Allocator, cfg: config.Config) !void 
     const disks = try provider.monitoringDiskList(allocator, cfg.include_mountpoints);
     defer freeStringSlice(allocator, disks);
     try printStringList(&stdout, "Monitoring Mountpoints", disks);
-    const nics = try provider.interfaceList(allocator, cfg.include_nics, cfg.exclude_nics);
+    const nics = try listMonitoringInterfaces(allocator, cfg);
     defer freeStringSlice(allocator, nics);
     try printStringList(&stdout, "Monitoring Interfaces", nics);
 }

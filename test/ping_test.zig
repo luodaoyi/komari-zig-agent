@@ -136,6 +136,16 @@ test "TCP socket accepts receive and send timeout options" {
     try net.socketTimeoutSmoke(100);
 }
 
+test "Windows TCP connect wait times out without network traffic" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const start = std.Io.Timestamp.now(io, .awake);
+    try std.testing.expectError(error.Timeout, net.waitForConnectTimeoutForTest(20));
+    const elapsed = start.durationTo(.now(io, .awake)).toMilliseconds();
+    try std.testing.expect(elapsed >= 10);
+    try std.testing.expect(elapsed < 1000);
+}
+
 test "Windows TCP read times out while its loopback peer holds the connection open" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     const io = std.testing.io;
@@ -166,13 +176,26 @@ fn holdPeer(io: std.Io, peer: std.Io.net.Stream) std.Io.Cancelable!void {
 }
 
 test "HTTP ping returns after the status line while loopback responses stay open" {
+    try expectHttpPingResponse(&.{"HTTP/1.1 200 OK\r\n\r\n"});
+}
+
+test "HTTP ping accepts a long reason phrase" {
+    const reason = "A" ** 96;
+    try expectHttpPingResponse(&.{"HTTP/1.1 200 " ++ reason ++ "\r\n"});
+}
+
+test "HTTP ping accepts a status line fragmented across TCP writes" {
+    try expectHttpPingResponse(&.{ "HT", "TP/1.", "1 2", "00 OK\r", "\n" });
+}
+
+fn expectHttpPingResponse(chunks: []const []const u8) !void {
     const io = std.testing.io;
     const addr = net.initIp4(.{ 127, 0, 0, 1 }, 0);
     var listener = try addr.listen(io, .{});
     defer listener.deinit(io);
 
     var served: std.Io.Event = .unset;
-    var server = try io.concurrent(replyAndHold, .{ io, &listener, &served });
+    var server = try io.concurrent(replyAndHold, .{ io, &listener, &served, chunks });
     defer server.cancel(io) catch |err| {
         if (err != error.Canceled) std.debug.print("HTTP test peer: {t}\n", .{err});
     };
@@ -187,7 +210,12 @@ test "HTTP ping returns after the status line while loopback responses stay open
     } });
 }
 
-fn replyAndHold(io: std.Io, listener: *std.Io.net.Server, served: *std.Io.Event) !void {
+fn replyAndHold(
+    io: std.Io,
+    listener: *std.Io.net.Server,
+    served: *std.Io.Event,
+    chunks: []const []const u8,
+) !void {
     var peers: [3]std.Io.net.Stream = undefined;
     var accepted: usize = 0;
     defer for (peers[0..accepted]) |peer| peer.close(io);
@@ -196,8 +224,11 @@ fn replyAndHold(io: std.Io, listener: *std.Io.net.Server, served: *std.Io.Event)
         accepted += 1;
         var buffer: [64]u8 = undefined;
         var output = peer.writer(io, &buffer);
-        try output.interface.writeAll("HTTP/1.1 200 OK\r\n\r\n");
-        try output.interface.flush();
+        for (chunks, 0..) |chunk, index| {
+            if (index != 0) try io.sleep(.fromMilliseconds(10), .awake);
+            try output.interface.writeAll(chunk);
+            try output.interface.flush();
+        }
     }
     served.set(io);
     var done: std.Io.Event = .unset;

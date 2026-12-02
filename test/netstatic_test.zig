@@ -223,6 +223,7 @@ test "counter readers free all allocations at each injected allocation failure" 
 
 const saved_state =
     "{\"interfaces\":{\"eth0\":[]},\"config\":{\"detect_interval\":3600,\"save_interval\":3600,\"nics\":[]}}";
+const keep_saved_intervals: netstatic.NetStaticConfig = .{ .detect_interval = 0, .save_interval = 0 };
 
 test "start and stop join sleeping workers and support restarting" {
     var tmp = std.testing.tmpDir(.{});
@@ -232,10 +233,10 @@ test "start and stop join sleeping workers and support restarting" {
     defer testing.stop(&rt) catch unreachable;
 
     for (0..2) |_| {
-        try testing.start(&rt);
+        try testing.start(&rt, keep_saved_intervals);
         const sampler = rt.sampler_thread.?.getHandle();
         const saver = rt.saver_thread.?.getHandle();
-        try testing.start(&rt);
+        try testing.start(&rt, .{});
         try std.testing.expectEqual(sampler, rt.sampler_thread.?.getHandle());
         try std.testing.expectEqual(saver, rt.saver_thread.?.getHandle());
         try testing.stop(&rt);
@@ -255,7 +256,7 @@ test "stop handles final save OOM without holding the lock or replacing prior st
     var failing = std.testing.FailingAllocator.init(gpa, .{});
     var rt: testing.State = .{ .allocator = failing.allocator(), .state_dir = tmp.dir };
     defer testing.stop(&rt) catch unreachable;
-    try testing.start(&rt);
+    try testing.start(&rt, keep_saved_intervals);
 
     failing.fail_index = failing.alloc_index;
     try std.testing.expectError(error.OutOfMemory, testing.stop(&rt));
@@ -277,7 +278,7 @@ test "stop releases both threads and the mutex when atomic replacement fails" {
     var rt: testing.State = .{ .allocator = gpa, .state_dir = tmp.dir };
     defer testing.stop(&rt) catch unreachable;
     try testing.configure(&rt, .{ .detect_interval = 3600, .save_interval = 3600 });
-    try testing.start(&rt);
+    try testing.start(&rt, keep_saved_intervals);
     try tmp.dir.rename(state_file, tmp.dir, "prior.json", io);
     try tmp.dir.createDir(io, state_file, .default_dir);
 
@@ -318,6 +319,158 @@ test "reconfigure copies NICs and proc root and releases the old allocation" {
     try testing.stop(&rt);
     try std.testing.expectEqual(@as(usize, 0), rt.config.nics.len);
     try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+}
+
+test "startup installs the initial config and prunes history before the first sample" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "net", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "net/dev", .data = proc_rows });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = state_file,
+        .data = "{\"interfaces\":{\"eth0\":[],\"eth1\":[]},\"config\":{\"detect_interval\":3600}}",
+    });
+    var root: [4096]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root);
+    var nic = "eth1".*;
+    var rt: testing.State = .{ .allocator = gpa, .state_dir = tmp.dir };
+    defer testing.clear(&rt);
+    defer testing.join(&rt);
+    const detect_interval: f64 = if (builtin.os.tag == .linux) 0.1 else 3600;
+    try testing.start(&rt, .{
+        .host_proc = root[0..root_len],
+        .nics = &.{&nic},
+        .data_preserve_day = 7,
+        .detect_interval = detect_interval,
+        .save_interval = 7200,
+    });
+    root[0] = 0;
+    nic[0] = 'x';
+
+    try std.testing.expectEqual(@as(f64, 7), rt.config.data_preserve_day);
+    try std.testing.expectEqual(detect_interval, rt.config.detect_interval);
+    try std.testing.expectEqual(@as(f64, 7200), rt.config.save_interval);
+    try std.testing.expectEqualStrings("eth1", rt.config.nics[0]);
+    try std.testing.expect(rt.interfaces.contains("eth1"));
+    try std.testing.expect(!rt.interfaces.contains("eth0"));
+    if (builtin.os.tag == .linux) {
+        for (0..500) |_| {
+            rt.mutex.lock();
+            const sampled = rt.last.count() != 0;
+            rt.mutex.unlock();
+            if (sampled) break;
+            try std.Io.sleep(io, .fromMilliseconds(10), .awake);
+        }
+    } else {
+        try testing.sampleProc(&rt);
+    }
+    testing.join(&rt);
+    try std.testing.expectEqual(@as(usize, 1), rt.last.count());
+    try std.testing.expectEqual(netstatic.Counters{ .rx = 50, .tx = 60 }, rt.last.get("eth1").?);
+}
+
+test "startup config copy OOM leaves no workers and can be retried" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg: netstatic.NetStaticConfig = .{
+        .nics = &.{ "eth0", "eth1" },
+        .host_proc = "/host/proc",
+        .detect_interval = 3600,
+        .save_interval = 3600,
+    };
+    for (0..4) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        var rt: testing.State = .{ .allocator = failing.allocator(), .state_dir = tmp.dir };
+        defer testing.clear(&rt);
+        defer testing.join(&rt);
+
+        try std.testing.expectError(error.OutOfMemory, testing.start(&rt, cfg));
+        try std.testing.expect(rt.sampler_thread == null);
+        try std.testing.expect(rt.saver_thread == null);
+        try std.testing.expectEqual(@as(usize, 0), rt.config.nics.len);
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+
+        failing.fail_index = std.math.maxInt(usize);
+        try testing.start(&rt, cfg);
+        testing.join(&rt);
+        testing.clear(&rt);
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+}
+
+test "atomic save replaces prior state and round trips JSON larger than the write buffer" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = state_file, .data = saved_state });
+    const sample = ",{\"timestamp\":1,\"tx\":20,\"rx\":10}".*;
+    const history = "{\"interfaces\":{\"eth\\\"0\":[{\"timestamp\":1,\"tx\":20,\"rx\":10}" ++
+        (sample ** 600) ++ "],\"eth1\":[{\"timestamp\":1,\"tx\":7,\"rx\":3}]}}";
+    var rt: testing.State = .{ .allocator = gpa, .state_dir = tmp.dir };
+    defer testing.clear(&rt);
+    try testing.loadJson(&rt, history);
+    try testing.configure(&rt, .{
+        .nics = &.{ "eth\"0", "eth1" },
+        .data_preserve_day = 1_000_000,
+        .detect_interval = 3,
+        .save_interval = 11,
+    });
+
+    const saved = try tmp.dir.readFileAlloc(io, state_file, gpa, .limited(64 * 1024));
+    defer gpa.free(saved);
+    try std.testing.expect(saved.len > 16 * 1024);
+    var reloaded: testing.State = .{ .allocator = gpa };
+    defer testing.clear(&reloaded);
+    try testing.loadJson(&reloaded, saved);
+    try std.testing.expectEqual(@as(usize, 601), reloaded.interfaces.get("eth\"0").?.items.len);
+    try std.testing.expectEqual(@as(f64, 3), reloaded.config.detect_interval);
+    try std.testing.expectEqual(@as(f64, 11), reloaded.config.save_interval);
+    try std.testing.expectEqual(
+        netstatic.Totals{ .up = 12_027, .down = 6_013 },
+        testing.trafficBetween(&reloaded, 0, 0, "", ""),
+    );
+}
+
+test "proc sampling borrows unmonitored names and allocates only for new monitored entries" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "net", .default_dir);
+    var root: [4096]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root);
+    var failing = std.testing.FailingAllocator.init(gpa, .{});
+    var rt: testing.State = .{ .allocator = failing.allocator(), .state_dir = tmp.dir };
+    defer testing.clear(&rt);
+    defer testing.join(&rt);
+    try testing.start(&rt, .{
+        .host_proc = root[0..root_len],
+        .nics = &.{"eth1"},
+        .detect_interval = 3600,
+        .save_interval = 3600,
+    });
+
+    const ignored = "veth0: 15 0 0 0 0 0 0 0 20\nveth1: 30 0 0 0 0 0 0 0 40\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "net/dev", .data = ignored });
+    failing.fail_index = failing.alloc_index;
+    try testing.sampleProc(&rt);
+    try std.testing.expectEqual(@as(usize, 0), rt.last.count());
+
+    const baseline = ignored ++ "eth1: 50 0 0 0 0 0 0 0 60\n";
+    const large = ("header\n".* ** 2500) ++ baseline.*;
+    try tmp.dir.writeFile(io, .{ .sub_path = "net/dev", .data = &large });
+    failing.fail_index = std.math.maxInt(usize);
+    try testing.sampleProc(&rt);
+    try std.testing.expectEqual(@as(usize, 1), rt.last.count());
+
+    const next = ignored ++ "eth1: 70 0 0 0 0 0 0 0 90\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "net/dev", .data = next });
+    try testing.sampleProc(&rt);
+    failing.fail_index = failing.alloc_index;
+    try testing.sampleProc(&rt);
+    try std.testing.expectEqual(netstatic.Counters{ .rx = 70, .tx = 90 }, rt.last.get("eth1").?);
+    try std.testing.expectEqual(@as(usize, 1), rt.cache.count());
+    try std.testing.expectEqual(
+        netstatic.Totals{ .up = 30, .down = 20 },
+        testing.trafficBetween(&rt, 0, 0, "", ""),
+    );
 }
 
 fn testTimestamp(year: i32, month: i32, day: i32) !u64 {
