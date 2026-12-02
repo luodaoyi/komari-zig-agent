@@ -68,6 +68,45 @@ test "windows connection tables retry growth and keep independent last-good coun
     try std.testing.expectEqual(99, tcp.count(allocator, &tcp_reader));
 }
 
+test "windows connection table shrinks after eight consecutive low-usage reads" {
+    const net = @import("net");
+    const capacity = 128 * 1024;
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{
+        .fail_index = 1,
+        .resize_fail_index = 0,
+    });
+    const allocator = failing.allocator();
+    var table: net.WindowsConnectionTable = .{
+        .buffer = try allocator.alignedAlloc(u8, .of(u32), capacity),
+    };
+    defer allocator.free(table.buffer);
+    var reader: GrowingTableReader = .{ .growths = 0, .rows = 12 };
+
+    for (0..7) |_| try std.testing.expectEqual(12, table.count(allocator, &reader));
+    reader.failed = true;
+    try std.testing.expectEqual(12, table.count(allocator, &reader));
+    reader.failed = false;
+    try std.testing.expectEqual(0, table.low_usage_streak);
+
+    for (0..7) |_| {
+        try std.testing.expectEqual(12, table.count(allocator, &reader));
+        try std.testing.expectEqual(capacity, table.buffer.len);
+    }
+    try std.testing.expectEqual(12, table.count(allocator, &reader));
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expectEqual(capacity, table.buffer.len);
+    try std.testing.expectEqual(0, table.low_usage_streak);
+
+    failing.fail_index = std.math.maxInt(usize);
+    for (0..7) |_| {
+        try std.testing.expectEqual(12, table.count(allocator, &reader));
+        try std.testing.expectEqual(capacity, table.buffer.len);
+    }
+    try std.testing.expectEqual(12, table.count(allocator, &reader));
+    try std.testing.expectEqual(64 * 1024, table.buffer.len);
+    try std.testing.expectEqual(12, table.last_good);
+}
+
 const GrowingTableReader = struct {
     growths: usize,
     rows: u32,

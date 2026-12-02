@@ -11,12 +11,14 @@ pub const Stream = net.Stream;
 pub const WindowsConnectionTable = struct {
     buffer: []align(@alignOf(u32)) u8 = &.{},
     last_good: u32 = 0,
+    low_usage_streak: u8 = 0,
 
     /// The caller serializes access. The reader follows the GetExtended*Table size contract.
     pub fn count(self: *WindowsConnectionTable, allocator: std.mem.Allocator, table_reader: anytype) u64 {
         const insufficient_buffer = @intFromEnum(std.os.windows.Win32Error.INSUFFICIENT_BUFFER);
         const max_retries = 4;
         const headroom_bytes = 1024;
+        const min_shrink_bytes = 64 * 1024;
         for (0..max_retries + 1) |attempt| {
             var size: u32 = @intCast(self.buffer.len);
             switch (table_reader.read(self.buffer, &size)) {
@@ -24,14 +26,28 @@ pub const WindowsConnectionTable = struct {
                     if (size >= @sizeOf(u32) and size <= self.buffer.len) {
                         self.last_good = std.mem.readInt(u32, self.buffer[0..4], .little);
                     }
+                    if (self.buffer.len > min_shrink_bytes and size <= self.buffer.len / 4) {
+                        self.low_usage_streak += 1;
+                        if (self.low_usage_streak >= 8) {
+                            self.low_usage_streak = 0;
+                            const capacity = @max(size +| headroom_bytes, min_shrink_bytes);
+                            self.buffer = allocator.realloc(self.buffer, capacity) catch break;
+                        }
+                    } else {
+                        self.low_usage_streak = 0;
+                    }
                     break;
                 },
                 insufficient_buffer => {
+                    self.low_usage_streak = 0;
                     if (attempt == max_retries or size <= self.buffer.len) break;
                     self.buffer = allocator.realloc(self.buffer, size +| headroom_bytes) catch
                         break;
                 },
-                else => break,
+                else => {
+                    self.low_usage_streak = 0;
+                    break;
+                },
             }
         }
         return self.last_good;
@@ -347,6 +363,13 @@ fn clearNonblockingLinux(fd: std.posix.fd_t) !void {
 
 fn pollTimeoutMs(timeout_ms: u64) i32 {
     return std.math.cast(i32, timeout_ms) orelse std.math.maxInt(i32);
+}
+
+/// Waits on an unconnected TCP socket with no connect result to report.
+pub fn waitForConnectTimeoutForTest(timeout_ms: u64) !void {
+    const socket = try Winsock.open(initIp4(.{ 127, 0, 0, 1 }, 0));
+    defer _ = Winsock.closesocket(socket);
+    try Winsock.waitForConnect(socket, timeout_ms);
 }
 
 fn connectWithTimeoutWindows(addr: Address, timeout_ms: u64) !Stream {
