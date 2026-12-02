@@ -3,6 +3,7 @@ const config = @import("src/config.zig");
 const json_helpers = @import("test/json_test_helpers.zig");
 const local_http = @import("test/local_http.zig");
 const report_ws = @import("src/protocol/report_ws.zig");
+const report_v2 = @import("src/protocol/report_ws_v2.zig");
 
 const expectObject = json_helpers.expectObject;
 const expectObjectValue = json_helpers.expectObjectValue;
@@ -237,7 +238,10 @@ fn failAfterParsingV2Response(body: []const u8) !std.testing.FailingAllocator {
 fn expectV2Acks(expected: []const []const u8) !void {
     const allocator = std.testing.allocator;
     const snapshot = try report_ws.snapshotV2AckEventIDsForTest(allocator);
-    defer allocator.free(snapshot);
+    defer {
+        for (snapshot) |id| allocator.free(id);
+        allocator.free(snapshot);
+    }
     try std.testing.expectEqualDeep(expected, snapshot);
 }
 
@@ -283,4 +287,99 @@ test "v2 response acknowledges duplicate IDs once and ignores empty IDs" {
     ;
     try report_ws.processV2ResponseBodyForTest(std.testing.allocator, .{}, body);
     try expectV2Acks(&.{"same"});
+}
+
+test "v2 report and pull keep ACKs after HTTP 200 RPC and JSON errors" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { body: []const u8, err: anyerror }{
+        .{ .body = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32000}}", .err = error.InvalidV2Response },
+        .{ .body = "{\"jsonrpc\":", .err = error.UnexpectedEndOfInput },
+        .{ .body = "", .err = error.UnexpectedEndOfInput },
+    };
+    report_ws.resetV2ResponseTrackingForTest();
+    defer report_ws.resetV2ResponseTrackingForTest();
+    try report_ws.processV2ResponseBodyForTest(allocator, .{},
+        \\{"jsonrpc":"2.0","result":{"events":[{"id":"retry","method":"agent.message"}]}}
+    );
+    for ([_]bool{ false, true }) |pull| {
+        for (cases) |case| {
+            const response = try std.fmt.allocPrint(
+                allocator,
+                "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ case.body.len, case.body },
+            );
+            defer allocator.free(response);
+            var server = try local_http.Server.start(allocator, &.{response});
+            const endpoint = try server.url(allocator, "");
+            defer allocator.free(endpoint);
+            const cfg = config.Config{
+                .endpoint = endpoint,
+                .token = "tok",
+                .disable_compression = true,
+                .max_retries = 0,
+            };
+            const result = if (pull)
+                report_ws.postV2PullOnceForTest(allocator, cfg)
+            else
+                report_ws.postV2ReportPayloadForTest(allocator, cfg, "{}");
+            try server.join();
+            try std.testing.expectError(case.err, result);
+            try expectV2Acks(&.{"retry"});
+        }
+    }
+}
+
+test "v2 ACK append releases the copied ID if the queue allocation fails" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    const allocator = failing.allocator();
+    var ids: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (ids.items) |id| allocator.free(id);
+        ids.deinit(allocator);
+    }
+    try std.testing.expectError(error.OutOfMemory, report_v2.addV2AckEventIDForTest(allocator, &ids, "ack"));
+    try std.testing.expectEqual(0, ids.items.len);
+    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+}
+
+test "v2 ACK snapshots own their IDs and release partial copies on OOM" {
+    const allocator = std.testing.allocator;
+    report_ws.resetV2ResponseTrackingForTest();
+    defer report_ws.resetV2ResponseTrackingForTest();
+    try report_ws.processV2ResponseBodyForTest(allocator, .{},
+        \\{"jsonrpc":"2.0","result":{"events":[
+        \\{"id":"first","method":"agent.message"},{"id":"second","method":"agent.event"}]}}
+    );
+    try std.testing.checkAllAllocationFailures(allocator, checkAckSnapshot, .{});
+    const snapshot = try report_ws.snapshotV2AckEventIDsForTest(allocator);
+    defer {
+        for (snapshot) |id| allocator.free(id);
+        allocator.free(snapshot);
+    }
+    report_ws.resetV2ResponseTrackingForTest();
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "first", "second" }), snapshot);
+}
+
+fn checkAckSnapshot(allocator: std.mem.Allocator) !void {
+    const snapshot = try report_ws.snapshotV2AckEventIDsForTest(allocator);
+    defer {
+        for (snapshot) |id| allocator.free(id);
+        allocator.free(snapshot);
+    }
+    try std.testing.expectEqual(2, snapshot.len);
+}
+
+test "v2 ping drops a partially allocated task on OOM" {
+    report_ws.resetV2ResponseTrackingForTest();
+    defer report_ws.resetV2ResponseTrackingForTest();
+    const body =
+        \\{"jsonrpc":"2.0","result":{"events":[{"id":"retry","method":"agent.ping",
+        \\"params":{"ping_task_id":1,"ping_type":"tcp","ping_target":"localhost:80"}}]}}
+    ;
+    var failing = try failAfterParsingV2Response(body);
+    failing.fail_index += 1;
+    try report_ws.processV2ResponseBodyForTest(failing.allocator(), .{}, body);
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    try expectV2Acks(&.{});
 }

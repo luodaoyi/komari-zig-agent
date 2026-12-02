@@ -29,8 +29,14 @@ pub const EventResult = struct {
 };
 
 pub const ParsedResponse = struct {
+    parsed: std.json.Parsed(std.json.Value),
     result: ?std.json.Value = null,
     rpc_error: ?RpcError = null,
+
+    /// Releases the storage for the result and RPC error message.
+    pub fn deinit(self: ParsedResponse) void {
+        self.parsed.deinit();
+    }
 };
 
 pub const PullParams = struct {
@@ -147,14 +153,21 @@ pub fn allocPullRequest(allocator: std.mem.Allocator, id: []const u8, params: Pu
     return out.toOwnedSlice();
 }
 
+/// Parses an owned response. The caller must call deinit().
 pub fn parseResponse(allocator: std.mem.Allocator, body: []const u8) !ParsedResponse {
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        allocator,
+        body,
+        .{ .allocate = .alloc_always },
+    );
+    errdefer parsed.deinit();
     if (parsed.value != .object) return error.InvalidV2Response;
     const object = parsed.value.object;
     const jsonrpc = object.get("jsonrpc") orelse return error.InvalidV2Response;
     if (jsonrpc != .string or !std.mem.eql(u8, jsonrpc.string, Version)) return error.InvalidV2Response;
 
-    var result: ParsedResponse = .{};
+    var result: ParsedResponse = .{ .parsed = parsed };
     if (object.get("error")) |err_value| {
         if (err_value != .object) return error.InvalidV2Response;
         const err_obj = err_value.object;
@@ -186,18 +199,21 @@ pub fn parseEventResult(allocator: std.mem.Allocator, value: std.json.Value) !Ev
         for (events_value.array.items) |item| {
             if (item != .object) continue;
             const event_obj = item.object;
+            const id = try allocator.dupe(u8, stringField(event_obj, "id"));
+            errdefer allocator.free(id);
+            const method = try allocator.dupe(u8, stringField(event_obj, "method"));
+            errdefer allocator.free(method);
             try events_out.append(allocator, .{
-                .id = try allocator.dupe(u8, stringField(event_obj, "id")),
-                .method = try allocator.dupe(u8, stringField(event_obj, "method")),
+                .id = id,
+                .method = method,
                 .params = event_obj.get("params"),
             });
         }
     }
 
-    return .{
-        .status = if (object.get("status")) |status| if (status == .string) try allocator.dupe(u8, status.string) else try allocator.dupe(u8, "") else try allocator.dupe(u8, ""),
-        .events = try events_out.toOwnedSlice(allocator),
-    };
+    const status = try allocator.dupe(u8, stringField(object, "status"));
+    errdefer allocator.free(status);
+    return .{ .status = status, .events = try events_out.toOwnedSlice(allocator) };
 }
 
 pub fn deinitEventResult(allocator: std.mem.Allocator, result: EventResult) void {

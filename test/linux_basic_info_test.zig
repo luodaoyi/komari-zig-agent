@@ -167,3 +167,57 @@ test "cache freshness is ttl bounded and rejects clock rollback" {
     try std.testing.expect(!linux.cacheFresh(1100, 1000, 100));
     try std.testing.expect(!linux.cacheFresh(999, 1000, 100));
 }
+
+test "CPU totals count guest ticks only through user and nice" {
+    const sample = linux.parseCpuStat("cpu  100 20 30 40 5 6 7 8 90 19\n") orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(216, sample.total);
+    try std.testing.expectEqual(45, sample.idle);
+    const short = linux.parseCpuStat("cpu  1 2 3 4\n") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(10, short.total);
+    try std.testing.expectEqual(4, short.idle);
+}
+
+test "Linux monitoring disks use the shortest device mount and release allocations" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkMonitoringDisks, .{});
+}
+
+fn checkMonitoringDisks(allocator: std.mem.Allocator) !void {
+    const mounts =
+        \\pool/child /data/long zfs rw 0 0
+        \\pool/root /data zfs rw 0 0
+        \\/dev/sda1 / ext4 rw 0 0
+    ;
+    const names = try linux.monitoringDiskListFromMountsForTest(allocator, mounts);
+    defer {
+        for (names) |name| allocator.free(name);
+        allocator.free(names);
+    }
+    try std.testing.expectEqual(2, names.len);
+    for ([_][]const u8{ "/data (zfs)", "/ (ext4)" }) |expected| {
+        for (names) |name| {
+            if (std.mem.eql(u8, expected, name)) break;
+        } else return error.TestUnexpectedResult;
+    }
+}
+
+test "Linux first line can be freed for both multi-line and single-line files" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const directory_len = try tmp.dir.realPath(io, &directory);
+    const path = try std.fs.path.join(allocator, &.{ directory[0..directory_len], "input" });
+    defer allocator.free(path);
+    for ([_][]const u8{ "first\nsecond\n", "first", "first\n" }) |contents| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "input", .data = contents });
+        try std.testing.checkAllAllocationFailures(allocator, checkFirstLine, .{path});
+    }
+}
+
+fn checkFirstLine(allocator: std.mem.Allocator, path: []const u8) !void {
+    const line = try linux.readFirstLineForTest(allocator, path);
+    defer allocator.free(line);
+    try std.testing.expectEqualStrings("first", line);
+}
