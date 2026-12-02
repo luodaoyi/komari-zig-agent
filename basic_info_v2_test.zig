@@ -535,3 +535,72 @@ test "macOS monitoring disk list releases native mount fields" {
     }
     try std.testing.expect(names.len != 0);
 }
+
+test "BSD native sysctl, load averages and uptime" {
+    const os = @import("builtin").os.tag;
+    if (os != .macos and os != .freebsd) return error.SkipZigTest;
+    const bsd = @import("src/platform/bsd_common.zig");
+    const allocator = std.testing.allocator;
+
+    try std.testing.expect(try bsd.sysctlIntNative("hw.ncpu") > 0);
+    const memory_key = if (os == .macos) "hw.memsize" else "hw.physmem";
+    try std.testing.expect(try bsd.sysctlIntNative(memory_key) > 0);
+    try std.testing.expectError(error.SysctlFailed, bsd.sysctlIntNative("kern.komari_missing"));
+    const kernel = try bsd.sysctlStringNative(allocator, "kern.ostype");
+    defer allocator.free(kernel);
+    try std.testing.expectEqualStrings(if (os == .macos) "Darwin" else "FreeBSD", kernel);
+
+    const load = try bsd.loadInfoNative();
+    for ([_]f64{ load.load1, load.load5, load.load15 }) |average| {
+        try std.testing.expect(std.math.isFinite(average) and average >= 0);
+    }
+    try std.testing.expect(try bsd.uptimeNative() > 0);
+}
+
+test "macOS Mach and routing sysctl collectors" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const darwin = @import("src/platform/darwin.zig");
+
+    const memory = try darwin.memInfo();
+    try std.testing.expect(memory.total > 0);
+    try std.testing.expect(memory.used <= memory.total);
+    _ = try darwin.cpuUsage();
+    const usage = try darwin.cpuUsage();
+    try std.testing.expect(usage >= 0.001 and usage <= 100);
+
+    const totals = try darwin.networkTotalsNative(std.testing.allocator, .{ .include_nics = "lo0" });
+    try std.testing.expectEqual(@as(u64, 0), totals.totalDown);
+    try std.testing.expectEqual(@as(u64, 0), totals.totalUp);
+    const snapshot = try darwin.snapshot(.{});
+    try std.testing.expect(snapshot.process > 0);
+}
+
+test "BSD cache freshness expires at 5 and 30 seconds of monotonic time" {
+    const bsd = @import("src/platform/bsd_common.zig");
+    const collected_ms = 1_000;
+    for ([_]u64{ 5_000, 30_000 }) |ttl_ms| {
+        const expires_ms = collected_ms + @as(i64, @intCast(ttl_ms));
+        try std.testing.expect(bsd.cacheFresh(collected_ms, collected_ms, ttl_ms));
+        try std.testing.expect(bsd.cacheFresh(expires_ms - 1, collected_ms, ttl_ms));
+        try std.testing.expect(!bsd.cacheFresh(expires_ms, collected_ms, ttl_ms));
+        try std.testing.expect(!bsd.cacheFresh(collected_ms - 1, collected_ms, ttl_ms));
+    }
+}
+
+test "BSD timed cache reuses a value and refreshes after expiry" {
+    const bsd = @import("src/platform/bsd_common.zig");
+    const compat = @import("compat");
+    const collect = struct {
+        fn run(_: std.mem.Allocator) !u64 {
+            return 42;
+        }
+    }.run;
+
+    const allocator = std.testing.allocator;
+    var cache: bsd.TimedCache(u64, 5_000) = .{};
+    try std.testing.expectEqual(@as(u64, 42), try cache.get(allocator, collect));
+    cache.entry = .{ .value = 7, .collected_ms = compat.monotonicMilliTimestamp() };
+    try std.testing.expectEqual(@as(u64, 7), try cache.get(allocator, collect));
+    cache.entry.?.collected_ms -= 5_000;
+    try std.testing.expectEqual(@as(u64, 42), try cache.get(allocator, collect));
+}

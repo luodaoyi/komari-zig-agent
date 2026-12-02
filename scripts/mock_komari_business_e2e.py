@@ -906,6 +906,83 @@ def run_self_update_e2e(args):
             server.server_close()
 
 
+def run_sigterm_e2e(args):
+    agent = str(Path(args.agent).resolve())
+    for month_rotate in (0, 1):
+        for stage in ("update", "basic-info"):
+            check_startup_sigterm(agent, month_rotate, stage)
+    print("mock komari startup SIGTERM e2e ok")
+    return 0
+
+
+def check_startup_sigterm(agent, month_rotate, stage):
+    request_seen = threading.Event()
+    release = threading.Event()
+    label = f"{stage}, month-rotate={month_rotate}"
+
+    class BlockingHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if stage == "update" and self.path == "/release/latest":
+                request_seen.set()
+                release.wait()
+
+        def do_POST(self):
+            if stage == "basic-info" and urlparse(self.path).path == "/api/clients/uploadBasicInfo":
+                self.rfile.read(int(self.headers["Content-Length"]))
+                request_seen.set()
+                release.wait()
+
+    with (
+        tempfile.TemporaryDirectory(prefix="komari-sigterm-e2e-") as cwd,
+        ThreadingHTTPServer(("127.0.0.1", 0), BlockingHandler) as server,
+    ):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        endpoint = f"http://127.0.0.1:{server.server_port}"
+        env = os.environ.copy()
+        env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1"
+        env["KOMARI_RELEASE_API_URL"] = endpoint + "/release/latest"
+        # Exercise socket cancellation independently of the HTTP retry delay.
+        cmd = [
+            agent, "--endpoint", endpoint, "--token", TOKEN, "--protocol-version", "1",
+            "--month-rotate", str(month_rotate), "--max-retries", "0",
+            "--custom-ipv4", "203.0.113.10", "--custom-ipv6", "2001:db8::10",
+        ]
+        if stage == "basic-info":
+            cmd.append("--disable-auto-update")
+        try:
+            with subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True) as proc:
+                try:
+                    if not request_seen.wait(timeout=10):
+                        raise AssertionError(f"{label}: agent did not reach the blocking request")
+                    state_path = Path(cwd) / "net_static.json"
+                    if month_rotate:
+                        # The startup save has completed. The shutdown save must recreate it.
+                        state_path.unlink()
+                    started = time.monotonic()
+                    proc.terminate()
+                    try:
+                        output, _ = proc.communicate(timeout=2)
+                    except subprocess.TimeoutExpired as exc:
+                        raise AssertionError(f"{label}: agent did not exit within 2s of SIGTERM") from exc
+                    elapsed = time.monotonic() - started
+                    if proc.returncode != 0 or elapsed >= 2:
+                        raise AssertionError(f"{label}: exit {proc.returncode} after {elapsed:.3f}s\n{output}")
+                    failures = ("Auto update check failed", "Basic info upload failed", "ShutdownRequested", "ReadFailed")
+                    if any(message in output for message in failures):
+                        raise AssertionError(f"{label}: unexpected shutdown output\n{output}")
+                    if month_rotate:
+                        state = json.loads(state_path.read_text(encoding="utf-8"))
+                        if not isinstance(state.get("interfaces"), dict):
+                            raise AssertionError(f"{label}: invalid netstatic state")
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+        finally:
+            release.set()
+            server.shutdown()
+
+
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="mode", required=True)
@@ -930,11 +1007,15 @@ def main():
     update.add_argument("--old-agent", required=True)
     update.add_argument("--new-agent", required=True)
     update.add_argument("--protocol-version", type=int, default=1)
+    sigterm = sub.add_parser("sigterm")
+    sigterm.add_argument("agent")
     args = parser.parse_args()
     if args.mode == "panel":
         return run_panel_e2e(args)
     if args.mode == "self-update":
         return run_self_update_e2e(args)
+    if args.mode == "sigterm":
+        return run_sigterm_e2e(args)
     return 2
 
 

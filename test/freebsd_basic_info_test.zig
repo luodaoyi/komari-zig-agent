@@ -127,3 +127,35 @@ test "FreeBSD monitoring disk list releases native mount fields" {
     }
     try std.testing.expect(names.len != 0);
 }
+
+test "FreeBSD native process and interface collectors return filtered data" {
+    if (@import("builtin").os.tag != .freebsd) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+
+    try std.testing.expect(try freebsd.processCountNative(allocator) > 0);
+    const names = try freebsd.interfaceList(allocator, "lo0", "");
+    defer {
+        for (names) |name| allocator.free(name);
+        allocator.free(names);
+    }
+    try std.testing.expectEqual(@as(usize, 0), names.len);
+    const local = try freebsd.localIpFromInterfaces(allocator, "lo0", "");
+    defer allocator.free(local.ipv4);
+    defer allocator.free(local.ipv6);
+    try std.testing.expectEqualStrings("", local.ipv4);
+    try std.testing.expectEqualStrings("", local.ipv6);
+}
+
+test "FreeBSD snapshot samples memory, uptime, processes and CPU" {
+    if (@import("builtin").os.tag != .freebsd) return error.SkipZigTest;
+
+    const first = try freebsd.snapshot(.{});
+    try std.testing.expect(first.ram.total > 0);
+    try std.testing.expect(first.ram.used <= first.ram.total);
+    try std.testing.expect(first.uptime > 0);
+    try std.testing.expect(first.process > 0);
+
+    const second = try freebsd.snapshot(.{});
+    try std.testing.expect(second.process > 0);
+    try std.testing.expect(second.cpu.usage >= 0.001 and second.cpu.usage <= 100);
+}

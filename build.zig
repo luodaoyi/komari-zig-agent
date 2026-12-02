@@ -93,6 +93,7 @@ pub fn build(b: *std.Build) void {
         "test/basic_info_flow_test.zig",
         "test/linux_basic_info_test.zig",
         "test/freebsd_basic_info_test.zig",
+        "test/darwin_basic_info_test.zig",
         "src/platform/gpu.zig",
         "test/windows_provider_test.zig",
         "test/disk_filter_test.zig",
@@ -288,6 +289,15 @@ fn addTest(
     platform_freebsd.addImport("debug", debug_module);
     platform_freebsd.addImport("report_netstatic", report_netstatic);
     tests.root_module.addImport("platform_freebsd", platform_freebsd);
+    const platform_darwin = b.createModule(.{
+        .root_source_file = b.path("src/platform/darwin.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    addCompatImports(platform_darwin, compat_module, net_module);
+    platform_darwin.addImport("debug", debug_module);
+    platform_darwin.addImport("report_netstatic", report_netstatic);
+    tests.root_module.addImport("platform_darwin", platform_darwin);
     const protocol_task = b.createModule(.{
         .root_source_file = b.path("src/protocol/task.zig"),
         .target = target,
@@ -451,7 +461,8 @@ fn createZigptyModule(
 }
 
 fn isCoverageTest(test_path: []const u8) bool {
-    return std.mem.eql(u8, test_path, "test/coverage_test.zig");
+    return std.mem.eql(u8, test_path, "test/coverage_test.zig") or
+        std.mem.eql(u8, test_path, "test/darwin_basic_info_test.zig");
 }
 
 fn coverageOutputPath(b: *std.Build, coverage_dir: []const u8, test_path: []const u8) []const u8 {

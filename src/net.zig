@@ -7,6 +7,21 @@ pub const net = std.Io.net;
 pub const Address = net.IpAddress;
 pub const Stream = net.Stream;
 
+var shutdown_read_fd: ?std.posix.fd_t = null;
+var isShutdownRequested: ?*const fn () bool = null;
+
+/// Supplies the process-wide wakeup before starting network workers.
+pub fn setShutdownWakeup(read_fd: ?std.posix.fd_t, requested: ?*const fn () bool) void {
+    shutdown_read_fd = read_fd;
+    isShutdownRequested = requested;
+}
+
+fn checkShutdown() error{ShutdownRequested}!void {
+    if (isShutdownRequested) |requested| {
+        if (requested()) return error.ShutdownRequested;
+    }
+}
+
 /// Reuses one buffer and preserves the last successful count for one Windows connection table.
 pub const WindowsConnectionTable = struct {
     buffer: []align(@alignOf(u32)) u8 = &.{},
@@ -137,11 +152,12 @@ pub fn connect(addr: Address) !Stream {
 }
 
 pub fn connectWithTimeout(addr: Address, timeout_ms: u64) !Stream {
+    try checkShutdown();
     if (timeout_ms == 0) return connect(addr);
     const stream = switch (builtin.os.tag) {
         .linux => try connectWithTimeoutLinux(addr, timeout_ms),
         .windows => try connectWithTimeoutWindows(addr, timeout_ms),
-        else => try connect(addr),
+        else => try connectWithTimeoutPosix(addr, timeout_ms),
     };
     errdefer close(stream);
     try setStreamTimeouts(stream, timeout_ms);
@@ -158,6 +174,32 @@ pub fn close(stream: Stream) void {
 
 pub fn reader(stream: Stream, buffer: []u8) Stream.Reader {
     return stream.reader(if (builtin.os.tag == .windows) Winsock.io else std.Options.debug_io, buffer);
+}
+
+const shutdown_reader_vtable: std.Io.VTable = blk: {
+    var vtable = std.Io.failing.vtable.*;
+    vtable.netRead = readOrShutdown;
+    break :blk vtable;
+};
+
+/// Uses the configured receive timeout while waiting on the socket and wakeup.
+pub fn readerWithTimeout(stream: Stream, buffer: []u8, timeout_ms: *u64) Stream.Reader {
+    if (builtin.os.tag == .windows or timeout_ms.* == 0) return reader(stream, buffer);
+    return stream.reader(.{ .userdata = timeout_ms, .vtable = &shutdown_reader_vtable }, buffer);
+}
+
+fn readOrShutdown(
+    userdata: ?*anyopaque,
+    fd: net.Socket.Handle,
+    data: [][]u8,
+) Stream.Reader.Error!usize {
+    const timeout_ms: *const u64 = @ptrCast(@alignCast(userdata.?));
+    waitSocketReadyOrShutdown(fd, std.posix.POLL.IN, timeout_ms.*) catch |err| switch (err) {
+        error.ShutdownRequested => return error.Canceled,
+        else => |read_err| return read_err,
+    };
+    const io = std.Options.debug_io;
+    return io.vtable.netRead(io.userdata, fd, data);
 }
 
 pub fn writer(stream: Stream, buffer: []u8) Stream.Writer {
@@ -218,12 +260,34 @@ fn connectWithTimeoutLinux(addr: Address, timeout_ms: u64) !Stream {
     const sa = sockAddr(addr);
     switch (std.os.linux.errno(std.os.linux.connect(fd, sa.ptr(), sa.len))) {
         .SUCCESS => {},
-        .INPROGRESS, .ALREADY, .AGAIN => try waitForConnectLinux(fd, timeout_ms),
+        .INPROGRESS, .ALREADY, .AGAIN => try waitForConnectPosix(fd, timeout_ms),
         else => |err| return std.posix.unexpectedErrno(err),
     }
 
     try clearNonblockingLinux(fd);
     return .{ .socket = .{ .handle = fd, .address = addr } };
+}
+
+fn connectWithTimeoutPosix(addr: Address, timeout_ms: u64) !Stream {
+    const fd = std.c.socket(@intCast(family(addr)), std.posix.SOCK.STREAM, std.posix.IPPROTO.TCP);
+    if (fd < 0) return std.posix.unexpectedErrno(std.posix.errno(fd));
+    errdefer _ = std.c.close(fd);
+
+    try checkFcntl(std.c.fcntl(fd, std.posix.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC)));
+    const nonblocking: c_int = @bitCast(std.posix.O{ .NONBLOCK = true });
+    try checkFcntl(std.c.fcntl(fd, std.posix.F.SETFL, nonblocking));
+    const sa = sockAddr(addr);
+    switch (std.posix.errno(std.c.connect(fd, sa.ptr(), sa.len))) {
+        .SUCCESS => {},
+        .INPROGRESS, .ALREADY, .AGAIN => try waitForConnectPosix(fd, timeout_ms),
+        else => |err| return connectErrno(err),
+    }
+    try checkFcntl(std.c.fcntl(fd, std.posix.F.SETFL, @as(c_int, 0)));
+    return .{ .socket = .{ .handle = fd, .address = addr } };
+}
+
+fn checkFcntl(result: c_int) !void {
+    if (result < 0) return std.posix.unexpectedErrno(std.posix.errno(result));
 }
 
 fn setStreamTimeouts(stream: Stream, timeout_ms: u64) !void {
@@ -312,37 +376,48 @@ fn socketLinux(domain: u32, socket_type: u32, protocol: u32) !std.posix.fd_t {
     };
 }
 
-fn waitForConnectLinux(fd: std.posix.fd_t, timeout_ms: u64) !void {
-    var fds = [_]std.posix.pollfd{.{
-        .fd = fd,
-        .events = std.posix.POLL.OUT,
-        .revents = 0,
-    }};
+/// Waits for socket readiness, giving shutdown priority if both fds are ready.
+pub fn waitSocketReadyOrShutdown(fd: std.posix.fd_t, events: i16, timeout_ms: u64) !void {
+    var fds = [_]std.posix.pollfd{
+        .{ .fd = fd, .events = events, .revents = 0 },
+        .{ .fd = shutdown_read_fd orelse -1, .events = std.posix.POLL.IN, .revents = 0 },
+    };
     const ready = try std.posix.poll(&fds, pollTimeoutMs(timeout_ms));
     if (ready == 0) return error.Timeout;
+    if (fds[1].revents & std.posix.POLL.IN != 0) return error.ShutdownRequested;
+}
 
+fn waitForConnectPosix(fd: std.posix.fd_t, timeout_ms: u64) !void {
+    try waitSocketReadyOrShutdown(fd, std.posix.POLL.OUT, timeout_ms);
     var err_code: c_int = 0;
     var err_len: std.posix.socklen_t = @sizeOf(c_int);
-    const rc = std.os.linux.getsockopt(
-        fd,
-        std.posix.SOL.SOCKET,
-        std.posix.SO.ERROR,
-        std.mem.asBytes(&err_code).ptr,
-        &err_len,
-    );
-    switch (std.os.linux.errno(rc)) {
+    const socket_errno = if (builtin.os.tag == .linux)
+        std.os.linux.errno(std.os.linux.getsockopt(
+            fd,
+            std.posix.SOL.SOCKET,
+            std.posix.SO.ERROR,
+            std.mem.asBytes(&err_code).ptr,
+            &err_len,
+        ))
+    else
+        std.posix.errno(std.c.getsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.ERROR, &err_code, &err_len));
+    switch (socket_errno) {
         .SUCCESS => {},
         else => |err| return std.posix.unexpectedErrno(err),
     }
     if (err_code == 0) return;
-    return switch (@as(std.posix.E, @enumFromInt(err_code))) {
+    return connectErrno(@enumFromInt(err_code));
+}
+
+fn connectErrno(err: std.posix.E) anyerror {
+    return switch (err) {
         .CONNREFUSED => error.ConnectionRefused,
         .HOSTUNREACH => error.HostUnreachable,
         .NETUNREACH => error.NetworkUnreachable,
         .NETDOWN => error.NetworkDown,
         .TIMEDOUT => error.Timeout,
         .ACCES, .PERM => error.AccessDenied,
-        else => |err| std.posix.unexpectedErrno(err),
+        else => std.posix.unexpectedErrno(err),
     };
 }
 
@@ -373,6 +448,7 @@ pub fn waitForConnectTimeoutForTest(timeout_ms: u64) !void {
 }
 
 fn connectWithTimeoutWindows(addr: Address, timeout_ms: u64) !Stream {
+    try checkShutdown();
     const socket = try Winsock.open(addr);
     errdefer _ = Winsock.closesocket(socket);
 

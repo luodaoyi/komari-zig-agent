@@ -221,3 +221,67 @@ fn checkFirstLine(allocator: std.mem.Allocator, path: []const u8) !void {
     defer allocator.free(line);
     try std.testing.expectEqualStrings("first", line);
 }
+
+test "combined meminfo collection matches the separate RAM and swap parsers" {
+    const contents =
+        \\MemTotal: 1000 kB
+        \\MemFree: 100 kB
+        \\Buffers: 50 kB
+        \\Cached: 150 kB
+        \\Shmem: 30 kB
+        \\SReclaimable: 70 kB
+        \\SwapTotal: 200 kB
+        \\SwapFree: 80 kB
+        \\SwapCached: 20 kB
+    ;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const directory_len = try tmp.dir.realPath(io, &directory);
+    try tmp.dir.writeFile(io, .{ .sub_path = "meminfo", .data = contents });
+
+    for ([_]linux.MemMode{ .{}, .{ .include_cache = true }, .{ .report_raw_used = true } }) |mode| {
+        const combined = try linux.memAndSwapInfoWithOptionsForTest(.{
+            .host_proc = directory[0..directory_len],
+            .memory_include_cache = mode.include_cache,
+            .memory_report_raw_used = mode.report_raw_used,
+        });
+        try std.testing.expectEqual(linux.parseMemInfo(contents, mode), combined.ram);
+        try std.testing.expectEqual(linux.parseSwapInfo(contents), combined.swap);
+    }
+}
+
+test "GPU report cache uses separate positive and negative TTLs" {
+    const allocator = std.testing.allocator;
+    const json = "{\"models\":[\"test GPU\"]}";
+    const positive: linux.CachedGpuReportForTest = .{ .value = json, .timestamp_ms = 1000 };
+    const negative: linux.CachedGpuReportForTest = .{ .value = "", .timestamp_ms = 1000 };
+
+    const hit = (try positive.get(allocator, 5999)) orelse return error.TestUnexpectedResult;
+    defer allocator.free(hit);
+    try std.testing.expectEqualStrings(json, hit);
+    try std.testing.expect(hit.ptr != json.ptr);
+    try std.testing.expectEqual(null, try positive.get(allocator, 6000));
+
+    const empty = (try negative.get(allocator, 60_999)) orelse return error.TestUnexpectedResult;
+    defer allocator.free(empty);
+    try std.testing.expectEqualStrings("", empty);
+    try std.testing.expectEqual(null, try negative.get(allocator, 61_000));
+}
+
+test "GPU cache allocation failure preserves the cached report" {
+    const allocator = std.testing.allocator;
+    const positive: linux.CachedGpuReportForTest = .{ .value = "{}", .timestamp_ms = 1000 };
+    const negative: linux.CachedGpuReportForTest = .{ .value = "", .timestamp_ms = 1000 };
+
+    try std.testing.expectError(error.OutOfMemory, positive.get(std.testing.failing_allocator, 1001));
+    const hit = (try positive.get(allocator, 1001)) orelse return error.TestUnexpectedResult;
+    defer allocator.free(hit);
+    try std.testing.expectEqualStrings("{}", hit);
+
+    const empty = (try negative.get(std.testing.failing_allocator, 1001)) orelse
+        return error.TestUnexpectedResult;
+    std.testing.failing_allocator.free(empty);
+    try std.testing.expectEqualStrings("", empty);
+}

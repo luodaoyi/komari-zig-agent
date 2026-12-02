@@ -64,12 +64,34 @@ pub fn measureDiagnostic(allocator: std.mem.Allocator, ping_type: []const u8, ta
 
 fn measureWithIcmpMode(allocator: std.mem.Allocator, ping_type: []const u8, target: []const u8, custom_dns: []const u8, icmp_mode: IcmpMode) i64 {
     const kind = normalizePingType(ping_type) orelse return -1;
-    const attempts = 3;
-    var samples = [_]i64{ -1, -1, -1 };
+    const http_target = if (kind == .http)
+        parseHttpPingTarget(allocator, target) catch return -1
+    else
+        null;
+    defer if (http_target) |parsed| parsed.deinit(allocator);
 
-    var attempt: usize = 0;
-    while (attempt < attempts) : (attempt += 1) {
-        samples[attempt] = measureOnce(allocator, kind, target, custom_dns, icmp_mode);
+    const host, const port = switch (kind) {
+        .tcp => blk: {
+            const parsed = parseTcpTarget(target) catch return -1;
+            break :blk .{ parsed.host, std.fmt.parseInt(u16, parsed.port, 10) catch return -1 };
+        },
+        .http => .{ http_target.?.host, http_target.?.port },
+        .icmp => .{ parseHostOnly(target), @as(u16, 0) },
+    };
+    const addrs = dns.resolveHost(allocator, host, port, custom_dns) catch return -1;
+    defer allocator.free(addrs);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var samples = [_]i64{ -1, -1, -1 };
+    for (&samples) |*sample| {
+        sample.* = (switch (kind) {
+            .tcp => tcpPing(addrs),
+            .http => httpPing(arena.allocator(), addrs, http_target.?),
+            .icmp => icmpPing(addrs, icmp_mode),
+        }) catch -1;
+        // Reset still clears the arena when retaining capacity fails.
+        _ = arena.reset(.{ .retain_with_limit = 16 * 1024 });
     }
 
     return selectLatencyFromSamples(kind, &samples);
@@ -106,14 +128,6 @@ fn selectLatencyFromSamples(kind: PingKind, samples: []const i64) i64 {
 pub fn selectLatencyFromSamplesForTest(ping_type: []const u8, samples: []const i64) i64 {
     const kind = normalizePingType(ping_type) orelse return -1;
     return selectLatencyFromSamples(kind, samples);
-}
-
-fn measureOnce(allocator: std.mem.Allocator, kind: PingKind, target: []const u8, custom_dns: []const u8, icmp_mode: IcmpMode) i64 {
-    return switch (kind) {
-        .tcp => tcpPing(allocator, target, custom_dns) catch -1,
-        .http => httpPing(allocator, target, custom_dns) catch -1,
-        .icmp => icmpPing(allocator, target, custom_dns, icmp_mode) catch -1,
-    };
 }
 
 fn parseIcmpMode(value: []const u8) ?IcmpMode {
@@ -183,42 +197,163 @@ pub fn icmpProbeIdentityForTest(nonce: u64) IcmpProbeIdentity {
     return icmpProbeIdentityFromNonce(nonce);
 }
 
-fn icmpPing(allocator: std.mem.Allocator, target: []const u8, custom_dns: []const u8, icmp_mode: IcmpMode) !i64 {
-    const addrs = try dns.resolveHost(allocator, parseHostOnly(target), 0, custom_dns);
-    defer allocator.free(addrs);
+fn icmpPing(addrs: []const net.Address, icmp_mode: IcmpMode) !i64 {
     for (addrs) |addr| {
-        if (!net.isIpv4(addr) and !net.isIpv6(addr)) continue;
         if (builtin.os.tag == .windows) {
-            return icmpPingWindows(allocator, addr) catch continue;
+            return icmpPingWindows(addr) catch continue;
         }
-        return icmpPingAddress(addr, icmp_mode) catch |err| switch (err) {
-            error.AccessDenied => continue,
-            else => continue,
-        };
+        return icmpPingAddress(addr, icmp_mode) catch continue;
     }
     return -1;
 }
 
-fn icmpPingWindows(allocator: std.mem.Allocator, addr: net.Address) !i64 {
-    const work_allocator = std.heap.page_allocator;
-    const target = try formatIcmpTarget(allocator, addr);
-    defer allocator.free(target);
-    if (!isSafeIpLiteral(target)) return error.InvalidTarget;
+const windows = std.os.windows;
 
-    const script = try std.fmt.allocPrint(
-        work_allocator,
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $reply = Test-Connection -ComputerName '{s}' -Count 1 -ErrorAction Stop | Select-Object -First 1 -ExpandProperty ResponseTime; if ($null -eq $reply) {{ exit 1 }}; [Console]::Out.WriteLine([int64]$reply)",
-        .{target},
-    );
-    defer work_allocator.free(script);
+const IpOptionInformation = extern struct {
+    ttl: u8,
+    tos: u8,
+    flags: u8,
+    options_size: u8,
+    options_data: ?[*]u8,
+};
 
-    const result = try compat.runOutputWindows(work_allocator, &.{ "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script }, 64 * 1024);
-    defer work_allocator.free(result.stdout);
+const ICMP_ECHO_REPLY = extern struct {
+    address: u32,
+    status: u32,
+    round_trip_time: u32,
+    data_size: u16,
+    reserved: u16,
+    data: ?*anyopaque,
+    options: IpOptionInformation,
+};
 
-    if (result.term != .exited or result.term.exited != 0) return error.Timeout;
-    const trimmed = std.mem.trim(u8, result.stdout, " \t\r\n");
-    if (trimmed.len == 0) return error.Timeout;
-    return std.fmt.parseInt(i64, trimmed, 10);
+const IPV6_ADDRESS_EX = extern struct {
+    port: u16 align(1),
+    flowinfo: u32 align(1),
+    address: [16]u8,
+    scope_id: u32 align(1),
+};
+
+const ICMPV6_ECHO_REPLY = extern struct {
+    address: IPV6_ADDRESS_EX,
+    // IPExport.h packs the address to 26 bytes and aligns Status to 4 bytes.
+    padding: [2]u8,
+    status: u32 align(1),
+    round_trip_time: u32 align(1),
+};
+
+const IoStatusBlock = extern struct {
+    status_or_pointer: usize,
+    information: usize,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(IPV6_ADDRESS_EX) == 26);
+    std.debug.assert(@offsetOf(ICMPV6_ECHO_REPLY, "status") == 28);
+    std.debug.assert(@sizeOf(ICMPV6_ECHO_REPLY) == 36);
+}
+
+extern "iphlpapi" fn IcmpCreateFile() callconv(.winapi) windows.HANDLE;
+extern "iphlpapi" fn Icmp6CreateFile() callconv(.winapi) windows.HANDLE;
+extern "iphlpapi" fn IcmpCloseHandle(handle: windows.HANDLE) callconv(.winapi) windows.BOOL;
+extern "iphlpapi" fn IcmpSendEcho(
+    handle: windows.HANDLE,
+    destination: u32,
+    request: [*]const u8,
+    request_size: u16,
+    options: ?*const IpOptionInformation,
+    reply: [*]u8,
+    reply_size: u32,
+    timeout_ms: u32,
+) callconv(.winapi) u32;
+extern "iphlpapi" fn Icmp6SendEcho2(
+    handle: windows.HANDLE,
+    event: ?windows.HANDLE,
+    apc_routine: ?*const anyopaque,
+    apc_context: ?*anyopaque,
+    source: *const std.posix.sockaddr.in6,
+    destination: *const std.posix.sockaddr.in6,
+    request: [*]const u8,
+    request_size: u16,
+    options: ?*const IpOptionInformation,
+    reply: [*]u8,
+    reply_size: u32,
+    timeout_ms: u32,
+) callconv(.winapi) u32;
+
+pub const parseWindowsIcmp4ReplyForTest = parseWindowsIcmp4Reply;
+pub const parseWindowsIcmp6ReplyForTest = parseWindowsIcmp6Reply;
+pub const windowsIcmp6ReplyBufferSizeForTest = windowsIcmp6ReplyBufferSize;
+
+fn parseWindowsIcmp4Reply(count: u32, reply: []const u8) !i64 {
+    if (count == 0 or reply.len < @sizeOf(ICMP_ECHO_REPLY)) return error.IcmpEchoFailed;
+    const header: *align(1) const ICMP_ECHO_REPLY = @ptrCast(reply.ptr);
+    if (header.status != 0) return error.IcmpEchoFailed;
+    return @as(i64, header.round_trip_time);
+}
+
+fn parseWindowsIcmp6Reply(count: u32, reply: []const u8) !i64 {
+    if (count == 0 or reply.len < @sizeOf(ICMPV6_ECHO_REPLY)) return error.IcmpEchoFailed;
+    const header: *align(1) const ICMPV6_ECHO_REPLY = @ptrCast(reply.ptr);
+    if (header.status != 0) return error.IcmpEchoFailed;
+    return @as(i64, header.round_trip_time);
+}
+
+fn windowsIcmp6ReplyBufferSize(request_len: usize) usize {
+    return @sizeOf(ICMPV6_ECHO_REPLY) + request_len + 8 + @sizeOf(IoStatusBlock);
+}
+
+fn icmpPingWindows(addr: net.Address) !i64 {
+    const handle = if (net.isIpv6(addr)) Icmp6CreateFile() else IcmpCreateFile();
+    if (handle == windows.INVALID_HANDLE_VALUE) return error.IcmpOpenFailed;
+    defer {
+        if (IcmpCloseHandle(handle) == .FALSE) std.log.warn("IcmpCloseHandle failed", .{});
+    }
+
+    const request = nextIcmpProbeIdentity().payload;
+    const timeout_ms = 3000;
+    switch (addr) {
+        .ip4 => |ip| {
+            var reply: [@sizeOf(ICMP_ECHO_REPLY) + request.len + 8]u8 align(@alignOf(ICMP_ECHO_REPLY)) = undefined;
+            const count = IcmpSendEcho(
+                handle,
+                @bitCast(ip.bytes),
+                &request,
+                request.len,
+                null,
+                &reply,
+                reply.len,
+                timeout_ms,
+            );
+            return parseWindowsIcmp4Reply(count, &reply);
+        },
+        .ip6 => {
+            const source: std.posix.sockaddr.in6 = .{
+                .port = 0,
+                .flowinfo = 0,
+                .addr = .{0} ** 16,
+                .scope_id = 0,
+            };
+            const socket_address = net.sockAddr(addr);
+            const destination: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(socket_address.ptr()));
+            var reply: [windowsIcmp6ReplyBufferSize(request.len)]u8 align(@alignOf(usize)) = undefined;
+            const count = Icmp6SendEcho2(
+                handle,
+                null,
+                null,
+                null,
+                &source,
+                destination,
+                &request,
+                request.len,
+                null,
+                &reply,
+                reply.len,
+                timeout_ms,
+            );
+            return parseWindowsIcmp6Reply(count, &reply);
+        },
+    }
 }
 
 fn icmpPingAddress(addr: net.Address, icmp_mode: IcmpMode) !i64 {
@@ -239,17 +374,18 @@ fn icmpPingAddress(addr: net.Address, icmp_mode: IcmpMode) !i64 {
     const csum = icmpChecksum(&packet);
     std.mem.writeInt(u16, packet[2..4], csum, .big);
 
-    const start = compat.milliTimestamp();
+    const start = compat.monotonicMilliTimestamp();
     const sa = net.sockAddr(addr);
     _ = try compat.sendTo(sock, &packet, sa.ptr(), sa.len);
     var fds = [_]std.posix.pollfd{.{ .fd = sock, .events = std.posix.POLL.IN, .revents = 0 }};
-    while (compat.milliTimestamp() - start < 3000) {
-        const left: i32 = @intCast(@max(1, 3000 - (compat.milliTimestamp() - start)));
+    while (compat.monotonicMilliTimestamp() - start < 3000) {
+        const left: i32 = @intCast(@max(1, 3000 - (compat.monotonicMilliTimestamp() - start)));
         const ready = try std.posix.poll(&fds, left);
         if (ready == 0) return error.Timeout;
         var buf: [1500]u8 = undefined;
         const n = try compat.recvFrom(sock, &buf);
-        if (isEchoReply(buf[0..n], probe.ident, probe.seq, payload, privileged)) return compat.milliTimestamp() - start;
+        if (isEchoReply(buf[0..n], probe.ident, probe.seq, payload, privileged))
+            return compat.monotonicMilliTimestamp() - start;
     }
     return error.Timeout;
 }
@@ -290,17 +426,18 @@ fn icmp6PingAddress(addr: net.Address, icmp_mode: IcmpMode) !i64 {
     @memcpy(packet[8..16], probe.payload[0..]);
     const payload = packet[8..16];
 
-    const start = compat.milliTimestamp();
+    const start = compat.monotonicMilliTimestamp();
     const sa = net.sockAddr(addr);
     _ = try compat.sendTo(sock, &packet, sa.ptr(), sa.len);
     var fds = [_]std.posix.pollfd{.{ .fd = sock, .events = std.posix.POLL.IN, .revents = 0 }};
-    while (compat.milliTimestamp() - start < 3000) {
-        const left: i32 = @intCast(@max(1, 3000 - (compat.milliTimestamp() - start)));
+    while (compat.monotonicMilliTimestamp() - start < 3000) {
+        const left: i32 = @intCast(@max(1, 3000 - (compat.monotonicMilliTimestamp() - start)));
         const ready = try std.posix.poll(&fds, left);
         if (ready == 0) return error.Timeout;
         var buf: [1500]u8 = undefined;
         const n = try compat.recvFrom(sock, &buf);
-        if (isEchoReply6(buf[0..n], probe.ident, probe.seq, payload, privileged)) return compat.milliTimestamp() - start;
+        if (isEchoReply6(buf[0..n], probe.ident, probe.seq, payload, privileged))
+            return compat.monotonicMilliTimestamp() - start;
     }
     return error.Timeout;
 }
@@ -377,12 +514,8 @@ pub fn normalizeHttpTarget(allocator: std.mem.Allocator, target: []const u8) ![]
     return std.fmt.allocPrint(allocator, "http://{s}", .{target});
 }
 
-fn tcpPing(allocator: std.mem.Allocator, target: []const u8, custom_dns: []const u8) !i64 {
-    const parsed = try parseTcpTarget(target);
-    const port = try std.fmt.parseInt(u16, parsed.port, 10);
-    const addrs = try dns.resolveHost(allocator, parsed.host, port, custom_dns);
-    defer allocator.free(addrs);
-    const start = compat.milliTimestamp();
+fn tcpPing(addrs: []const net.Address) !i64 {
+    const start = compat.monotonicMilliTimestamp();
     var last_err: ?anyerror = null;
     for (addrs) |addr| {
         const stream = net.connectWithTimeout(addr, ping_connect_timeout_ms) catch |err| {
@@ -390,7 +523,7 @@ fn tcpPing(allocator: std.mem.Allocator, target: []const u8, custom_dns: []const
             continue;
         };
         net.close(stream);
-        return compat.milliTimestamp() - start;
+        return compat.monotonicMilliTimestamp() - start;
     }
     return last_err orelse error.ConnectFailed;
 }
@@ -403,22 +536,6 @@ fn parseHostOnly(target: []const u8) []const u8 {
         if (std.mem.indexOfScalar(u8, target[0..idx], ':') == null) return target[0..idx];
     }
     return target;
-}
-
-fn formatIcmpTarget(allocator: std.mem.Allocator, addr: net.Address) ![]const u8 {
-    var buf: [96]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&buf);
-    try addr.format(&writer);
-    const formatted = writer.buffered();
-
-    if (std.mem.startsWith(u8, formatted, "[") and std.mem.endsWith(u8, formatted, "]:0")) {
-        return allocator.dupe(u8, formatted[1 .. formatted.len - 3]);
-    }
-    if (std.mem.endsWith(u8, formatted, ":0")) {
-        const idx = std.mem.lastIndexOfScalar(u8, formatted, ':') orelse formatted.len;
-        return allocator.dupe(u8, formatted[0..idx]);
-    }
-    return allocator.dupe(u8, formatted);
 }
 
 const ParsedHttpPing = struct {
@@ -439,14 +556,6 @@ fn isSafeHttpHeaderValue(value: []const u8) bool {
     if (value.len == 0) return false;
     for (value) |b| {
         if (b < 0x21 or b >= 0x7f) return false;
-    }
-    return true;
-}
-
-fn isSafeIpLiteral(value: []const u8) bool {
-    if (value.len == 0) return false;
-    for (value) |b| {
-        if (!std.ascii.isHex(b) and b != '.' and b != ':') return false;
     }
     return true;
 }
@@ -494,13 +603,8 @@ pub fn validateHttpPingTargetForTest(allocator: std.mem.Allocator, target: []con
     parsed.deinit(allocator);
 }
 
-fn httpPing(allocator: std.mem.Allocator, target: []const u8, custom_dns: []const u8) !i64 {
-    const parsed = try parseHttpPingTarget(allocator, target);
-    defer parsed.deinit(allocator);
-    const addrs = try dns.resolveHost(allocator, parsed.host, parsed.port, custom_dns);
-    defer allocator.free(addrs);
-
-    const start = std.Io.Timestamp.now(std.Options.debug_io, .awake).toMilliseconds();
+fn httpPing(allocator: std.mem.Allocator, addrs: []const net.Address, parsed: ParsedHttpPing) !i64 {
+    const start = compat.monotonicMilliTimestamp();
     for (addrs) |addr| {
         var conn = raw_conn.RawConn.connectResolved(allocator, addr, parsed.host, parsed.use_tls, false, ping_connect_timeout_ms) catch continue;
         defer conn.close();
@@ -516,7 +620,7 @@ fn httpPing(allocator: std.mem.Allocator, target: []const u8, custom_dns: []cons
         if (line[9] < '1' or line[9] > '5') return -1;
         if (!std.ascii.isDigit(line[10]) or !std.ascii.isDigit(line[11])) return -1;
         if (len > 12 and line[12] != ' ') return -1;
-        return std.Io.Timestamp.now(std.Options.debug_io, .awake).toMilliseconds() - start;
+        return compat.monotonicMilliTimestamp() - start;
     }
     return error.ConnectFailed;
 }

@@ -11,6 +11,7 @@ test "windows provider basic info reports windows data" {
     const info = try provider.basicInfo(arena.allocator());
     try std.testing.expect(info.mem_total > 0);
     try std.testing.expect(info.disk_total > 0);
+    try std.testing.expect(info.cpu.physical_cores > 0);
     try std.testing.expect(std.ascii.indexOfIgnoreCase(info.os_name, "windows") != null);
     try std.testing.expect(!std.mem.eql(u8, info.os_name, "Linux"));
     try std.testing.expect(info.gpu_name.len > 0);
@@ -127,3 +128,120 @@ const GrowingTableReader = struct {
         return 0;
     }
 };
+
+// For direct collector tests, bind platform_provider to src/platform/windows.zig.
+// The normal build binds it to the OS dispatch module and exercises the public API above.
+fn windowsTesting() ?type {
+    if (builtin.os.tag != .windows) return null;
+    const provider = @import("platform_provider");
+    return if (@hasDecl(provider, "windows_testing")) provider.windows_testing else null;
+}
+
+test "windows collector memory derives RAM and swap from the same status" {
+    const win = (comptime windowsTesting()) orelse return error.SkipZigTest;
+    var status = std.mem.zeroes(win.MemoryStatus);
+    status.ullTotalPhys = 100;
+    status.ullAvailPhys = 75;
+    status.ullTotalPageFile = 300;
+    status.ullAvailPageFile = 225;
+
+    const memory = win.memAndSwapFromStatus(status);
+    try std.testing.expectEqual(100, memory.ram.total);
+    try std.testing.expectEqual(25, memory.ram.used);
+    try std.testing.expectEqual(200, memory.swap.total);
+    try std.testing.expectEqual(50, memory.swap.used);
+
+    status.ullTotalPageFile = 90;
+    status.ullAvailPageFile = 70;
+    const no_swap = win.memAndSwapFromStatus(status);
+    try std.testing.expectEqual(0, no_swap.swap.total);
+    try std.testing.expectEqual(0, no_swap.swap.used);
+
+    const live = try win.memAndSwapInfo();
+    try std.testing.expect(live.ram.total > 0);
+    try std.testing.expect(live.ram.used <= live.ram.total);
+    try std.testing.expect(live.swap.used <= live.swap.total);
+}
+
+test "windows collector classifies virtualization from BIOS strings" {
+    const win = (comptime windowsTesting()) orelse return error.SkipZigTest;
+    const cases = [_]struct { manufacturer: []const u8, model: []const u8, expected: []const u8 }{
+        .{ .manufacturer = "VMWARE, Inc.", .model = "", .expected = "vmware" },
+        .{ .manufacturer = "Microsoft Corporation", .model = "Virtual Machine", .expected = "microsoft" },
+        .{ .manufacturer = "Microsoft Corporation", .model = "Surface", .expected = "none" },
+        .{ .manufacturer = "", .model = "VirtualBox", .expected = "oracle" },
+        .{ .manufacturer = "QEMU", .model = "", .expected = "qemu" },
+        .{ .manufacturer = "", .model = "KVM", .expected = "kvm" },
+        .{ .manufacturer = "", .model = "HVM domU", .expected = "xen" },
+        .{ .manufacturer = "Parallels", .model = "", .expected = "parallels" },
+        .{ .manufacturer = "", .model = "Generic Virtual PC", .expected = "virtualized" },
+        .{ .manufacturer = "", .model = "", .expected = "none" },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqualStrings(case.expected, win.virtualizationFromBios(case.manufacturer, case.model));
+    }
+}
+
+test "windows collector skips MIB_IF_ROW2 metadata before decoding names" {
+    const win = (comptime windowsTesting()) orelse return error.SkipZigTest;
+    var row = std.mem.zeroes(win.InterfaceRow);
+    row.Alias[0] = 'A';
+    row.Description[0] = 0x7db2;
+    var buffer: [1024]u8 = undefined;
+
+    try expectInterfaceRejected(win, &row, &buffer);
+    row.OperStatus = 1;
+    row.InterfaceAndOperStatusFlags = 0x02;
+    try expectInterfaceRejected(win, &row, &buffer);
+    row.InterfaceAndOperStatusFlags = 0;
+    row.Type = 24;
+    try expectInterfaceRejected(win, &row, &buffer);
+    row.Type = 6;
+    row.AccessType = 1;
+    try expectInterfaceRejected(win, &row, &buffer);
+    row.AccessType = 2;
+    try std.testing.expectEqualStrings("A", win.interfaceName(&row, &buffer).?);
+    row.Alias[0] = 0;
+    try std.testing.expectEqualStrings("網", win.interfaceName(&row, &buffer).?);
+}
+
+fn expectInterfaceRejected(
+    comptime win: type,
+    row: *const win.InterfaceRow,
+    buffer: *[1024]u8,
+) !void {
+    buffer[0] = 0xff;
+    try std.testing.expectEqual(null, win.interfaceName(row, buffer));
+    try std.testing.expectEqual(0xff, buffer[0]);
+}
+
+test "windows collector TTL cache expires at the monotonic deadline" {
+    const win = (comptime windowsTesting()) orelse return error.SkipZigTest;
+    const Result = error{NoGpuDetails}!u32;
+    var cache: win.Cache(Result) = .{};
+    try std.testing.expect(cache.get(0) == null);
+
+    cache.put(0, 5_000, 42);
+    try std.testing.expectEqual(42, try cache.get(4_999).?);
+    try std.testing.expect(cache.get(5_000) == null);
+
+    cache.put(5_000, 60_000, error.NoGpuDetails);
+    try std.testing.expectError(error.NoGpuDetails, cache.get(64_999).?);
+    try std.testing.expect(cache.get(65_000) == null);
+}
+
+test "windows collector native CPU, GPU and virtualization queries" {
+    const win = (comptime windowsTesting()) orelse return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const cores = try win.cpuPhysicalCoreCount(allocator);
+    try std.testing.expect(cores > 0);
+    try std.testing.expectEqual(cores, try win.cpuPhysicalCoreCount(allocator));
+
+    const names = try win.gpuName(allocator);
+    defer allocator.free(names);
+    try std.testing.expect(names.len > 0);
+
+    const virt = try win.virtualization(allocator);
+    defer allocator.free(virt);
+    try std.testing.expect(virt.len > 0);
+}

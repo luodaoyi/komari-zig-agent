@@ -14,11 +14,12 @@ const LinuxFsId = extern struct {
 const LinuxStatfs = extern struct {
     f_type: c_ulong = 0,
     f_bsize: c_ulong = 0,
-    f_blocks: u64 = 0,
-    f_bfree: u64 = 0,
-    f_bavail: u64 = 0,
-    f_files: u64 = 0,
-    f_ffree: u64 = 0,
+    // ARM statfs64 excludes the trailing padding of the natural EABI layout.
+    f_blocks: u64 align(@alignOf(c_ulong)) = 0,
+    f_bfree: u64 align(@alignOf(c_ulong)) = 0,
+    f_bavail: u64 align(@alignOf(c_ulong)) = 0,
+    f_files: u64 align(@alignOf(c_ulong)) = 0,
+    f_ffree: u64 align(@alignOf(c_ulong)) = 0,
     f_fsid: LinuxFsId = .{},
     f_namelen: c_ulong = 0,
     f_frsize: c_ulong = 0,
@@ -28,11 +29,14 @@ const LinuxStatfs = extern struct {
 
 var sample_mutex: compat.Mutex = .{};
 var cache_mutex: compat.Mutex = .{};
+var executable_cache_mutex: compat.Mutex = .{};
 var previous_network: ?common.NetworkSample = null;
 var previous_cpu: ?CpuSample = null;
 var cached_disk: ?CachedDiskSample = null;
 var cached_connections: ?CachedConnectionsSample = null;
 var cached_process: ?CachedProcessSample = null;
+var cached_gpu: ?CachedGpuReport = null;
+var executable_cache: [8]ExecutableCacheEntry = @splat(.{});
 var cached_cpu_cores = std.atomic.Value(u32).init(0);
 const unknown_cpu_physical_cores = std.math.maxInt(u32);
 var cached_cpu_physical_cores = std.atomic.Value(u32).init(unknown_cpu_physical_cores);
@@ -40,6 +44,34 @@ var cached_cpu_physical_cores = std.atomic.Value(u32).init(unknown_cpu_physical_
 const disk_cache_ttl_ms: u64 = 30 * 1000;
 const connections_cache_ttl_ms: u64 = 5 * 1000;
 const process_cache_ttl_ms: u64 = 5 * 1000;
+const executable_cache_ttl_ms: u64 = 5_000;
+const gpu_positive_ttl_ms: u64 = 5_000;
+const gpu_negative_ttl_ms: u64 = 60_000;
+
+const ExecutableCacheEntry = struct {
+    name: [255]u8 = undefined,
+    name_len: usize = 0,
+    directory: ?[]const u8 = null,
+    timestamp_ms: i64 = 0,
+};
+
+const CachedGpuReport = struct {
+    value: []const u8,
+    timestamp_ms: i64,
+
+    pub fn get(
+        self: CachedGpuReport,
+        allocator: std.mem.Allocator,
+        now_ms: i64,
+    ) !?[]const u8 {
+        const ttl_ms = if (self.value.len == 0) gpu_negative_ttl_ms else gpu_positive_ttl_ms;
+        if (!cacheFresh(now_ms, self.timestamp_ms, ttl_ms)) return null;
+        if (self.value.len == 0) return "";
+        return try allocator.dupe(u8, self.value);
+    }
+};
+
+pub const CachedGpuReportForTest = CachedGpuReport;
 
 const CacheKey = struct {
     len: usize,
@@ -716,13 +748,46 @@ fn extractModelNumberAfter(allocator: std.mem.Allocator, text: []const u8, needl
 }
 
 fn detailedGpuJson(allocator: std.mem.Allocator) ![]const u8 {
-    if (nvidiaDetailedGpuJson(allocator)) |json| return json else |_| {}
-    if (amdDetailedGpuJson(allocator)) |json| return json else |_| {}
+    if (nvidiaDetailedGpuJson(allocator)) |json| return json else |err| {
+        if (err == error.OutOfMemory) return err;
+    }
+    if (amdDetailedGpuJson(allocator)) |json| return json else |err| {
+        if (err == error.OutOfMemory) return err;
+    }
     return error.NoGpuDetails;
 }
 
 fn gpuReportJson(allocator: std.mem.Allocator) ![]const u8 {
-    return detailedGpuJson(allocator) catch modelGpuJson(allocator);
+    {
+        cache_mutex.lock();
+        defer cache_mutex.unlock();
+        if (cached_gpu) |sample| {
+            if (try sample.get(allocator, compat.monotonicMilliTimestamp())) |value| return value;
+        }
+    }
+
+    const cache_allocator = std.heap.page_allocator;
+    const value = detailedGpuJson(cache_allocator) catch |err| switch (err) {
+        error.NoGpuDetails => modelGpuJson(cache_allocator) catch |model_err| switch (model_err) {
+            error.NoGpuModels => "",
+            else => return model_err,
+        },
+        else => return err,
+    };
+    cache_mutex.lock();
+    defer cache_mutex.unlock();
+    const now_ms = compat.monotonicMilliTimestamp();
+    if (cached_gpu) |sample| {
+        errdefer cache_allocator.free(value);
+        if (try sample.get(allocator, now_ms)) |hit| {
+            cache_allocator.free(value);
+            return hit;
+        }
+        cache_allocator.free(sample.value);
+    }
+    cached_gpu = .{ .value = value, .timestamp_ms = now_ms };
+    if (value.len == 0) return "";
+    return allocator.dupe(u8, value);
 }
 
 fn modelGpuJson(allocator: std.mem.Allocator) ![]const u8 {
@@ -730,9 +795,13 @@ fn modelGpuJson(allocator: std.mem.Allocator) ![]const u8 {
     defer models.deinit(allocator);
     try models.append(allocator, '[');
     var count: usize = 0;
-    if (nvidiaGpuModels(allocator, &models, &count)) {} else |_| {}
+    nvidiaGpuModels(allocator, &models, &count) catch |err| {
+        if (err == error.OutOfMemory) return err;
+    };
     if (count == 0) {
-        if (amdGpuModels(allocator, &models, &count)) {} else |_| {}
+        amdGpuModels(allocator, &models, &count) catch |err| {
+            if (err == error.OutOfMemory) return err;
+        };
     }
     if (count == 0) {
         const name = try gpuName(allocator);
@@ -1025,18 +1094,42 @@ pub fn resolveExecutable(allocator: std.mem.Allocator, exe: []const u8) ![]const
         return exe;
     }
 
+    executable_cache_mutex.lock();
+    defer executable_cache_mutex.unlock();
+
+    const now_ms = compat.monotonicMilliTimestamp();
+    const index: usize = @intCast(std.hash.Wyhash.hash(0, exe) % executable_cache.len);
+    const entry = &executable_cache[index];
+    if (entry.name_len != 0 and std.mem.eql(u8, entry.name[0..entry.name_len], exe) and
+        cacheFresh(now_ms, entry.timestamp_ms, executable_cache_ttl_ms))
+    {
+        const dir = entry.directory orelse return error.FileNotFound;
+        return std.fs.path.join(allocator, &.{ dir, exe });
+    }
+
+    var directory: ?[]const u8 = null;
+    var resolved: ?[]const u8 = null;
     var dirs = std.mem.splitScalar(u8, safe_command_path, ':');
     while (dirs.next()) |dir| {
-        if (dir.len == 0) continue;
         const full = try std.fs.path.join(allocator, &.{ dir, exe });
         const stat = compat.statFile(full) catch {
             allocator.free(full);
             continue;
         };
-        if (stat.kind == .file) return full;
+        if (stat.kind == .file) {
+            directory = dir;
+            resolved = full;
+            break;
+        }
         allocator.free(full);
     }
-    return error.FileNotFound;
+    if (exe.len != 0 and exe.len <= entry.name.len) {
+        @memcpy(entry.name[0..exe.len], exe);
+        entry.name_len = exe.len;
+        entry.directory = directory;
+        entry.timestamp_ms = now_ms;
+    }
+    return resolved orelse error.FileNotFound;
 }
 
 pub fn diskList(allocator: std.mem.Allocator) ![]common.DiskMount {
@@ -1145,7 +1238,7 @@ fn diskInfo() !common.DiskInfo {
 }
 
 fn cachedDiskInfoWithMountpoints(include_mountpoints: []const u8) !common.DiskInfo {
-    const now_ms = compat.milliTimestamp();
+    const now_ms = compat.monotonicMilliTimestamp();
     const key = cacheKey(include_mountpoints);
     cache_mutex.lock();
     if (cached_disk) |sample| {
@@ -1303,13 +1396,29 @@ fn diskUsageForMount(allocator: std.mem.Allocator, mountpoint: []const u8, df_ma
 }
 
 fn diskUsageNative(mountpoint: []const u8) !common.DiskInfo {
-    if (@sizeOf(usize) != 8) return error.NativeDiskUnsupported;
+    const arch = @import("builtin").cpu.arch;
+    const use_statfs64 = switch (arch) {
+        .x86, .arm, .armeb, .thumb, .thumbeb => true,
+        else => false,
+    };
+    if (!use_statfs64 and @sizeOf(usize) != 8) return error.NativeDiskUnsupported;
 
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path_z = try std.fmt.bufPrintZ(&path_buf, "{s}", .{mountpoint});
 
     var stat = LinuxStatfs{};
-    const rc = std.os.linux.syscall2(.statfs, @intFromPtr(path_z.ptr), @intFromPtr(&stat));
+    const rc = if (use_statfs64) rc: {
+        comptime {
+            std.debug.assert(@sizeOf(LinuxStatfs) == 84);
+            std.debug.assert(@offsetOf(LinuxStatfs, "f_frsize") == 60);
+        }
+        break :rc std.os.linux.syscall3(
+            .statfs64,
+            @intFromPtr(path_z.ptr),
+            @sizeOf(LinuxStatfs),
+            @intFromPtr(&stat),
+        );
+    } else std.os.linux.syscall2(.statfs, @intFromPtr(path_z.ptr), @intFromPtr(&stat));
     // 必须用 compat.rawErrno：statfs 是裸系统调用（返回 usize），而 std.posix.errno
     // 的 `rc == -1` 判断对 usize 恒为 false，失败会被误判为 SUCCESS，进而把未初始化
     // 的 stat 当成真实磁盘数据上报。详见 compat/posix.zig 的 rawErrno 注释。
@@ -1359,7 +1468,7 @@ fn mountedDiskUsage(allocator: std.mem.Allocator, mountpoint: []const u8) !commo
 
 fn networkInfo(options: common.SnapshotOptions) !common.NetworkInfo {
     var current = try sampleNetworkCounters(options);
-    const now_ms = compat.milliTimestamp();
+    const now_ms = compat.monotonicMilliTimestamp();
 
     sample_mutex.lock();
     defer sample_mutex.unlock();
@@ -1408,10 +1517,20 @@ fn cpuUsage(host_proc: []const u8) !f64 {
     return if (usage <= 0.001) 0.001 else usage;
 }
 
+pub const readCpuStatForTest = readCpuStat;
+
 fn readCpuStat(host_proc: []const u8) !?CpuStat {
-    var buf: [8192]u8 = undefined;
-    const bytes = readSmallProcFile(host_proc, "stat", &buf) orelse return null;
-    return parseCpuStat(bytes);
+    var path_buf: [256]u8 = undefined;
+    const path = smallProcPath(host_proc, "stat", &path_buf) catch return null;
+    defer if (path.ptr != path_buf[0..].ptr) std.heap.page_allocator.free(path);
+
+    const io = std.Options.debug_io;
+    const file = compat.openFile(path, .{}) catch return null;
+    defer file.close(io);
+    var buf: [256]u8 = undefined;
+    var reader = file.readerStreaming(io, &buf);
+    const line = (reader.interface.takeDelimiter('\n') catch return null) orelse return null;
+    return parseCpuStat(line);
 }
 
 pub fn parseCpuStat(bytes: []const u8) ?CpuStat {
@@ -1443,7 +1562,7 @@ fn connectionsInfo(host_proc: []const u8) !common.ConnectionInfo {
 }
 
 fn cachedConnectionsInfo(host_proc: []const u8) !common.ConnectionInfo {
-    const now_ms = compat.milliTimestamp();
+    const now_ms = compat.monotonicMilliTimestamp();
     const key = cacheKey(host_proc);
     cache_mutex.lock();
     if (cached_connections) |sample| {
@@ -1463,13 +1582,9 @@ fn cachedConnectionsInfo(host_proc: []const u8) !common.ConnectionInfo {
 }
 
 fn countProcNetFile(host_proc: []const u8, suffix: []const u8) u64 {
-    if (host_proc.len == 0) {
-        var path_buf: [64]u8 = undefined;
-        const path = std.fmt.bufPrint(&path_buf, "/proc/{s}", .{suffix}) catch return 0;
-        return countProcNetConnectionsFile(path);
-    }
-    const path = procPath(std.heap.page_allocator, host_proc, suffix) catch return 0;
-    defer std.heap.page_allocator.free(path);
+    var path_buf: [256]u8 = undefined;
+    const path = smallProcPath(host_proc, suffix, &path_buf) catch return 0;
+    defer if (path.ptr != path_buf[0..].ptr) std.heap.page_allocator.free(path);
     return countProcNetConnectionsFile(path);
 }
 
@@ -1678,12 +1793,18 @@ pub const ProcMemInfo = struct {
     zswapped: u64 = 0,
 };
 
+pub const memAndSwapInfoWithOptionsForTest = memAndSwapInfoWithOptions;
+
 fn memAndSwapInfoWithOptions(options: common.SnapshotOptions) !MemSwapInfo {
     var buf: [16 * 1024]u8 = undefined;
     const bytes = readSmallProcFile(options.host_proc, "meminfo", &buf) orelse return .{ .ram = .{}, .swap = .{} };
+    const info = parseProcMemInfo(bytes);
     return .{
-        .ram = parseMemInfo(bytes, .{ .include_cache = options.memory_include_cache, .report_raw_used = options.memory_report_raw_used }),
-        .swap = parseSwapInfo(bytes),
+        .ram = memInfoFromParsed(info, .{
+            .include_cache = options.memory_include_cache,
+            .report_raw_used = options.memory_report_raw_used,
+        }),
+        .swap = swapInfoFromParsed(info),
     };
 }
 
@@ -1712,7 +1833,10 @@ pub fn parseProcMemInfo(bytes: []const u8) ProcMemInfo {
 }
 
 pub fn parseMemInfo(bytes: []const u8, mode: MemMode) common.MemInfo {
-    const info = parseProcMemInfo(bytes);
+    return memInfoFromParsed(parseProcMemInfo(bytes), mode);
+}
+
+fn memInfoFromParsed(info: ProcMemInfo, mode: MemMode) common.MemInfo {
     const htop_deductions = info.mem_free + info.cached + info.sreclaimable + info.buffers;
     const htop_used = (if (info.mem_total >= htop_deductions) info.mem_total - htop_deductions else if (info.mem_total >= info.mem_free) info.mem_total - info.mem_free else 0) + info.shmem;
     const used = if (mode.include_cache)
@@ -1740,7 +1864,10 @@ fn swapInfoWithRoot(host_proc: []const u8) !common.MemInfo {
 }
 
 pub fn parseSwapInfo(bytes: []const u8) common.MemInfo {
-    const info = parseProcMemInfo(bytes);
+    return swapInfoFromParsed(parseProcMemInfo(bytes));
+}
+
+fn swapInfoFromParsed(info: ProcMemInfo) common.MemInfo {
     const deductions = info.swap_free + info.swap_cached;
     return .{ .total = info.swap_total, .used = if (info.swap_total >= deductions) info.swap_total - deductions else if (info.swap_total >= info.swap_free) info.swap_total - info.swap_free else 0 };
 }
@@ -1855,7 +1982,7 @@ fn processCount(host_proc: []const u8) !u64 {
 }
 
 fn cachedProcessCount(host_proc: []const u8) !u64 {
-    const now_ms = compat.milliTimestamp();
+    const now_ms = compat.monotonicMilliTimestamp();
     const key = cacheKey(host_proc);
     cache_mutex.lock();
     if (cached_process) |sample| {
@@ -1879,13 +2006,18 @@ pub fn procPath(allocator: std.mem.Allocator, root: []const u8, suffix: []const 
     return std.fs.path.join(allocator, &.{ root, suffix });
 }
 
-fn readSmallProcFile(host_proc: []const u8, suffix: []const u8, buf: []u8) ?[]const u8 {
-    if (host_proc.len == 0) {
-        var path_buf: [64]u8 = undefined;
-        const path = std.fmt.bufPrint(&path_buf, "/proc/{s}", .{suffix}) catch return null;
-        return compat.readSmallFile(path, buf);
+fn smallProcPath(host_proc: []const u8, suffix: []const u8, buf: *[256]u8) ![]const u8 {
+    const root_len = if (host_proc.len == 0) "/proc".len else host_proc.len;
+    if (root_len + 1 + suffix.len < buf.len) {
+        var stack = std.heap.FixedBufferAllocator.init(buf);
+        return procPath(stack.allocator(), host_proc, suffix);
     }
-    const path = procPath(std.heap.page_allocator, host_proc, suffix) catch return null;
-    defer std.heap.page_allocator.free(path);
+    return procPath(std.heap.page_allocator, host_proc, suffix);
+}
+
+fn readSmallProcFile(host_proc: []const u8, suffix: []const u8, buf: []u8) ?[]const u8 {
+    var path_buf: [256]u8 = undefined;
+    const path = smallProcPath(host_proc, suffix, &path_buf) catch return null;
+    defer if (path.ptr != path_buf[0..].ptr) std.heap.page_allocator.free(path);
     return compat.readSmallFile(path, buf);
 }

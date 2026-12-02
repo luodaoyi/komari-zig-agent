@@ -30,11 +30,22 @@ var shutdown_requested = std.atomic.Value(bool).init(false);
 var netstatic_active = std.atomic.Value(bool).init(false);
 
 pub fn main(init: std.process.Init.Minimal) !void {
+    runAgent(init) catch |err| switch (err) {
+        error.ShutdownRequested => {},
+        else => return err,
+    };
+}
+
+fn runAgent(init: std.process.Init.Minimal) !void {
     runtime.init(init);
     const allocator = std.heap.page_allocator;
     var config_arena = std.heap.ArenaAllocator.init(allocator);
-    defer config_arena.deinit();
+    // Detached workers can still hold config slices until the process exits.
+    var config_shared_with_workers = false;
+    defer if (!config_shared_with_workers) config_arena.deinit();
     const config_allocator = config_arena.allocator();
+    try compat.initShutdownSignal();
+    net.setShutdownWakeup(compat.shutdownReadFd(), compat.isShutdownRequested);
     installSignalHandlers();
 
     var args_iter = try std.process.Args.Iterator.initAllocator(init.args, config_allocator);
@@ -86,7 +97,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (cfg.show_warning) return;
 
     try update.recoverPendingUpdate(allocator);
-    try autodiscovery.applyExistingToken(config_allocator, &cfg);
+    autodiscovery.applyExistingToken(config_allocator, &cfg) catch |err| {
+        if (compat.isShutdownRequested()) return error.ShutdownRequested;
+        return err;
+    };
 
     var stdout_buf: [4096]u8 = undefined;
     var stdout = compat.fileWriter(std.Io.File.stdout(), &stdout_buf);
@@ -125,24 +139,37 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // version until an operator manually restarts it.
         if (update_policy.run_startup_check) {
             update.checkAndUpdate(allocator, cfg) catch |err| {
+                if (err == error.ShutdownRequested or compat.isShutdownRequested()) {
+                    return error.ShutdownRequested;
+                }
                 try stdout.print("Auto update check failed: {s}\n", .{@errorName(err)});
             };
         }
-        if (update_policy.start_background_loop) update.startBackground(allocator, cfg);
+        if (update_policy.start_background_loop) {
+            config_shared_with_workers = true;
+            update.startBackground(allocator, cfg);
+        }
     }
 
     printMonitoringLists(allocator, cfg) catch {};
 
     if (shutdown_requested.load(.acquire)) return;
-    var startup_outcome = try runForegroundBasicInfoUpload(allocator, cfg, false, .startup);
-    startup_outcome = try refreshAutoDiscoveryAfterUnauthorized(config_allocator, &cfg, allocator, startup_outcome);
+    const initial_outcome = try runForegroundBasicInfoUpload(allocator, cfg, false, .startup);
+    const startup_outcome = try refreshAutoDiscoveryAfterUnauthorized(
+        config_allocator,
+        &cfg,
+        allocator,
+        initial_outcome,
+    );
     if (shutdown_requested.load(.acquire)) return;
+    config_shared_with_workers = true;
     startBasicInfoLoop(allocator, cfg, basic_info_flow.shouldStartBackgroundLoopImmediately(startup_outcome));
 
     if (shutdown_requested.load(.acquire)) return;
 
     while (!shutdown_requested.load(.acquire)) {
         report_ws.loop(allocator, cfg, &shutdown_requested) catch |err| {
+            if (err == error.ShutdownRequested) break;
             try stdout.print("Report websocket exited: {s}\n", .{@errorName(err)});
         };
         if (shutdown_requested.load(.acquire)) break;
@@ -157,6 +184,7 @@ fn refreshAutoDiscoveryAfterUnauthorized(
     allocator: std.mem.Allocator,
     outcome: basic_info_flow.ForegroundUploadOutcome,
 ) !basic_info_flow.ForegroundUploadOutcome {
+    if (compat.isShutdownRequested()) return error.ShutdownRequested;
     const err = switch (outcome) {
         .failure => |e| e,
         else => return outcome,
@@ -164,7 +192,10 @@ fn refreshAutoDiscoveryAfterUnauthorized(
     if (err != error.HttpUnauthorized) return outcome;
     if (cfg.auto_discovery_key.len == 0) return outcome;
     debug.log("basic info unauthorized with auto-discovery; invalidating cached token", .{});
-    try autodiscovery.invalidateAndRegister(config_allocator, cfg);
+    autodiscovery.invalidateAndRegister(config_allocator, cfg) catch |register_err| {
+        if (compat.isShutdownRequested()) return error.ShutdownRequested;
+        return register_err;
+    };
     return try runForegroundBasicInfoUpload(allocator, cfg.*, false, .startup);
 }
 
@@ -193,7 +224,7 @@ fn installSignalHandlers() void {
 
 fn handleSignal(_: std.posix.SIG) callconv(.c) void {
     shutdown_requested.store(true, .release);
-    if (!netstatic_active.load(.acquire)) std.process.exit(0);
+    compat.notifyShutdownFromSignal();
 }
 
 fn listMonitoringInterfaces(
@@ -272,11 +303,14 @@ fn runForegroundBasicInfoUpload(
     allow_external_ip_lookup: bool,
     context: basic_info_flow.UploadContext,
 ) !basic_info_flow.ForegroundUploadOutcome {
+    if (compat.isShutdownRequested()) return error.ShutdownRequested;
     var stdout_buf: [4096]u8 = undefined;
     var stdout = compat.fileWriter(std.Io.File.stdout(), &stdout_buf);
     defer stdout.flush() catch {};
 
-    const outcome = try basic_info_flow.handleForegroundUploadResult(&stdout, context, uploadBasicInfoOnce(allocator, cfg, allow_external_ip_lookup));
+    const upload_result = uploadBasicInfoOnce(allocator, cfg, allow_external_ip_lookup);
+    if (compat.isShutdownRequested()) return error.ShutdownRequested;
+    const outcome = try basic_info_flow.handleForegroundUploadResult(&stdout, context, upload_result);
     switch (outcome) {
         .success => debug.log("basic info upload finished successfully during {s}", .{basic_info_flow.contextLabel(context)}),
         .deferred => debug.log("basic info upload deferred during {s}", .{basic_info_flow.contextLabel(context)}),
@@ -293,10 +327,11 @@ fn startBasicInfoLoop(allocator: std.mem.Allocator, cfg: config.Config, start_im
 fn basicInfoLoop(allocator: std.mem.Allocator, cfg: config.Config, start_immediately: bool) void {
     const mins: u64 = if (cfg.info_report_interval <= 0) 5 else @intCast(cfg.info_report_interval);
     var first = true;
-    while (true) {
+    while (!shutdown_requested.load(.acquire)) {
         if (!start_immediately or !first) {
-            compat.sleep(mins * 60 * std.time.ns_per_s);
+            if (compat.waitShutdownMs(mins *| (60 * std.time.ms_per_s))) return;
         }
+        if (shutdown_requested.load(.acquire)) return;
         first = false;
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
@@ -306,6 +341,7 @@ fn basicInfoLoop(allocator: std.mem.Allocator, cfg: config.Config, start_immedia
         };
         applyIpConfig(scratch, cfg, &info, true) catch {};
         basic_info.upload(scratch, cfg, info) catch |err| {
+            if (compat.isShutdownRequested()) return;
             debug.log("background basic info upload failed: {s}", .{@errorName(err)});
         };
     }
