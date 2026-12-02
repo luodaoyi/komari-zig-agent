@@ -1,9 +1,32 @@
 const std = @import("std");
 const json_helpers = @import("json_test_helpers.zig");
 const builtin = @import("builtin");
+const compat = @import("compat");
 const config = @import("config");
 const local_http = @import("local_http.zig");
 const task = @import("protocol_task");
+const windows = std.os.windows;
+
+const STD_INPUT_HANDLE: windows.DWORD = @bitCast(@as(i32, -10));
+
+extern "kernel32" fn CreatePipe(
+    read_pipe: *windows.HANDLE,
+    write_pipe: *windows.HANDLE,
+    attributes: *windows.SECURITY_ATTRIBUTES,
+    size: windows.DWORD,
+) callconv(.winapi) windows.BOOL;
+
+extern "kernel32" fn SetHandleInformation(
+    handle: windows.HANDLE,
+    mask: windows.DWORD,
+    flags: windows.DWORD,
+) callconv(.winapi) windows.BOOL;
+
+extern "kernel32" fn GetStdHandle(handle_id: windows.DWORD) callconv(.winapi) ?windows.HANDLE;
+extern "kernel32" fn SetStdHandle(
+    handle_id: windows.DWORD,
+    handle: ?windows.HANDLE,
+) callconv(.winapi) windows.BOOL;
 
 test "empty exec task matches go result text" {
     const result = try task.runCommandDetailed(std.testing.allocator, "");
@@ -108,7 +131,6 @@ test "runCommandDetailed executes real shell command on posix" {
 test "runCommandDetailed executes real shell command on windows" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     const result = try task.runCommandDetailed(std.testing.allocator,
-        \\if ([Console]::In.Read() -ne -1) { exit 2 }
         \\[Console]::Out.Write("e2e`r`n")
         \\[Console]::Error.Write("exec-ok`r")
         \\exit 7
@@ -116,6 +138,49 @@ test "runCommandDetailed executes real shell command on windows" {
     defer result.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("e2e\nexec-ok\r", result.output);
     try std.testing.expectEqual(@as(i32, 7), result.exit_code);
+}
+
+test "windows command execution inherits parent stdin with streaming crlf normalization" {
+    if (builtin.os.tag != .windows) {
+        try std.testing.expectError(
+            error.UnsupportedOs,
+            compat.spawnWindowsInheritStdin(std.testing.allocator, &.{"cmd"}, null),
+        );
+        return;
+    }
+
+    var read_handle: windows.HANDLE = undefined;
+    var write_handle: windows.HANDLE = undefined;
+    var security = windows.SECURITY_ATTRIBUTES{
+        .nLength = @sizeOf(windows.SECURITY_ATTRIBUTES),
+        .lpSecurityDescriptor = null,
+        .bInheritHandle = .TRUE,
+    };
+    try std.testing.expect(CreatePipe(&read_handle, &write_handle, &security, 0) != .FALSE);
+    defer windows.CloseHandle(read_handle);
+    {
+        // Closing the writer before launch lets ReadToEnd see EOF.
+        defer windows.CloseHandle(write_handle);
+        try std.testing.expect(SetHandleInformation(write_handle, 1, 0) != .FALSE);
+        const stdin_writer: std.Io.File = .{
+            .handle = write_handle,
+            .flags = .{ .nonblocking = false },
+        };
+        try stdin_writer.writeStreamingAll(std.Options.debug_io, "line1\r\nline2\r\n");
+    }
+
+    const prev_stdin = GetStdHandle(STD_INPUT_HANDLE);
+    try std.testing.expect(SetStdHandle(STD_INPUT_HANDLE, read_handle) != .FALSE);
+    defer _ = SetStdHandle(STD_INPUT_HANDLE, prev_stdin);
+
+    const result = try task.runCommandDetailed(std.testing.allocator,
+        \\$in = [Console]::In.ReadToEnd(); [Console]::Out.Write($in); [Console]::Error.Write('err-line')
+    );
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(i32, 0), result.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "line1\nline2\n") != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, result.output, '\r') == null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "err-line") != null);
 }
 
 test "runCommandDetailed merges stderr and exit code" {

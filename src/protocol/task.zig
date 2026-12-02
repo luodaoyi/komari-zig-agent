@@ -63,8 +63,11 @@ fn runCommandDetailedWindows(allocator: std.mem.Allocator, command: []const u8) 
     }
 
     const io = std.Options.debug_io;
-    var child = try compat.spawnWindowsPiped(work_allocator, &.{ "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path }, null);
-    child.stdin.close(io);
+    var child = try compat.spawnWindowsInheritStdin(
+        work_allocator,
+        &.{ "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path },
+        null,
+    );
     defer child.stdout.close(io);
     defer compat.closeWindowsProcessHandles(&child.process);
 
