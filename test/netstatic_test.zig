@@ -146,6 +146,24 @@ test "empty traffic history and disabled monthly resets return zero totals" {
     }
 }
 
+test "monthly totals leave a stopped runtime and its config untouched" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rt = testing.global;
+    rt.state_dir = tmp.dir;
+    defer rt.state_dir = null;
+    defer testing.clear(rt);
+    defer testing.join(rt);
+    const config: netstatic.NetStaticConfig = .{ .nics = &.{"eth0"}, .host_proc = "/host/proc" };
+    try testing.configure(rt, config);
+
+    const empty: netstatic.Totals = .{ .up = 0, .down = 0 };
+    try std.testing.expectEqual(empty, netstatic.applyMonthlyTotalsFiltered(gpa, 1, "eth0", ""));
+    try std.testing.expect(rt.sampler_thread == null);
+    try std.testing.expect(rt.saver_thread == null);
+    try std.testing.expectEqualDeep(config, rt.config);
+}
+
 const proc_rows =
     "eth0: 10 0 0 0 0 0 0 0 20\n" ++
     "eth0: 30 0 0 0 0 0 0 0 40\n" ++
@@ -321,23 +339,29 @@ test "reconfigure copies NICs and proc root and releases the old allocation" {
     try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
 }
 
-test "startup installs the initial config and prunes history before the first sample" {
+test "startup preserves both interfaces' history and samples only the configured NIC" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDir(io, "net", .default_dir);
     try tmp.dir.writeFile(io, .{ .sub_path = "net/dev", .data = proc_rows });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = state_file,
-        .data = "{\"interfaces\":{\"eth0\":[],\"eth1\":[]},\"config\":{\"detect_interval\":3600}}",
-    });
+    const timestamp: u64 = @intCast(compat.unixTimestamp());
+    const eth0 = netstatic.TrafficData{ .timestamp = timestamp, .tx = 11, .rx = 12 };
+    const eth1 = netstatic.TrafficData{ .timestamp = timestamp, .tx = 21, .rx = 22 };
+    const history = try std.json.Stringify.valueAlloc(gpa, .{
+        .interfaces = .{ .eth0 = .{eth0}, .eth1 = .{eth1} },
+    }, .{});
+    defer gpa.free(history);
+    try tmp.dir.writeFile(io, .{ .sub_path = state_file, .data = history });
     var root: [4096]u8 = undefined;
     const root_len = try tmp.dir.realPath(io, &root);
-    var nic = "eth1".*;
-    var rt: testing.State = .{ .allocator = gpa, .state_dir = tmp.dir };
-    defer testing.clear(&rt);
-    defer testing.join(&rt);
+    var nic = "eth0".*;
+    const rt = testing.global;
+    rt.state_dir = tmp.dir;
+    defer rt.state_dir = null;
+    defer testing.clear(rt);
+    defer testing.join(rt);
     const detect_interval: f64 = if (builtin.os.tag == .linux) 0.1 else 3600;
-    try testing.start(&rt, .{
+    try netstatic.startOrContinueWithConfig(.{
         .host_proc = root[0..root_len],
         .nics = &.{&nic},
         .data_preserve_day = 7,
@@ -350,9 +374,7 @@ test "startup installs the initial config and prunes history before the first sa
     try std.testing.expectEqual(@as(f64, 7), rt.config.data_preserve_day);
     try std.testing.expectEqual(detect_interval, rt.config.detect_interval);
     try std.testing.expectEqual(@as(f64, 7200), rt.config.save_interval);
-    try std.testing.expectEqualStrings("eth1", rt.config.nics[0]);
-    try std.testing.expect(rt.interfaces.contains("eth1"));
-    try std.testing.expect(!rt.interfaces.contains("eth0"));
+    try std.testing.expectEqualStrings("eth0", rt.config.nics[0]);
     if (builtin.os.tag == .linux) {
         for (0..500) |_| {
             rt.mutex.lock();
@@ -362,11 +384,22 @@ test "startup installs the initial config and prunes history before the first sa
             try std.Io.sleep(io, .fromMilliseconds(10), .awake);
         }
     } else {
-        try testing.sampleProc(&rt);
+        try testing.sampleProc(rt);
     }
-    testing.join(&rt);
+    testing.join(rt);
     try std.testing.expectEqual(@as(usize, 1), rt.last.count());
-    try std.testing.expectEqual(netstatic.Counters{ .rx = 50, .tx = 60 }, rt.last.get("eth1").?);
+    try std.testing.expectEqual(netstatic.Counters{ .rx = 30, .tx = 40 }, rt.last.get("eth0").?);
+
+    try netstatic.save();
+    const saved = try tmp.dir.readFileAlloc(io, state_file, gpa, .limited(4096));
+    defer gpa.free(saved);
+    var reloaded: testing.State = .{ .allocator = gpa };
+    defer testing.clear(&reloaded);
+    try testing.loadJson(&reloaded, saved);
+    const eth0_samples = reloaded.interfaces.get("eth0") orelse return error.MissingEth0History;
+    const eth1_samples = reloaded.interfaces.get("eth1") orelse return error.MissingEth1History;
+    try std.testing.expectEqualSlices(netstatic.TrafficData, &.{eth0}, eth0_samples.items);
+    try std.testing.expectEqualSlices(netstatic.TrafficData, &.{eth1}, eth1_samples.items);
 }
 
 test "startup config copy OOM leaves no workers and can be retried" {

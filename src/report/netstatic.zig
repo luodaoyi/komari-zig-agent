@@ -144,7 +144,6 @@ fn startRuntime(rt: *Runtime, initial_cfg: NetStaticConfig) !void {
     }
     try applyConfig(&loaded, initial_cfg);
     purgeExpiredLocked(&loaded, nowUnix());
-    pruneSampleMapLocked(&loaded, &loaded.interfaces);
 
     rt.stop_event.reset();
     // Unlock before rollback so a newly spawned worker can observe the stop event.
@@ -261,7 +260,6 @@ fn freeNics(allocator: std.mem.Allocator, nics: []const []const u8) void {
 pub fn applyMonthlyTotalsFiltered(allocator: std.mem.Allocator, reset_day: i32, include_nics: []const u8, exclude_nics: []const u8) Totals {
     _ = allocator;
     if (reset_day < 1 or reset_day > 31) return .{ .up = 0, .down = 0 };
-    startOrContinue() catch |err| std.log.warn("netstatic start failed: {s}", .{@errorName(err)});
     runtime.mutex.lock();
     defer runtime.mutex.unlock();
     const end = nowUnix();
@@ -972,6 +970,7 @@ pub fn lastResetDate(reset_day: i32, now: i64) i64 {
 
 pub const Testing = if (builtin.is_test) struct {
     pub const State = Runtime;
+    pub const global = &runtime;
     pub const WindowsRow = MIB_IF_ROW2;
     pub const start = startRuntime;
     pub const stop = stopRuntime;
