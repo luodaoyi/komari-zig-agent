@@ -909,28 +909,51 @@ def run_self_update_e2e(args):
 def run_sigterm_e2e(args):
     agent = str(Path(args.agent).resolve())
     for month_rotate in (0, 1):
-        for stage in ("update", "basic-info"):
-            check_startup_sigterm(agent, month_rotate, stage)
-    print("mock komari startup SIGTERM e2e ok")
+        for stage in ("update", "basic-info", "reconnect"):
+            check_sigterm(agent, month_rotate, stage)
+    print("mock komari SIGTERM e2e ok")
     return 0
 
 
-def check_startup_sigterm(agent, month_rotate, stage):
+def check_sigterm(agent, month_rotate, stage):
     request_seen = threading.Event()
+    reconnect_seen = threading.Event()
     release = threading.Event()
+    initial_report = True
     label = f"{stage}, month-rotate={month_rotate}"
 
     class BlockingHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def do_GET(self):
+            nonlocal initial_report
             if stage == "update" and self.path == "/release/latest":
                 request_seen.set()
                 release.wait()
+            elif stage == "reconnect" and urlparse(self.path).path == "/api/clients/report":
+                if not initial_report:
+                    reconnect_seen.set()
+                    release.wait()
+                    return
+                initial_report = False
+                self.send_response(101, "Switching Protocols")
+                self.send_header("Upgrade", "websocket")
+                self.send_header("Connection", "Upgrade")
+                self.send_header("Sec-WebSocket-Accept", websocket_accept(self.headers["Sec-WebSocket-Key"]))
+                self.end_headers()
+                write_ws_frame(self.connection, 0x8, b"")
+                self.close_connection = True
 
         def do_POST(self):
-            if stage == "basic-info" and urlparse(self.path).path == "/api/clients/uploadBasicInfo":
+            if urlparse(self.path).path == "/api/clients/uploadBasicInfo":
                 self.rfile.read(int(self.headers["Content-Length"]))
-                request_seen.set()
-                release.wait()
+                if stage == "basic-info":
+                    request_seen.set()
+                    release.wait()
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
 
     with (
         tempfile.TemporaryDirectory(prefix="komari-sigterm-e2e-") as cwd,
@@ -947,13 +970,16 @@ def check_startup_sigterm(agent, month_rotate, stage):
             "--month-rotate", str(month_rotate), "--max-retries", "0",
             "--custom-ipv4", "203.0.113.10", "--custom-ipv6", "2001:db8::10",
         ]
-        if stage == "basic-info":
+        if stage != "update":
             cmd.append("--disable-auto-update")
+        if stage == "reconnect":
+            cmd.extend(["--reconnect-interval", "1"])
+        blocking_request_seen = reconnect_seen if stage == "reconnect" else request_seen
         try:
             with subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, text=True) as proc:
                 try:
-                    if not request_seen.wait(timeout=10):
+                    if not blocking_request_seen.wait(timeout=10):
                         raise AssertionError(f"{label}: agent did not reach the blocking request")
                     state_path = Path(cwd) / "net_static.json"
                     if month_rotate:
