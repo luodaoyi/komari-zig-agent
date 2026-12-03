@@ -83,6 +83,59 @@ test "custom DNS uses the supplied deadline with a silent UDP server" {
     );
 }
 
+fn replyToAQuery(socket: std.Io.net.Socket) void {
+    const io = std.Options.debug_io;
+    var buf: [512]u8 = undefined;
+    const request = socket.receiveTimeout(io, &buf, .{ .duration = .{
+        .raw = .fromSeconds(12),
+        .clock = .awake,
+    } }) catch return;
+    // Leave AAAA unanswered so the test also checks that a valid A is kept.
+    if (request.data.len < 16 or !std.mem.eql(u8, request.data[request.data.len - 4 ..][0..2], &.{ 0, 1 })) return;
+    const answer = "\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x00\x02\x2a";
+    if (request.data.len + answer.len > buf.len) return;
+    buf[2] = 0x81;
+    buf[3] = 0x80;
+    buf[7] = 1;
+    @memcpy(buf[request.data.len..][0..answer.len], answer);
+    socket.send(io, &request.from, buf[0 .. request.data.len + answer.len]) catch return;
+}
+
+test "default custom DNS tries IPv4 fallback after silent primary and IPv6 fallback" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.Options.debug_io;
+    const loopback = net.initIp4(.{ 127, 0, 0, 1 }, 0);
+    const loopback6 = try net.parseIp("::1", 0);
+    const primary = try loopback.bind(io, .{ .mode = .dgram });
+    defer primary.close(io);
+    const silent_fallback = loopback6.bind(io, .{ .mode = .dgram }) catch |err| switch (err) {
+        error.AddressFamilyUnsupported, error.AddressUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer silent_fallback.close(io);
+    const answering_fallback = try loopback.bind(io, .{ .mode = .dgram });
+    defer answering_fallback.close(io);
+
+    var primary_buf: [32]u8 = undefined;
+    var v6_buf: [32]u8 = undefined;
+    var v4_buf: [32]u8 = undefined;
+    const primary_server = try std.fmt.bufPrint(&primary_buf, "127.0.0.1:{d}", .{primary.address.getPort()});
+    const v6_server = try std.fmt.bufPrint(&v6_buf, "[::1]:{d}", .{silent_fallback.address.getPort()});
+    const v4_server = try std.fmt.bufPrint(&v4_buf, "127.0.0.1:{d}", .{answering_fallback.address.getPort()});
+    const previous = dns.testing.fallback_order;
+    const fallbacks = [_][]const u8{ v6_server, v4_server };
+    dns.testing.fallback_order = &fallbacks;
+    defer dns.testing.fallback_order = previous;
+
+    const worker = try std.Thread.spawn(.{}, replyToAQuery, .{answering_fallback});
+    defer worker.join();
+    const addresses = try dns.resolveHost(allocator, "server.example", 8443, primary_server);
+    defer allocator.free(addresses);
+    const expected = try net.parseIp("192.0.2.42", 8443);
+    try std.testing.expectEqual(1, addresses.len);
+    try std.testing.expect(expected.eql(&addresses[0]));
+}
+
 fn requestShutdownOnQuery(fd: std.posix.fd_t, shutdown_fd: std.posix.fd_t) void {
     var fds = [_]std.posix.pollfd{
         .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
