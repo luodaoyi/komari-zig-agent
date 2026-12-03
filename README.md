@@ -1,6 +1,6 @@
 # komari-zig-agent
 
-基于 Zig 编写的轻量级 [Komari](https://github.com/komari-monitor/komari) 监控 Agent。支持系统指标采集、网络 Ping 探测、Web SSH 与远程命令执行；**出于安全考虑，Web SSH 与远程命令执行默认关闭**，需显式开启后方可使用（不包含远程文件管理功能）。
+基于 Zig 编写的轻量级 [Komari](https://github.com/komari-monitor/komari) 监控 Agent。支持系统指标采集、网络 Ping 探测、Web SSH 与远程命令执行。**Web SSH 与远程命令执行默认开启**，兼容现有安装（不包含远程文件管理功能）。
 
 [![Build](https://img.shields.io/github/actions/workflow/status/luodaoyi/komari-zig-agent/build.yml?branch=main&label=build&logo=githubactions&logoColor=white)](https://github.com/luodaoyi/komari-zig-agent/actions/workflows/build.yml?query=branch%3Amain)
 [![Latest Release](https://img.shields.io/github/v/release/luodaoyi/komari-zig-agent?display_name=tag&sort=semver)](https://github.com/luodaoyi/komari-zig-agent/releases/latest)
@@ -11,7 +11,7 @@
 ## 核心特性
 
 - **轻量低占用**：无 GC 运行时与冗余依赖，`linux-amd64` `ReleaseSmall` 单静态二进制体积轻量，适合小内存 VPS、OpenWrt 及低功耗 ARM/MIPS 设备。
-- **默认最小权限**：默认仅执行监控采集与 Ping 探测（TCP / HTTP / ICMP）；Web SSH 与远程命令执行默认关闭，只有显式传入 `--enable-web-ssh`（或配置 `AGENT_ENABLE_WEB_SSH=true` / JSON `"enable_web_ssh": true` / `--disable-web-ssh=false`）时才启用。配置优先级为 `JSON 配置 > 环境变量 > CLI 参数 > 默认值`，且布尔值解析采用 fail-closed 策略（无效或空值均保持关闭）。安装、替换与自更新均强制校验 `SHA256SUMS`。
+- **远程访问配置**：Web SSH 与远程命令执行默认开启。可通过 `--disable-web-ssh`、`AGENT_DISABLE_WEB_SSH=true` 或 JSON `"disable_web_ssh": true` 关闭。配置优先级为 `JSON 配置 > 环境变量 > CLI 参数 > 默认值`。显式布尔值无效或为空时按关闭处理，同一层的环境变量或 JSON 键冲突时也按关闭处理。安装、替换与自更新均强制校验 `SHA256SUMS`。
 - **协议与配置兼容**：兼容 Komari v1 / v2 上报协议，支持 Linux Web SSH 断线恢复（需 Komari Server `>= 1.6.2`）、自动发现、HTTP/HTTPS 代理、自定义 DNS/IP、Cloudflare Access、GPU 指标采集与月流量统计。
 - **跨平台全架构**：自动发布 20 个构建产物，覆盖 Linux（11 种架构）、FreeBSD（4 种架构）、macOS 与 Windows。
 
@@ -72,8 +72,8 @@ curl -fsSL https://raw.githubusercontent.com/luodaoyi/komari-zig-agent/main/upda
 | `--include-mountpoint` | 指定监控的磁盘挂载点（逗号分隔） |
 | `--custom-dns` | 自定义 DNS 服务器地址 |
 | `--ignore-unsafe-cert` | 忽略自签名或异常 TLS 证书 |
-| `--enable-web-ssh` | 显式开启 Web SSH 与远程命令执行（默认关闭） |
-| `--disable-web-ssh` | 禁用 Web SSH 与远程命令执行（默认已开启禁用，传入 `=false` 可开启） |
+| `--enable-web-ssh` | 兼容别名，显式开启 Web SSH 与远程命令执行 |
+| `--disable-web-ssh` | 关闭默认开启的 Web SSH 与远程命令执行 |
 | `--disable-auto-update` | 禁用 Agent 启动与后台自更新 |
 | `list-disk` / `check-mem` | 查看磁盘分区或内存统计模式诊断输出 |
 

@@ -11,7 +11,7 @@ test "defaults match Go agent" {
     try std.testing.expect(!cfg.disable_compression);
     try std.testing.expectEqualStrings("", cfg.prefer_ip_version);
     try std.testing.expect(!cfg.disable_auto_update);
-    try std.testing.expect(cfg.disable_web_ssh);
+    try std.testing.expect(!cfg.disable_web_ssh);
     try std.testing.expect(!cfg.debug_log);
 }
 
@@ -399,6 +399,8 @@ test "loadJsonFile reports missing files and loads written configuration" {
 
 test "CLI web SSH flags apply in argument order" {
     const cases = [_]struct { []const []const u8, bool }{
+        .{ &.{}, false },
+        .{ &.{"--disable-web-ssh"}, true },
         .{ &.{"--enable-web-ssh"}, false },
         .{ &.{"--enable-web-ssh=true"}, false },
         .{ &.{"--enable-web-ssh=1"}, false },
@@ -421,6 +423,12 @@ test "CLI web SSH flags apply in argument order" {
         const cfg = try config.parseArgs(std.testing.allocator, args[0 .. flags.len + 1]);
         try std.testing.expectEqual(disabled, cfg.disable_web_ssh);
     }
+}
+
+test "empty JSON leaves Web SSH enabled by default" {
+    var cfg = config.Config.default();
+    try cfg.loadJson(std.testing.allocator, "{}");
+    try std.testing.expect(!cfg.disable_web_ssh);
 }
 
 test "JSON web SSH conflicts fail closed in either key order" {

@@ -81,10 +81,10 @@ def make_handler(state):
                 payload = json.loads(body.decode("utf-8"))
                 if payload.get("task_id") != "exec-smoke":
                     raise ValueError("unexpected task_id")
-                if payload.get("exit_code") != -1:
+                if payload.get("exit_code") != 0:
                     raise ValueError("unexpected exit_code")
-                if payload.get("result") != "Remote control is disabled.":
-                    raise ValueError("missing disabled remote control output")
+                if payload.get("result") != "No command provided":
+                    raise ValueError("missing empty command output")
                 if not payload.get("finished_at"):
                     raise ValueError("missing finished_at")
             except Exception as exc:
