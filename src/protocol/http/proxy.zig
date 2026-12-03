@@ -300,17 +300,32 @@ fn componentText(component: ?std.Uri.Component) ?[]const u8 {
     };
 }
 
-fn sendConnectTunnel(allocator: std.mem.Allocator, conn: *raw_conn.RawConn, host: []const u8, port: u16, authorization: ?[]const u8) !void {
-    var req = std.Io.Writer.Allocating.init(allocator);
-    defer req.deinit();
-    try req.writer.print("CONNECT {s}:{d} HTTP/1.1\r\nHost: {s}:{d}\r\n", .{ host, port, host, port });
-    if (authorization) |value| try req.writer.print("Proxy-Authorization: {s}\r\n", .{value});
-    try req.writer.writeAll("\r\n");
-    const bytes = try req.toOwnedSlice();
-    defer allocator.free(bytes);
-    try conn.writer().writeAll(bytes);
+fn sendConnectTunnel(
+    allocator: std.mem.Allocator,
+    conn: *raw_conn.RawConn,
+    host: []const u8,
+    port: u16,
+    authorization: ?[]const u8,
+) !void {
+    try writeConnectRequest(conn.writer(), host, port, authorization);
     try conn.flush();
-    const result = try response.readHttpResponse(allocator, conn.reader());
-    defer result.deinit(allocator);
-    if (result.status != 200) return error.ProxyConnectFailed;
+    try checkConnectResponse(allocator, conn.reader());
+}
+
+/// Write the CONNECT request to the proxy.
+pub fn writeConnectRequest(
+    writer: *std.Io.Writer,
+    host: []const u8,
+    port: u16,
+    authorization: ?[]const u8,
+) !void {
+    try writer.print("CONNECT {s}:{d} HTTP/1.1\r\nHost: {s}:{d}\r\n", .{ host, port, host, port });
+    if (authorization) |value| try writer.print("Proxy-Authorization: {s}\r\n", .{value});
+    try writer.writeAll("\r\n");
+}
+
+/// Require a successful CONNECT response and leave tunnel bytes in the reader.
+pub fn checkConnectResponse(allocator: std.mem.Allocator, reader: *std.Io.Reader) !void {
+    const status = try response.readConnectResponseStatus(allocator, reader);
+    if (status != 200) return error.ProxyConnectFailed;
 }

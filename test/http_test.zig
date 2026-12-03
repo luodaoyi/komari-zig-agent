@@ -297,9 +297,41 @@ test "CONNECT response leaves buffered TLS bytes unread" {
             "HTTP/1.1 200 Connection Established\r\n\r\n" ++ tls_bytes,
     );
 
-    const status = try http.readConnectResponseStatus(std.testing.allocator, &reader);
+    const status = try http.response_helpers.readConnectResponseStatus(std.testing.allocator, &reader);
     try std.testing.expectEqual(@as(u16, 200), status);
     try std.testing.expectEqualSlices(u8, tls_bytes, reader.buffered());
+}
+
+test "CONNECT writes the proxy authorization header and leaves TLS bytes unread" {
+    const tls_bytes = "\x16\x03\x03\x00\x02\x01\x00";
+    var reader: std.Io.Reader = .fixed(
+        "HTTP/1.1 100 Continue\r\n\r\n" ++
+            "HTTP/1.1 200 Connection Established\r\n\r\n" ++ tls_bytes,
+    );
+    reader.vtable = std.Io.Reader.failing.vtable;
+    var request_buf: [256]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&request_buf);
+
+    try http.proxy.writeConnectRequest(&writer, "example.com", 443, "Basic dXNlcjpwYXNz");
+    try std.testing.expectEqualStrings(
+        "CONNECT example.com:443 HTTP/1.1\r\n" ++
+            "Host: example.com:443\r\n" ++
+            "Proxy-Authorization: Basic dXNlcjpwYXNz\r\n\r\n",
+        writer.buffered(),
+    );
+    try http.proxy.checkConnectResponse(std.testing.allocator, &reader);
+    try std.testing.expectEqualSlices(u8, tls_bytes, reader.buffered());
+}
+
+test "CONNECT rejects a non-200 response without reading its body" {
+    var reader: std.Io.Reader = .fixed(
+        "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 10\r\n\r\n",
+    );
+    reader.vtable = std.Io.Reader.failing.vtable;
+    try std.testing.expectError(
+        error.ProxyConnectFailed,
+        http.proxy.checkConnectResponse(std.testing.allocator, &reader),
+    );
 }
 
 test "101 response returns an empty body without waiting for EOF" {
@@ -307,7 +339,7 @@ test "101 response returns an empty body without waiting for EOF" {
     var reader: std.Io.Reader = .fixed("HTTP/1.1 101 Switching Protocols\r\n\r\n");
     reader.vtable = std.Io.Reader.failing.vtable;
 
-    const response = try http.readHttpResponse(allocator, &reader);
+    const response = try http.response_helpers.readHttpResponse(allocator, &reader);
     defer response.deinit(allocator);
     try std.testing.expectEqual(@as(u16, 101), response.status);
     try std.testing.expectEqual(@as(usize, 0), response.body.len);
@@ -444,8 +476,13 @@ test "buffered and streaming responses use the same body framing" {
         expected: anyerror![]const u8,
     }{
         .{
-            .fields_and_body = "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            .fields_and_body = "Transfer-Encoding: chunked\r\n\r\n" ++
+                "2;name=value\r\nok\r\n0;end=true\r\n\r\n",
             .expected = "ok",
+        },
+        .{
+            .fields_and_body = "Transfer-Encoding: chunked\r\n\r\n2\r\nokXX0\r\n\r\n",
+            .expected = error.InvalidHttpResponse,
         },
         .{
             .fields_and_body = "Content-Length: invalid\r\n" ++

@@ -9,8 +9,8 @@ const compat = @import("compat");
 const debug = @import("debug");
 const dns = @import("dns");
 const url_helpers = @import("http/url.zig");
-const proxy = @import("http/proxy.zig");
-const response_helpers = @import("http/response.zig");
+pub const proxy = @import("http/proxy.zig");
+pub const response_helpers = @import("http/response.zig");
 
 pub const resolveRedirectUrlForTest = url_helpers.resolveRedirectUrlForTest;
 pub const trimEndpoint = url_helpers.trimEndpoint;
@@ -33,8 +33,6 @@ pub const proxyEnvForRequest = proxy.proxyEnvForRequest;
 pub const connectRawHttp = proxy.connectRawHttp;
 
 pub const max_response_body_bytes = response_helpers.max_response_body_bytes;
-pub const readConnectResponseStatus = response_helpers.readConnectResponseStatus;
-pub const readHttpResponse = response_helpers.readHttpResponse;
 pub const collectBoundedResponseForTest = response_helpers.collectBoundedResponseForTest;
 pub const writeResponseToFileSha256ForTest = response_helpers.writeResponseToFileSha256ForTest;
 pub const AddressStatusDecision = response_helpers.AddressStatusDecision;

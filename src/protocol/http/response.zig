@@ -172,14 +172,6 @@ fn readFinalHeader(allocator: std.mem.Allocator, reader: *std.Io.Reader) !struct
     return error.InvalidHttpResponse;
 }
 
-test "readHttpResponse returns 101 Switching Protocols" {
-    const allocator = std.testing.allocator;
-    var reader: std.Io.Reader = .fixed("HTTP/1.1 101 Switching Protocols\r\n\r\n");
-    const response = try readHttpResponse(allocator, &reader);
-    defer response.deinit(allocator);
-    try std.testing.expectEqual(@as(u16, 101), response.status);
-}
-
 fn readHeader(allocator: std.mem.Allocator, reader: *std.Io.Reader) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
@@ -273,41 +265,46 @@ fn determineBodyFraming(header: []const u8) !BodyFraming {
 }
 
 fn readChunked(allocator: std.mem.Allocator, reader: *std.Io.Reader) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(allocator);
-    var line_buf: [128]u8 = undefined;
-    while (true) {
-        const n = try readLine(reader, &line_buf);
-        const size_text = std.mem.sliceTo(line_buf[0..n], ';');
-        const size = try std.fmt.parseInt(usize, std.mem.trim(u8, size_text, " \t"), 16);
-        if (size == 0) {
-            try drainChunkedTrailers(reader);
-            break;
-        }
-        const old = out.items.len;
-        if (size > max_response_body_bytes - old) return error.HttpResponseTooLarge;
-        try out.resize(allocator, old + size);
-        try reader.readSliceAll(out.items[old..]);
-        var crlf: [2]u8 = undefined;
-        try reader.readSliceAll(&crlf);
-        if (!std.mem.eql(u8, &crlf, "\r\n")) return error.InvalidHttpResponse;
-    }
-    return out.toOwnedSlice(allocator);
+    var sink: BufferedChunkSink = .{ .allocator = allocator };
+    defer sink.body.deinit(allocator);
+    try readChunkedBody(reader, &sink);
+    return sink.body.toOwnedSlice(allocator);
 }
 
+const BufferedChunkSink = struct {
+    allocator: std.mem.Allocator,
+    body: std.ArrayList(u8) = .empty,
+
+    fn consumeChunk(self: *BufferedChunkSink, reader: *std.Io.Reader, size: usize) !void {
+        const offset = self.body.items.len;
+        try self.body.resize(self.allocator, offset + size);
+        try reader.readSliceAll(self.body.items[offset..]);
+    }
+};
+
 fn readChunkedToFileSha256(file: std.Io.File, reader: *std.Io.Reader, hasher: *std.crypto.hash.sha2.Sha256) !void {
+    try readChunkedBody(reader, FileChunkSink{ .file = file, .hasher = hasher });
+}
+
+const FileChunkSink = struct {
+    file: std.Io.File,
+    hasher: *std.crypto.hash.sha2.Sha256,
+
+    fn consumeChunk(self: FileChunkSink, reader: *std.Io.Reader, size: usize) !void {
+        try readFixedToFileSha256(self.file, reader, size, self.hasher);
+    }
+};
+
+fn readChunkedBody(reader: *std.Io.Reader, sink: anytype) !void {
     var total: usize = 0;
     var line_buf: [128]u8 = undefined;
     while (true) {
         const n = try readLine(reader, &line_buf);
         const size_text = std.mem.sliceTo(line_buf[0..n], ';');
         const size = try std.fmt.parseInt(usize, std.mem.trim(u8, size_text, " \t"), 16);
-        if (size == 0) {
-            try drainChunkedTrailers(reader);
-            break;
-        }
+        if (size == 0) return drainChunkedTrailers(reader);
         if (size > max_response_body_bytes - total) return error.HttpResponseTooLarge;
-        try readFixedToFileSha256(file, reader, size, hasher);
+        try sink.consumeChunk(reader, size);
         total += size;
         var crlf: [2]u8 = undefined;
         try reader.readSliceAll(&crlf);
