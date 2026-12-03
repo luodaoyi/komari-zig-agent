@@ -209,12 +209,22 @@ pub fn icmpProbeIdentityForTest(nonce: u64) IcmpProbeIdentity {
 }
 
 fn icmpPing(addrs: []const net.Address, icmp_mode: IcmpMode) !i64 {
+    const deadline_ms = compat.monotonicMilliTimestamp() + 3000;
+    return icmpPingAddresses(addrs, deadline_ms, icmp_mode, icmpPingAddress);
+}
+
+pub const icmpPingAddressesForTest = icmpPingAddresses;
+
+fn icmpPingAddresses(
+    addrs: []const net.Address,
+    deadline_ms: i64,
+    context: anytype,
+    comptime probe: anytype,
+) !i64 {
     for (addrs) |addr| {
         if (compat.isShutdownRequested()) return error.ShutdownRequested;
-        const latency: anyerror!i64 = if (builtin.os.tag == .windows)
-            icmpPingWindows(addr)
-        else
-            icmpPingAddress(addr, icmp_mode);
+        if (compat.monotonicMilliTimestamp() >= deadline_ms) return error.Timeout;
+        const latency: anyerror!i64 = probe(addr, context, deadline_ms);
         return latency catch |err| switch (err) {
             error.ShutdownRequested => return error.ShutdownRequested,
             else => continue,
@@ -319,7 +329,7 @@ fn windowsIcmp6ReplyBufferSize(request_len: usize) usize {
     return @sizeOf(ICMPV6_ECHO_REPLY) + request_len + 8 + @sizeOf(IoStatusBlock);
 }
 
-fn icmpPingWindows(addr: net.Address) !i64 {
+fn icmpPingWindows(addr: net.Address, deadline_ms: i64) !i64 {
     const handle = if (net.isIpv6(addr)) Icmp6CreateFile() else IcmpCreateFile();
     if (handle == windows.INVALID_HANDLE_VALUE) return error.IcmpOpenFailed;
     defer {
@@ -327,7 +337,9 @@ fn icmpPingWindows(addr: net.Address) !i64 {
     }
 
     const request = nextIcmpProbeIdentity().payload;
-    const timeout_ms = 3000;
+    const remaining_ms = deadline_ms - compat.monotonicMilliTimestamp();
+    if (remaining_ms <= 0) return error.Timeout;
+    const timeout_ms: u32 = @intCast(remaining_ms);
     switch (addr) {
         .ip4 => |ip| {
             var reply: [@sizeOf(ICMP_ECHO_REPLY) + request.len + 8]u8 align(@alignOf(ICMP_ECHO_REPLY)) = undefined;
@@ -372,8 +384,9 @@ fn icmpPingWindows(addr: net.Address) !i64 {
     }
 }
 
-fn icmpPingAddress(addr: net.Address, icmp_mode: IcmpMode) !i64 {
-    if (net.isIpv6(addr)) return icmp6PingAddress(addr, icmp_mode);
+fn icmpPingAddress(addr: net.Address, icmp_mode: IcmpMode, deadline_ms: i64) !i64 {
+    if (builtin.os.tag == .windows) return icmpPingWindows(addr, deadline_ms);
+    if (net.isIpv6(addr)) return icmp6PingAddress(addr, icmp_mode, deadline_ms);
     const opened = try openIcmp4Socket(icmp_mode);
     const sock = opened.fd;
     const privileged = opened.privileged;
@@ -391,17 +404,16 @@ fn icmpPingAddress(addr: net.Address, icmp_mode: IcmpMode) !i64 {
     std.mem.writeInt(u16, packet[2..4], csum, .big);
 
     const start = compat.monotonicMilliTimestamp();
+    if (start >= deadline_ms) return error.Timeout;
     const sa = net.sockAddr(addr);
     _ = try compat.sendTo(sock, &packet, sa.ptr(), sa.len);
-    while (compat.monotonicMilliTimestamp() - start < 3000) {
-        const left: i32 = @intCast(@max(1, 3000 - (compat.monotonicMilliTimestamp() - start)));
-        try waitForIcmpReply(sock, left);
+    while (true) {
+        try waitForIcmpReply(sock, deadline_ms);
         var buf: [1500]u8 = undefined;
         const n = try compat.recvFrom(sock, &buf);
         if (isEchoReply(buf[0..n], probe.ident, probe.seq, payload, privileged))
             return compat.monotonicMilliTimestamp() - start;
     }
-    return error.Timeout;
 }
 
 const IcmpSocket = struct {
@@ -425,7 +437,7 @@ fn openIcmp4Socket(icmp_mode: IcmpMode) !IcmpSocket {
     };
 }
 
-fn icmp6PingAddress(addr: net.Address, icmp_mode: IcmpMode) !i64 {
+fn icmp6PingAddress(addr: net.Address, icmp_mode: IcmpMode, deadline_ms: i64) !i64 {
     const opened = try openIcmp6Socket(icmp_mode);
     const sock = opened.fd;
     const privileged = opened.privileged;
@@ -441,31 +453,42 @@ fn icmp6PingAddress(addr: net.Address, icmp_mode: IcmpMode) !i64 {
     const payload = packet[8..16];
 
     const start = compat.monotonicMilliTimestamp();
+    if (start >= deadline_ms) return error.Timeout;
     const sa = net.sockAddr(addr);
     _ = try compat.sendTo(sock, &packet, sa.ptr(), sa.len);
-    while (compat.monotonicMilliTimestamp() - start < 3000) {
-        const left: i32 = @intCast(@max(1, 3000 - (compat.monotonicMilliTimestamp() - start)));
-        try waitForIcmpReply(sock, left);
+    while (true) {
+        try waitForIcmpReply(sock, deadline_ms);
         var buf: [1500]u8 = undefined;
         const n = try compat.recvFrom(sock, &buf);
         if (isEchoReply6(buf[0..n], probe.ident, probe.seq, payload, privileged))
             return compat.monotonicMilliTimestamp() - start;
     }
-    return error.Timeout;
 }
 
 pub const waitForIcmpReplyForTest = waitForIcmpReply;
 
-fn waitForIcmpReply(sock: std.posix.fd_t, timeout_ms: i32) !void {
+fn waitForIcmpReply(sock: std.posix.fd_t, deadline_ms: i64) !void {
     var fds = [_]std.posix.pollfd{
         .{ .fd = sock, .events = std.posix.POLL.IN, .revents = 0 },
         .{ .fd = compat.shutdownReadFd() orelse -1, .events = std.posix.POLL.IN, .revents = 0 },
     };
-    const fd_count: usize = if (fds[1].fd == -1) 1 else 2;
-    const ready = try std.posix.poll(fds[0..fd_count], timeout_ms);
-    if ((fds[1].revents & std.posix.POLL.IN) != 0 or compat.isShutdownRequested())
-        return error.ShutdownRequested;
-    if (ready == 0) return error.Timeout;
+    while (true) {
+        if (compat.isShutdownRequested()) return error.ShutdownRequested;
+        const remaining_ms = deadline_ms - compat.monotonicMilliTimestamp();
+        if (remaining_ms <= 0) return error.Timeout;
+        const ready = std.posix.system.poll(&fds, fds.len, @intCast(remaining_ms));
+        switch (std.posix.errno(ready)) {
+            .SUCCESS => {
+                if (fds[1].revents & std.posix.POLL.IN != 0 or compat.isShutdownRequested())
+                    return error.ShutdownRequested;
+                if (ready == 0) return error.Timeout;
+                return;
+            },
+            .INTR => continue,
+            .NOMEM => return error.SystemResources,
+            else => |err| return std.posix.unexpectedErrno(err),
+        }
+    }
 }
 
 fn openIcmp6Socket(icmp_mode: IcmpMode) !IcmpSocket {
