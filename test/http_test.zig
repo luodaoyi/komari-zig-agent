@@ -92,21 +92,6 @@ test "process proxy lookup always bypasses loopback" {
     }
 }
 
-test "maybeGzip preserves disabled payloads and round-trips enabled payloads" {
-    const allocator = std.testing.allocator;
-    const payload = "{\"method\":\"agent.test\"}";
-    for ([_]bool{ false, true }) |enabled| {
-        const encoded = try http.maybeGzip(allocator, payload, enabled);
-        defer allocator.free(encoded.body);
-        try std.testing.expectEqual(enabled, encoded.compressed);
-        if (enabled) {
-            try expectGzipPayload(payload, encoded.body);
-        } else {
-            try std.testing.expectEqualStrings(payload, encoded.body);
-        }
-    }
-}
-
 test "maybeGzipBorrowed borrows disabled and empty payloads without allocations" {
     const allocator = std.testing.failing_allocator;
     for ([_][]const u8{ "payload", "" }, [_]bool{ false, true }) |payload, enabled| {

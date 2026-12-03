@@ -206,11 +206,6 @@ pub fn dashboardAddressFamily(cfg: anytype) raw_conn.AddressFamily {
     return .any;
 }
 
-pub fn maybeGzip(allocator: std.mem.Allocator, payload: []const u8, enabled: bool) !struct { body: []u8, compressed: bool } {
-    if (!enabled or payload.len == 0) return .{ .body = try allocator.dupe(u8, payload), .compressed = false };
-    return .{ .body = try gzipPayload(allocator, payload), .compressed = true };
-}
-
 /// A request body that either borrows the input or owns gzip bytes.
 pub const EncodedBody = struct {
     body: []const u8,

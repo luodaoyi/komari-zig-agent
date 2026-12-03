@@ -90,6 +90,56 @@ test "CRLF normalizer carries a trailing CR across 8 KiB chunks" {
     try std.testing.expectEqualStrings("a" ** 8191 ++ "\nb\r", out.written());
 }
 
+test "command output chunks grow geometrically within the output limit" {
+    const limit = task.max_command_output_bytes;
+    const small_chunk = "0123456789";
+    const initial_capacity = 8192;
+    const large_chunk = "x" ** (initial_capacity + 1);
+    var allocations = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .resize_fail_index = 0,
+    });
+    var out: std.Io.Writer.Allocating = .init(allocations.allocator());
+    defer out.deinit();
+    var normalizer: task.CrlfNormalizer = .{};
+    var total: usize = 0;
+
+    for (0..500) |_| {
+        try task.writeCommandOutputChunkForTest(&out, &normalizer, &total, small_chunk);
+    }
+    try std.testing.expectEqual(@as(usize, 1), allocations.alloc_index);
+    try std.testing.expectEqual(initial_capacity, out.writer.buffer.len);
+    try std.testing.expectEqual(500 * small_chunk.len, out.writer.end);
+
+    const remainder = large_chunk[0 .. initial_capacity - total];
+    try task.writeCommandOutputChunkForTest(&out, &normalizer, &total, remainder);
+
+    // Start one byte above a power of two so the last doubling exceeds the limit.
+    try task.writeCommandOutputChunkForTest(&out, &normalizer, &total, large_chunk);
+    var capacity: usize = initial_capacity + large_chunk.len;
+    var expected_allocations: usize = 2;
+    try std.testing.expectEqual(capacity, out.writer.buffer.len);
+    try std.testing.expectEqual(expected_allocations, allocations.alloc_index);
+
+    while (capacity < limit) {
+        capacity = @min(capacity * 2, limit);
+        while (total < capacity) {
+            const chunk = large_chunk[0..@min(large_chunk.len, capacity - total)];
+            try task.writeCommandOutputChunkForTest(&out, &normalizer, &total, chunk);
+        }
+        expected_allocations += 1;
+        try std.testing.expectEqual(capacity, out.writer.buffer.len);
+        try std.testing.expectEqual(expected_allocations, allocations.alloc_index);
+    }
+
+    try std.testing.expectEqual(limit, out.writer.end);
+    try std.testing.expectError(
+        error.StreamTooLong,
+        task.writeCommandOutputChunkForTest(&out, &normalizer, &total, small_chunk[0..1]),
+    );
+    try std.testing.expectEqual(limit, out.writer.buffer.len);
+    try std.testing.expectEqual(expected_allocations, allocations.alloc_index);
+}
+
 test "command output without CRLF uses a single exact-size allocation" {
     const input = "one\rtwo\nthree\r";
     var buf: [input.len]u8 = undefined;

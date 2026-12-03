@@ -179,10 +179,15 @@ fn writeCommandOutputChunk(
     if (total.* > max_command_output_bytes) return error.StreamTooLong;
 
     // Reserve space for raw bytes, including any CR held by the normalizer.
-    const capacity = @min(max_command_output_bytes, @max(total.*, 2 * out.writer.buffer.len));
-    if (total.* > out.writer.buffer.len) try out.ensureTotalCapacityPrecise(capacity);
+    const needed = out.writer.end + chunk.len + @intFromBool(normalizer.pending_cr);
+    if (needed > out.writer.buffer.len) {
+        const grown = @max(needed, @max(@as(usize, 8192), out.writer.buffer.len *| 2));
+        try out.ensureTotalCapacityPrecise(@min(max_command_output_bytes, grown));
+    }
     try normalizer.writeChunk(&out.writer, chunk);
 }
+
+pub const writeCommandOutputChunkForTest = writeCommandOutputChunk;
 
 pub const CommandRunner = *const fn (std.mem.Allocator, *std.process.Environ.Map, []const u8) anyerror!std.process.RunResult;
 
