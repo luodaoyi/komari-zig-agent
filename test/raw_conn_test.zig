@@ -28,22 +28,33 @@ test "shutdown wakeup interrupts writes with a full POSIX socket send buffer" {
     var output = net.writerWithTimeout(stream, &.{}, &timeout_ms);
     try output.interface.writeAll("b");
 
+    const saved_flags = std.c.fcntl(fds[0], std.posix.F.GETFL, @as(c_int, 0));
+    if (saved_flags < 0) return std.posix.unexpectedErrno(std.posix.errno(saved_flags));
+    const nonblock_flags = saved_flags | @as(c_int, @bitCast(std.posix.O{ .NONBLOCK = true }));
+    const set_rc = std.c.fcntl(fds[0], std.posix.F.SETFL, nonblock_flags);
+    if (set_rc != 0) return std.posix.unexpectedErrno(std.posix.errno(set_rc));
+
     const payload = [_]u8{0} ** 4096;
     while (true) {
-        const sent = std.c.send(fds[0], &payload, payload.len, std.posix.MSG.DONTWAIT);
-        if (sent >= 0) continue;
+        const sent = std.c.send(fds[0], &payload, payload.len, 0);
+        if (sent > 0) continue;
+        if (sent == 0) break;
         const err = std.posix.errno(sent);
         if (err == .AGAIN or err == .MSGSIZE or err == .NOBUFS) break;
         return std.posix.unexpectedErrno(err);
     }
     // A failed 4096-byte send can leave space for a smaller write.
     while (true) {
-        const sent = std.c.send(fds[0], &payload, 1, std.posix.MSG.DONTWAIT);
-        if (sent >= 0) continue;
+        const sent = std.c.send(fds[0], &payload, 1, 0);
+        if (sent > 0) continue;
+        if (sent == 0) break;
         const err = std.posix.errno(sent);
-        if (err == .AGAIN) break;
+        if (err == .AGAIN or err == .NOBUFS) break;
         return std.posix.unexpectedErrno(err);
     }
+    const restore_rc = std.c.fcntl(fds[0], std.posix.F.SETFL, saved_flags);
+    if (restore_rc != 0) return std.posix.unexpectedErrno(std.posix.errno(restore_rc));
+
     var write_poll = [_]std.posix.pollfd{
         .{ .fd = fds[0], .events = std.posix.POLL.OUT, .revents = 0 },
     };
