@@ -290,6 +290,29 @@ test "bounded response writer enforces limit while writing" {
     );
 }
 
+test "CONNECT response leaves buffered TLS bytes unread" {
+    const tls_bytes = "\x16\x03\x03\x00\x02\x01\x00";
+    var reader: std.Io.Reader = .fixed(
+        "HTTP/1.1 100 Continue\r\n\r\n" ++
+            "HTTP/1.1 200 Connection Established\r\n\r\n" ++ tls_bytes,
+    );
+
+    const status = try http.readConnectResponseStatus(std.testing.allocator, &reader);
+    try std.testing.expectEqual(@as(u16, 200), status);
+    try std.testing.expectEqualSlices(u8, tls_bytes, reader.buffered());
+}
+
+test "101 response returns an empty body without waiting for EOF" {
+    const allocator = std.testing.allocator;
+    var reader: std.Io.Reader = .fixed("HTTP/1.1 101 Switching Protocols\r\n\r\n");
+    reader.vtable = std.Io.Reader.failing.vtable;
+
+    const response = try http.readHttpResponse(allocator, &reader);
+    defer response.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 101), response.status);
+    try std.testing.expectEqual(@as(usize, 0), response.body.len);
+}
+
 const chunked_response_without_trailer_end =
     "HTTP/1.1 200 OK\r\n" ++
     "Transfer-Encoding: Chunked\r\n" ++
@@ -297,7 +320,7 @@ const chunked_response_without_trailer_end =
     "\r\n" ++
     "5\r\nhello\r\n" ++
     "6\r\n world\r\n" ++
-    "0\r\nX-First: one\r\nX-Second: two\r\n";
+    "0\r\nX-First: one\r\nX-Second: " ++ ("a" ** 128) ++ "\r\n";
 
 test "http reads chunked bodies before content length and drains all trailers" {
     const allocator = std.testing.allocator;

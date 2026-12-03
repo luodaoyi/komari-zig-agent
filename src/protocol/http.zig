@@ -33,6 +33,8 @@ pub const proxyEnvForRequest = proxy.proxyEnvForRequest;
 pub const connectRawHttp = proxy.connectRawHttp;
 
 pub const max_response_body_bytes = response_helpers.max_response_body_bytes;
+pub const readConnectResponseStatus = response_helpers.readConnectResponseStatus;
+pub const readHttpResponse = response_helpers.readHttpResponse;
 pub const collectBoundedResponseForTest = response_helpers.collectBoundedResponseForTest;
 pub const writeResponseToFileSha256ForTest = response_helpers.writeResponseToFileSha256ForTest;
 pub const AddressStatusDecision = response_helpers.AddressStatusDecision;

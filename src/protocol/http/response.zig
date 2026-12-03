@@ -3,6 +3,7 @@
 const std = @import("std");
 
 pub const max_response_body_bytes: usize = 64 * 1024 * 1024;
+const max_header_bytes: usize = 64 * 1024;
 
 pub fn collectBoundedResponseForTest(allocator: std.mem.Allocator, limit: usize, chunks: []const []const u8) ![]u8 {
     var response_writer = BoundedResponseWriter.init(allocator, limit);
@@ -75,7 +76,7 @@ pub fn readHttpResponse(allocator: std.mem.Allocator, reader: *std.Io.Reader) !H
         break :blk try allocator.dupe(u8, value);
     } else null;
     errdefer if (location) |value| allocator.free(value);
-    if (status == 204 or status == 304) {
+    if (status == 101 or status == 204 or status == 304) {
         return .{ .status = status, .body = try allocator.dupe(u8, ""), .location = location };
     }
     const body = switch (try determineBodyFraming(header)) {
@@ -100,6 +101,12 @@ pub fn readHttpResponse(allocator: std.mem.Allocator, reader: *std.Io.Reader) !H
         },
     };
     return .{ .status = status, .body = body, .location = location };
+}
+
+pub fn readConnectResponseStatus(allocator: std.mem.Allocator, reader: *std.Io.Reader) !u16 {
+    const final = try readFinalHeader(allocator, reader);
+    allocator.free(final.header);
+    return final.status;
 }
 
 pub fn readHttpBodyToFileSha256OrRedirect(allocator: std.mem.Allocator, file: std.Io.File, reader: *std.Io.Reader) !FileFetchResult {
@@ -180,7 +187,7 @@ fn readHeader(allocator: std.mem.Allocator, reader: *std.Io.Reader) ![]u8 {
         const b = try reader.takeByte();
         try out.append(allocator, b);
         if (std.mem.endsWith(u8, out.items, "\r\n\r\n")) break;
-        if (out.items.len > 64 * 1024) return error.HttpResponseTooLarge;
+        if (out.items.len > max_header_bytes) return error.HttpResponseTooLarge;
     }
     return out.toOwnedSlice(allocator);
 }
@@ -274,7 +281,7 @@ fn readChunked(allocator: std.mem.Allocator, reader: *std.Io.Reader) ![]u8 {
         const size_text = std.mem.sliceTo(line_buf[0..n], ';');
         const size = try std.fmt.parseInt(usize, std.mem.trim(u8, size_text, " \t"), 16);
         if (size == 0) {
-            while (try readLine(reader, &line_buf) != 0) {}
+            try drainChunkedTrailers(reader);
             break;
         }
         const old = out.items.len;
@@ -296,7 +303,7 @@ fn readChunkedToFileSha256(file: std.Io.File, reader: *std.Io.Reader, hasher: *s
         const size_text = std.mem.sliceTo(line_buf[0..n], ';');
         const size = try std.fmt.parseInt(usize, std.mem.trim(u8, size_text, " \t"), 16);
         if (size == 0) {
-            while (try readLine(reader, &line_buf) != 0) {}
+            try drainChunkedTrailers(reader);
             break;
         }
         if (size > max_response_body_bytes - total) return error.HttpResponseTooLarge;
@@ -305,6 +312,17 @@ fn readChunkedToFileSha256(file: std.Io.File, reader: *std.Io.Reader, hasher: *s
         var crlf: [2]u8 = undefined;
         try reader.readSliceAll(&crlf);
         if (!std.mem.eql(u8, &crlf, "\r\n")) return error.InvalidHttpResponse;
+    }
+}
+
+fn drainChunkedTrailers(reader: *std.Io.Reader) !void {
+    var line_buf: [4096]u8 = undefined;
+    var total: usize = 0;
+    while (true) {
+        const len = try readLine(reader, &line_buf);
+        total += len + 2; // Include the CRLF delimiter in the trailer budget.
+        if (total > max_header_bytes) return error.HttpResponseTooLarge;
+        if (len == 0) return;
     }
 }
 
