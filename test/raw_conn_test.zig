@@ -24,12 +24,29 @@ test "shutdown wakeup interrupts writes with a full POSIX socket send buffer" {
     var plain = net.writerWithTimeout(stream, &.{}, &timeout_ms);
     try plain.interface.writeAll("a");
 
-    timeout_ms = 5_000;
-    var output = net.writerWithTimeout(stream, &.{}, &timeout_ms);
-    try output.interface.writeAll("b");
-
     const saved_flags = std.c.fcntl(fds[0], std.posix.F.GETFL, @as(c_int, 0));
     if (saved_flags < 0) return std.posix.unexpectedErrno(std.posix.errno(saved_flags));
+
+    timeout_ms = 5_000;
+    var buffer: [1]u8 = undefined;
+    var output = net.writerWithTimeout(stream, &buffer, &timeout_ms);
+    try output.interface.writeAll("b");
+    var parts = [_][]const u8{ "", "c", "de" };
+    try output.interface.writeSplatAll(&parts, 2);
+    var without_splat = [_][]const u8{ "f", "unused" };
+    try output.interface.writeSplatAll(&without_splat, 0);
+    try output.interface.flush();
+    const expected = "abcdedef";
+    var received: [expected.len]u8 = undefined;
+    const peer: net.Stream = .{ .socket = .{
+        .handle = fds[1],
+        .address = stream.socket.address,
+    } };
+    var input = net.readerWithTimeout(peer, &.{}, &timeout_ms);
+    try input.interface.readSliceAll(&received);
+    try std.testing.expectEqualStrings(expected, &received);
+    try std.testing.expectEqual(saved_flags, std.c.fcntl(fds[0], std.posix.F.GETFL));
+
     const nonblock_flags = saved_flags | @as(c_int, @bitCast(std.posix.O{ .NONBLOCK = true }));
     const set_rc = std.c.fcntl(fds[0], std.posix.F.SETFL, nonblock_flags);
     if (set_rc != 0) return std.posix.unexpectedErrno(std.posix.errno(set_rc));
@@ -60,14 +77,25 @@ test "shutdown wakeup interrupts writes with a full POSIX socket send buffer" {
     };
     try std.testing.expectEqual(0, try std.posix.poll(&write_poll, 0));
 
+    output = net.writerWithTimeout(stream, &.{}, &timeout_ms);
     timeout_ms = 1;
     try std.testing.expectError(error.WriteFailed, output.interface.writeAll("c"));
     try std.testing.expectEqual(error.Unexpected, output.err.?);
+    try std.testing.expectEqual(saved_flags, std.c.fcntl(fds[0], std.posix.F.GETFL));
 
     timeout_ms = 5_000;
-    compat.notifyShutdownFromSignal();
+    const signal = try std.Thread.spawn(.{}, signalShutdownAfterDelay, .{});
+    defer signal.join();
+    const start = compat.monotonicMilliTimestamp();
     try std.testing.expectError(error.WriteFailed, output.interface.writeAll("c"));
     try std.testing.expectEqual(error.Canceled, output.err.?);
+    try std.testing.expect(compat.monotonicMilliTimestamp() - start < 2_000);
+    try std.testing.expectEqual(saved_flags, std.c.fcntl(fds[0], std.posix.F.GETFL));
+}
+
+fn signalShutdownAfterDelay() void {
+    compat.sleep(20 * std.time.ns_per_ms);
+    compat.notifyShutdownFromSignal();
 }
 
 test "tls ca bundle storage is per connection" {
