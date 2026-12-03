@@ -161,31 +161,38 @@ test "FreeBSD snapshot samples memory, uptime, processes and CPU" {
 }
 
 test "FreeBSD connection counts preserve both successful counts" {
+    var cache: freebsd.ConnectionCache = .{};
     const counter = socketCounter(12, 5);
-    const info = try freebsd.collectConnectionsWith(std.testing.allocator, counter);
+    const info = try freebsd.collectConnectionsWith(&cache, std.testing.allocator, counter);
     try std.testing.expectEqual(@as(u64, 12), info.tcp);
     try std.testing.expectEqual(@as(u64, 5), info.udp);
+    try std.testing.expectEqual(info, cache.entry.?.value);
 }
 
-test "FreeBSD connection counts preserve UDP when TCP fails" {
+test "FreeBSD connection counts preserve UDP when TCP fails without caching" {
+    var cache: freebsd.ConnectionCache = .{};
     const counter = socketCounter(error.TcpCountFailed, 5);
-    const info = try freebsd.collectConnectionsWith(std.testing.allocator, counter);
+    const info = try freebsd.collectConnectionsWith(&cache, std.testing.allocator, counter);
     try std.testing.expectEqual(@as(u64, 0), info.tcp);
     try std.testing.expectEqual(@as(u64, 5), info.udp);
+    try std.testing.expect(cache.entry == null);
 }
 
-test "FreeBSD connection counts preserve TCP when UDP fails" {
+test "FreeBSD connection counts preserve TCP when UDP fails without caching" {
+    var cache: freebsd.ConnectionCache = .{};
     const counter = socketCounter(12, error.UdpCountFailed);
-    const info = try freebsd.collectConnectionsWith(std.testing.allocator, counter);
+    const info = try freebsd.collectConnectionsWith(&cache, std.testing.allocator, counter);
     try std.testing.expectEqual(@as(u64, 12), info.tcp);
     try std.testing.expectEqual(@as(u64, 0), info.udp);
+    try std.testing.expect(cache.entry == null);
 }
 
 test "FreeBSD connection counts return an error when both protocols fail" {
+    var cache: freebsd.ConnectionCache = .{};
     const counter = socketCounter(error.TcpCountFailed, error.UdpCountFailed);
     try std.testing.expectError(
         error.TcpCountFailed,
-        freebsd.collectConnectionsWith(std.testing.allocator, counter),
+        freebsd.collectConnectionsWith(&cache, std.testing.allocator, counter),
     );
 }
 

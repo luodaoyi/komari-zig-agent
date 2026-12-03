@@ -3,46 +3,55 @@ const darwin = @import("platform_darwin");
 
 const allocator = std.testing.allocator;
 
-test "Darwin connection collection preserves UDP when TCP fails" {
-    const info = try darwin.collectConnectionsForTest(allocator, tcpFailed, countUdp);
+test "Darwin connection collection preserves UDP when TCP fails without caching" {
+    var cache: darwin.ConnectionCache = .{};
+    const info = try darwin.collectConnectionsForTest(&cache, allocator, tcpFailed, countUdp);
     try std.testing.expectEqual(@as(u64, 0), info.tcp);
     try std.testing.expectEqual(@as(u64, 7), info.udp);
+    try std.testing.expect(cache.entry == null);
 }
 
-test "Darwin connection collection preserves TCP when UDP fails" {
-    const info = try darwin.collectConnectionsForTest(allocator, countTcp, udpFailed);
+test "Darwin connection collection preserves TCP when UDP fails without caching" {
+    var cache: darwin.ConnectionCache = .{};
+    const info = try darwin.collectConnectionsForTest(&cache, allocator, countTcp, udpFailed);
     try std.testing.expectEqual(@as(u64, 11), info.tcp);
     try std.testing.expectEqual(@as(u64, 0), info.udp);
+    try std.testing.expect(cache.entry == null);
 }
 
 test "Darwin connection collection preserves both successful counts" {
-    const info = try darwin.collectConnectionsForTest(allocator, countTcp, countUdp);
+    var cache: darwin.ConnectionCache = .{};
+    const info = try darwin.collectConnectionsForTest(&cache, allocator, countTcp, countUdp);
     try std.testing.expectEqual(@as(u64, 11), info.tcp);
     try std.testing.expectEqual(@as(u64, 7), info.udp);
+    try std.testing.expectEqual(info, cache.entry.?.value);
 }
 
 test "Darwin connection collection returns the first error when both counters fail" {
+    var cache: darwin.ConnectionCache = .{};
     try std.testing.expectError(
         error.SysctlFailed,
-        darwin.collectConnectionsForTest(allocator, tcpFailed, udpFailed),
+        darwin.collectConnectionsForTest(&cache, allocator, tcpFailed, udpFailed),
     );
 }
 
 test "Darwin connection collection propagates TCP allocation failure immediately" {
+    var cache: darwin.ConnectionCache = .{};
     try std.testing.expectError(
         error.OutOfMemory,
-        darwin.collectConnectionsForTest(allocator, outOfMemory, unexpectedCounter),
+        darwin.collectConnectionsForTest(&cache, allocator, outOfMemory, unexpectedCounter),
     );
 }
 
 test "Darwin connection collection propagates UDP allocation failure" {
+    var cache: darwin.ConnectionCache = .{};
     try std.testing.expectError(
         error.OutOfMemory,
-        darwin.collectConnectionsForTest(allocator, countTcp, outOfMemory),
+        darwin.collectConnectionsForTest(&cache, allocator, countTcp, outOfMemory),
     );
     try std.testing.expectError(
         error.OutOfMemory,
-        darwin.collectConnectionsForTest(allocator, tcpFailed, outOfMemory),
+        darwin.collectConnectionsForTest(&cache, allocator, tcpFailed, outOfMemory),
     );
 }
 
