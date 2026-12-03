@@ -62,12 +62,41 @@ fn runCommandDetailedWindows(allocator: std.mem.Allocator, command: []const u8) 
         work_allocator.free(script_path);
     }
 
-    const result = try compat.runOutputWindows(work_allocator, &.{ "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path }, max_command_output_bytes);
-    defer work_allocator.free(result.stdout);
+    const io = std.Options.debug_io;
+    var child = try compat.spawnWindowsInheritStdin(
+        work_allocator,
+        &.{ "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path },
+        null,
+    );
+    defer child.stdout.close(io);
+    defer compat.closeWindowsProcessHandles(&child.process);
 
+    var child_reaped = false;
+    errdefer if (!child_reaped) {
+        compat.terminateWindowsProcess(child.process.process, 1);
+        _ = compat.waitWindowsProcess(child.process.process, 2000);
+    };
+
+    var out = std.Io.Writer.Allocating.init(allocator);
+    defer out.deinit();
+    var normalizer: CrlfNormalizer = .{};
+    var total: usize = 0;
+    var buf: [8192]u8 = undefined;
+    while (true) {
+        const n = child.stdout.readStreaming(io, &.{&buf}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        try writeCommandOutputChunk(&out, &normalizer, &total, buf[0..n]);
+    }
+    try normalizer.finish(&out.writer);
+
+    if (!compat.waitWindowsProcess(child.process.process, std.math.maxInt(u32))) return error.CommandFailed;
+    child_reaped = true;
+    const exit_code = try child.process.exitCode();
     return .{
-        .output = try normalizeCommandOutput(allocator, result.stdout),
-        .exit_code = exitCode(result.term),
+        .output = try out.toOwnedSlice(),
+        .exit_code = exit_code,
     };
 }
 
@@ -120,27 +149,45 @@ fn runCommandDetailedPosix(allocator: std.mem.Allocator, command: []const u8) !C
 
     var out = std.Io.Writer.Allocating.init(allocator);
     errdefer out.deinit();
+    var normalizer: CrlfNormalizer = .{};
     var total: usize = 0;
     var buf: [8192]u8 = undefined;
     while (true) {
         const n = try std.posix.read(out_read.?, &buf);
         if (n == 0) break;
-        if (total + n > max_command_output_bytes) return error.StreamTooLong;
-        try out.writer.writeAll(buf[0..n]);
-        total += n;
+        try writeCommandOutputChunk(&out, &normalizer, &total, buf[0..n]);
     }
+    try normalizer.finish(&out.writer);
     compat.closeFd(out_read.?);
     out_read = null;
 
     const waited = try compat.waitPid(pid, 0);
     child_reaped = true;
-    const raw = try out.toOwnedSlice();
-    defer allocator.free(raw);
     return .{
-        .output = try normalizeCommandOutput(allocator, raw),
+        .output = try out.toOwnedSlice(),
         .exit_code = exitCodeFromStatus(waited.status),
     };
 }
+
+fn writeCommandOutputChunk(
+    out: *std.Io.Writer.Allocating,
+    normalizer: *CrlfNormalizer,
+    total: *usize,
+    chunk: []const u8,
+) !void {
+    total.* += chunk.len;
+    if (total.* > max_command_output_bytes) return error.StreamTooLong;
+
+    // Reserve space for raw bytes, including any CR held by the normalizer.
+    const needed = out.writer.end + chunk.len + @intFromBool(normalizer.pending_cr);
+    if (needed > out.writer.buffer.len) {
+        const grown = @max(needed, @max(@as(usize, 8192), out.writer.buffer.len *| 2));
+        try out.ensureTotalCapacityPrecise(@min(max_command_output_bytes, grown));
+    }
+    try normalizer.writeChunk(&out.writer, chunk);
+}
+
+pub const writeCommandOutputChunkForTest = writeCommandOutputChunk;
 
 pub const CommandRunner = *const fn (std.mem.Allocator, *std.process.Environ.Map, []const u8) anyerror!std.process.RunResult;
 
@@ -155,10 +202,17 @@ pub fn runCommandDetailedWithRunner(allocator: std.mem.Allocator, command: []con
     };
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
-    const merged = try std.mem.concat(allocator, u8, &.{ result.stdout, if (result.stderr.len > 0) "\n" else "", result.stderr });
-    defer allocator.free(merged);
+    const separator = if (result.stderr.len > 0) "\n" else "";
+    const capacity = result.stdout.len + separator.len + result.stderr.len;
+    var out = try std.Io.Writer.Allocating.initCapacity(allocator, capacity);
+    defer out.deinit();
+    var normalizer: CrlfNormalizer = .{};
+    try normalizer.writeChunk(&out.writer, result.stdout);
+    try normalizer.writeChunk(&out.writer, separator);
+    try normalizer.writeChunk(&out.writer, result.stderr);
+    try normalizer.finish(&out.writer);
     return .{
-        .output = try normalizeCommandOutput(allocator, merged),
+        .output = try out.toOwnedSlice(),
         .exit_code = exitCode(result.term),
     };
 }
@@ -207,19 +261,42 @@ pub fn commandFailureResult(allocator: std.mem.Allocator, err: anyerror) !Comman
     };
 }
 
-pub fn normalizeCommandOutput(allocator: std.mem.Allocator, output: []const u8) ![]const u8 {
-    var normalized: std.ArrayList(u8) = .empty;
-    defer normalized.deinit(allocator);
-    var i: usize = 0;
-    while (i < output.len) : (i += 1) {
-        if (output[i] == '\r' and i + 1 < output.len and output[i + 1] == '\n') {
-            try normalized.append(allocator, '\n');
-            i += 1;
-        } else {
-            try normalized.append(allocator, output[i]);
+/// Replaces CRLF pairs with LF while retaining bare CR bytes.
+pub const CrlfNormalizer = struct {
+    pending_cr: bool = false,
+
+    /// Writes a chunk, holding its final CR until the next byte is known.
+    pub fn writeChunk(self: *CrlfNormalizer, writer: anytype, chunk: []const u8) !void {
+        if (chunk.len == 0) return;
+        if (self.pending_cr and chunk[0] != '\n') try writer.writeByte('\r');
+
+        const trailing_cr = chunk[chunk.len - 1] == '\r';
+        var remaining = chunk[0 .. chunk.len - @intFromBool(trailing_cr)];
+        while (std.mem.indexOf(u8, remaining, "\r\n")) |index| {
+            try writer.writeAll(remaining[0..index]);
+            remaining = remaining[index + 1 ..];
         }
+        try writer.writeAll(remaining);
+        self.pending_cr = trailing_cr;
     }
-    return normalized.toOwnedSlice(allocator);
+
+    /// Flushes a bare CR at the end of the stream.
+    pub fn finish(self: *CrlfNormalizer, writer: anytype) !void {
+        if (!self.pending_cr) return;
+        try writer.writeByte('\r');
+        self.pending_cr = false;
+    }
+};
+
+pub fn normalizeCommandOutput(allocator: std.mem.Allocator, output: []const u8) ![]const u8 {
+    if (std.mem.indexOf(u8, output, "\r\n") == null) return allocator.dupe(u8, output);
+
+    var out = try std.Io.Writer.Allocating.initCapacity(allocator, output.len);
+    defer out.deinit();
+    var normalizer: CrlfNormalizer = .{};
+    try normalizer.writeChunk(&out.writer, output);
+    try normalizer.finish(&out.writer);
+    return out.toOwnedSlice();
 }
 
 fn createWindowsTaskScript(allocator: std.mem.Allocator, command: []const u8) ![]const u8 {

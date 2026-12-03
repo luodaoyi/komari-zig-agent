@@ -263,7 +263,7 @@ fn uploadBasicInfoOnce(allocator: std.mem.Allocator, cfg: config.Config, allow_e
     const info_json = try basic_info.allocBasicInfoJson(scratch, info, true, true);
     try stdout.print("Basic info ready: {d} bytes\n", .{info_json.len});
     debug.log("basic info prepared: upload_bytes={d} final_ipv4={s} final_ipv6={s}", .{ info_json.len, info.ipv4, info.ipv6 });
-    try basic_info.upload(scratch, cfg, info);
+    try basic_info.uploadPrepared(scratch, cfg, info, info_json);
 }
 
 fn runForegroundBasicInfoUpload(

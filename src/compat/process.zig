@@ -12,10 +12,23 @@ pub const RunOutputResult = struct {
 pub const WindowsProcessHandles = struct {
     process: windows.HANDLE,
     thread: windows.HANDLE,
+
+    /// Returns the exit code of a completed process, clamped to the child term range.
+    pub fn exitCode(self: WindowsProcessHandles) !u8 {
+        var exit_code: windows.DWORD = undefined;
+        if (GetExitCodeProcess(self.process, &exit_code) == .FALSE) return error.CommandFailed;
+        return @intCast(@min(exit_code, 255));
+    }
 };
 
 pub const WindowsPipedChild = struct {
     stdin: std.Io.File,
+    stdout: std.Io.File,
+    process: WindowsProcessHandles,
+};
+
+/// A Windows child with inherited stdin and a merged stdout and stderr pipe.
+pub const WindowsOutputChild = struct {
     stdout: std.Io.File,
     process: WindowsProcessHandles,
 };
@@ -65,6 +78,16 @@ pub fn runOutputWindows(allocator: std.mem.Allocator, argv: []const []const u8, 
 pub fn spawnWindowsPiped(allocator: std.mem.Allocator, argv: []const []const u8, cwd: ?[]const u8) !WindowsPipedChild {
     if (builtin.os.tag != .windows) return error.UnsupportedOs;
     return spawnWindowsPipedImpl(allocator, argv, cwd);
+}
+
+/// Spawns a Windows child that reads from the parent's standard input.
+pub fn spawnWindowsInheritStdin(
+    allocator: std.mem.Allocator,
+    argv: []const []const u8,
+    cwd: ?[]const u8,
+) !WindowsOutputChild {
+    if (builtin.os.tag != .windows) return error.UnsupportedOs;
+    return spawnWindowsInheritStdinImpl(allocator, argv, cwd);
 }
 
 pub fn runIgnoreOutput(argv: []const []const u8, environ_map: ?*const std.process.Environ.Map) !std.process.Child.Term {
@@ -195,9 +218,8 @@ fn runOutputWindowsImpl(allocator: std.mem.Allocator, argv: []const []const u8, 
     read_pipe = null;
 
     if (WaitForSingleObject(process_info.hProcess, INFINITE) == WAIT_FAILED) return error.CommandFailed;
-    var exit_code: windows.DWORD = 1;
-    if (GetExitCodeProcess(process_info.hProcess, &exit_code) == .FALSE) return error.CommandFailed;
-    const child_exit: u8 = @intCast(@min(exit_code, 255));
+    const handles: WindowsProcessHandles = .{ .process = process_info.hProcess, .thread = process_info.hThread };
+    const child_exit = try handles.exitCode();
 
     return .{
         .term = .{ .exited = child_exit },
@@ -266,6 +288,63 @@ fn spawnWindowsPipedImpl(allocator: std.mem.Allocator, argv: []const []const u8,
 
     return .{
         .stdin = .{ .handle = stdin_write, .flags = .{ .nonblocking = false } },
+        .stdout = .{ .handle = stdout_read, .flags = .{ .nonblocking = false } },
+        .process = .{ .process = process_info.hProcess, .thread = process_info.hThread },
+    };
+}
+
+fn spawnWindowsInheritStdinImpl(
+    allocator: std.mem.Allocator,
+    argv: []const []const u8,
+    cwd: ?[]const u8,
+) !WindowsOutputChild {
+    if (argv.len == 0) return error.InvalidArgs;
+
+    const command_line = try makeWindowsCommandLine(allocator, argv);
+    defer allocator.free(command_line);
+    const cwd_w = if (cwd) |path| try std.unicode.wtf8ToWtf16LeAllocZ(allocator, path) else null;
+    defer if (cwd_w) |path| allocator.free(path);
+
+    var stdout_read: windows.HANDLE = undefined;
+    var stdout_write: windows.HANDLE = undefined;
+    var security = windows.SECURITY_ATTRIBUTES{
+        .nLength = @sizeOf(windows.SECURITY_ATTRIBUTES),
+        .lpSecurityDescriptor = null,
+        .bInheritHandle = .TRUE,
+    };
+    if (CreatePipe(&stdout_read, &stdout_write, &security, 0) == .FALSE) {
+        return error.CommandFailed;
+    }
+    errdefer windows.CloseHandle(stdout_read);
+    errdefer windows.CloseHandle(stdout_write);
+
+    if (SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0) == .FALSE) {
+        return error.CommandFailed;
+    }
+
+    var startup = std.mem.zeroes(windows.STARTUPINFOW);
+    startup.cb = @sizeOf(windows.STARTUPINFOW);
+    startup.dwFlags = windows.STARTF_USESTDHANDLES;
+    startup.hStdInput = inheritedStdIn();
+    startup.hStdOutput = stdout_write;
+    startup.hStdError = stdout_write;
+
+    var process_info = std.mem.zeroes(windows.PROCESS.INFORMATION);
+    if (windows.kernel32.CreateProcessW(
+        null,
+        command_line.ptr,
+        null,
+        null,
+        .TRUE,
+        .{ .create_no_window = true },
+        null,
+        if (cwd_w) |path| path.ptr else null,
+        &startup,
+        &process_info,
+    ) == .FALSE) return error.CommandFailed;
+
+    windows.CloseHandle(stdout_write);
+    return .{
         .stdout = .{ .handle = stdout_read, .flags = .{ .nonblocking = false } },
         .process = .{ .process = process_info.hProcess, .thread = process_info.hThread },
     };

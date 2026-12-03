@@ -32,13 +32,25 @@ pub fn allocBasicInfoJson(allocator: std.mem.Allocator, info: common.BasicInfo, 
 }
 
 pub fn upload(allocator: std.mem.Allocator, cfg: anytype, info: common.BasicInfo) !void {
+    const full_info_json = try allocBasicInfoJson(allocator, info, true, true);
+    defer allocator.free(full_info_json);
+    try uploadPrepared(allocator, cfg, info, full_info_json);
+}
+
+/// Uploads a caller-owned JSON payload serialized with both optional fields enabled.
+pub fn uploadPrepared(
+    allocator: std.mem.Allocator,
+    cfg: anytype,
+    info: common.BasicInfo,
+    full_info_json: []const u8,
+) !void {
     const protocol_version = v2_state.uploadProtocolVersion();
     if (protocol_version >= 2) {
-        try uploadV2(allocator, cfg, info, true);
+        try uploadV2WithPrepared(allocator, cfg, info, full_info_json, true);
         return;
     }
 
-    try uploadV1(allocator, cfg, info);
+    try uploadV1WithPrepared(allocator, cfg, info, full_info_json);
 }
 
 pub fn initRequestedProtocolVersionForTest(protocol_version: i32) void {
@@ -54,11 +66,20 @@ pub fn uploadProtocolVersionForTest() i32 {
 }
 
 pub fn uploadV1(allocator: std.mem.Allocator, cfg: anytype, info: common.BasicInfo) !void {
+    const full_info_json = try allocBasicInfoJson(allocator, info, true, true);
+    defer allocator.free(full_info_json);
+    try uploadV1WithPrepared(allocator, cfg, info, full_info_json);
+}
+
+fn uploadV1WithPrepared(
+    allocator: std.mem.Allocator,
+    cfg: anytype,
+    info: common.BasicInfo,
+    full_info_json: []const u8,
+) !void {
     const url = try http.basicInfoUrl(allocator, cfg.endpoint, cfg.token);
     defer allocator.free(url);
-    const payload = try allocBasicInfoJson(allocator, info, true, true);
-    defer allocator.free(payload);
-    http.postJson(allocator, url, payload, cfg) catch {
+    http.postJson(allocator, url, full_info_json, cfg) catch {
         const fallback = try allocBasicInfoJson(allocator, info, false, false);
         defer allocator.free(fallback);
         try http.postJson(allocator, url, fallback, cfg);
@@ -66,73 +87,64 @@ pub fn uploadV1(allocator: std.mem.Allocator, cfg: anytype, info: common.BasicIn
 }
 
 pub fn uploadV2(allocator: std.mem.Allocator, cfg: anytype, info: common.BasicInfo, include_physical_cores: bool) !void {
-    const url = try http.v2RpcUrl(allocator, cfg.endpoint, cfg.token);
-    defer allocator.free(url);
     const payload = try allocBasicInfoJson(allocator, info, true, include_physical_cores);
     defer allocator.free(payload);
+    try uploadV2WithPrepared(allocator, cfg, info, payload, include_physical_cores);
+}
+
+fn uploadV2WithPrepared(
+    allocator: std.mem.Allocator,
+    cfg: anytype,
+    info: common.BasicInfo,
+    payload: []const u8,
+    include_physical_cores: bool,
+) !void {
+    const full_info_json = if (include_physical_cores) payload else null;
+    const url = try http.v2RpcUrl(allocator, cfg.endpoint, cfg.token);
+    defer allocator.free(url);
     const rpc = try v2.allocBasicInfoNotification(allocator, payload);
     defer allocator.free(rpc);
-    const body = try maybeCompress(allocator, rpc, cfg);
-    defer allocator.free(body.body);
+    const body = try http.maybeGzipBorrowed(allocator, rpc, !cfg.disable_compression);
+    defer body.deinit(allocator);
     var headers = http.Headers{};
     if (body.compressed) headers.content_encoding = "gzip";
     const response = http.postJsonReadAuthHeaders(allocator, url, body.body, cfg, "", headers) catch |err| {
-        const attempt = v2_state.noteV2AttemptResult(2, err);
-        if (attempt.fallback) {
-            v2_state.setConnectionProtocolVersion(1);
-            try uploadV1(allocator, cfg, info);
-            return;
-        }
-        return err;
+        return handleV2UploadFailure(allocator, cfg, info, full_info_json, err);
     };
     defer allocator.free(response);
-    if (std.mem.trim(u8, response, " \t\r\n").len != 0) {
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{}) catch |err| {
-            try handleV2UploadFailure(allocator, cfg, info, err);
-            return;
-        };
-        defer parsed.deinit();
-        if (parsed.value != .object) {
-            try handleV2UploadFailure(allocator, cfg, info, error.InvalidV2Response);
-            return;
-        }
-        const object = parsed.value.object;
-        const jsonrpc = object.get("jsonrpc") orelse {
-            try handleV2UploadFailure(allocator, cfg, info, error.InvalidV2Response);
-            return;
-        };
-        if (jsonrpc != .string or !std.mem.eql(u8, jsonrpc.string, v2.Version)) {
-            try handleV2UploadFailure(allocator, cfg, info, error.InvalidV2Response);
-            return;
-        }
-        if (object.get("error")) |err_value| {
-            if (err_value != .object) {
-                try handleV2UploadFailure(allocator, cfg, info, error.InvalidV2Response);
-                return;
-            }
-            try handleV2UploadFailure(allocator, cfg, info, error.InvalidV2Response);
-            return;
-        }
-    }
+    validateV2UploadResponse(allocator, response) catch |err| {
+        return handleV2UploadFailure(allocator, cfg, info, full_info_json, err);
+    };
     v2_state.resetV2ProtocolFailures(2);
 }
 
-const GzipBody = struct {
-    body: []u8,
-    compressed: bool,
-};
-
-fn maybeCompress(allocator: std.mem.Allocator, payload: []const u8, cfg: anytype) !GzipBody {
-    const result = try http.maybeGzip(allocator, payload, !cfg.disable_compression);
-    return .{ .body = result.body, .compressed = result.compressed };
+fn validateV2UploadResponse(allocator: std.mem.Allocator, response: []const u8) !void {
+    if (std.mem.trim(u8, response, " \t\r\n").len == 0) return;
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, response, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidV2Response;
+    const object = parsed.value.object;
+    const jsonrpc = object.get("jsonrpc") orelse return error.InvalidV2Response;
+    if (jsonrpc != .string or !std.mem.eql(u8, jsonrpc.string, v2.Version)) {
+        return error.InvalidV2Response;
+    }
+    if (object.contains("error")) return error.InvalidV2Response;
 }
 
-fn handleV2UploadFailure(allocator: std.mem.Allocator, cfg: anytype, info: common.BasicInfo, err: anyerror) !void {
+fn handleV2UploadFailure(
+    allocator: std.mem.Allocator,
+    cfg: anytype,
+    info: common.BasicInfo,
+    full_info_json: ?[]const u8,
+    err: anyerror,
+) !void {
     const attempt = v2_state.noteV2AttemptResult(2, err);
     if (attempt.fallback) {
         v2_state.setConnectionProtocolVersion(1);
-        try uploadV1(allocator, cfg, info);
-        return;
+        if (full_info_json) |prepared| {
+            return uploadV1WithPrepared(allocator, cfg, info, prepared);
+        }
+        return uploadV1(allocator, cfg, info);
     }
     return err;
 }
