@@ -20,6 +20,7 @@ pub const windows_testing = if (builtin.is_test) struct {
     pub const virtualizationFromBios = collector.virtualizationFromBios;
     pub const cpuPhysicalCoreCount = collector.cpuPhysicalCoreCount;
     pub const gpuName = collector.gpuName;
+    pub const nvidiaSmiPath = collector.nvidiaSmiPath;
     pub const virtualization = collector.virtualization;
 } else struct {};
 
@@ -184,12 +185,6 @@ const IP_ADAPTER_ADDRESSES_LH = extern struct {
     Ipv6IfIndex: u32,
     ZoneIndices: [16]u32,
     FirstPrefix: ?*anyopaque,
-};
-
-const InterfaceCounter = struct {
-    name: []const u8,
-    in_octets: u64,
-    out_octets: u64,
 };
 
 const TH32CS_SNAPPROCESS: windows.DWORD = 0x00000002;
@@ -417,13 +412,25 @@ pub fn monitoringDiskList(allocator: std.mem.Allocator, include_mountpoints: []c
 }
 
 pub fn interfaceList(allocator: std.mem.Allocator, include_nics: []const u8, exclude_nics: []const u8) ![]const []const u8 {
-    const counters = try collectInterfaceCounters(allocator);
-    defer freeInterfaceCounters(allocator, counters);
+    var table_ptr: ?*MIB_IF_TABLE2 = null;
+    if (GetIfTable2(&table_ptr) != 0) return error.WinApiFailed;
+    const table = table_ptr orelse return error.WinApiFailed;
+    defer FreeMibTable(table);
+    const rows: [*]const MIB_IF_ROW2 = @ptrCast(&table.Table[0]);
 
     var out: std.ArrayList([]const u8) = .empty;
-    for (counters) |counter| {
-        if (!common.shouldIncludeNetworkInterface(counter.name, include_nics, exclude_nics, .windows)) continue;
-        try out.append(allocator, try allocator.dupe(u8, counter.name));
+    errdefer {
+        for (out.items) |name| allocator.free(name);
+        out.deinit(allocator);
+    }
+
+    var utf8: [1024]u8 = undefined;
+    for (0..table.NumEntries) |i| {
+        const name = interfaceName(&rows[i], &utf8) orelse continue;
+        if (!common.shouldIncludeNetworkInterface(name, include_nics, exclude_nics, .windows))
+            continue;
+        try out.ensureUnusedCapacity(allocator, 1);
+        out.appendAssumeCapacity(try allocator.dupe(u8, name));
     }
     return out.toOwnedSlice(allocator);
 }
@@ -573,22 +580,29 @@ fn memoryStatus() !MEMORYSTATUSEX {
 }
 
 fn cachedDiskInfo(include_mountpoints: []const u8) !common.DiskInfo {
-    disk_mutex.lock();
-    defer disk_mutex.unlock();
-
-    const same_mountpoints = std.mem.eql(u8, disk_cache_mountpoints, include_mountpoints);
-    if (same_mountpoints) {
-        if (disk_cache.get(compat.monotonicMilliTimestamp())) |value| return value;
+    {
+        disk_mutex.lock();
+        defer disk_mutex.unlock();
+        if (std.mem.eql(u8, disk_cache_mountpoints, include_mountpoints)) {
+            if (disk_cache.get(compat.monotonicMilliTimestamp())) |value| return value;
+        }
     }
 
     const allocator = std.heap.page_allocator;
     const value = try diskInfoWithMountpoints(allocator, include_mountpoints);
-    if (!same_mountpoints) {
+
+    disk_mutex.lock();
+    defer disk_mutex.unlock();
+
+    const now_ms = compat.monotonicMilliTimestamp();
+    if (std.mem.eql(u8, disk_cache_mountpoints, include_mountpoints)) {
+        if (disk_cache.get(now_ms)) |cached| return cached;
+    } else {
         const mountpoints = try allocator.dupe(u8, include_mountpoints);
         allocator.free(disk_cache_mountpoints);
         disk_cache_mountpoints = mountpoints;
     }
-    disk_cache.put(compat.monotonicMilliTimestamp(), disk_ttl_ms, value);
+    disk_cache.put(now_ms, disk_ttl_ms, value);
     return value;
 }
 
@@ -690,33 +704,6 @@ fn updateNetworkSample(current: *common.NetworkInfo, options: common.SnapshotOpt
     };
 }
 
-fn collectInterfaceCounters(allocator: std.mem.Allocator) ![]InterfaceCounter {
-    var table_ptr: ?*MIB_IF_TABLE2 = null;
-    if (GetIfTable2(&table_ptr) != 0) return error.WinApiFailed;
-    const table = table_ptr orelse return error.WinApiFailed;
-    defer FreeMibTable(table);
-    const rows: [*]const MIB_IF_ROW2 = @ptrCast(&table.Table[0]);
-    var out: std.ArrayList(InterfaceCounter) = .empty;
-    errdefer {
-        for (out.items) |counter| allocator.free(counter.name);
-        out.deinit(allocator);
-    }
-
-    var utf8: [1024]u8 = undefined;
-    for (0..table.NumEntries) |i| {
-        const row: *const MIB_IF_ROW2 = &rows[i];
-        const name = interfaceName(row, &utf8) orelse continue;
-        try out.ensureUnusedCapacity(allocator, 1);
-        out.appendAssumeCapacity(.{
-            .name = try allocator.dupe(u8, name),
-            .in_octets = row.InOctets,
-            .out_octets = row.OutOctets,
-        });
-    }
-
-    return out.toOwnedSlice(allocator);
-}
-
 fn interfaceName(row: *const MIB_IF_ROW2, utf8: *[1024]u8) ?[]const u8 {
     if (!interfacePassesPreFilter(row)) return null;
     const alias_end = compat.utf16BufLen(&row.Alias);
@@ -738,11 +725,6 @@ fn interfacePassesPreFilter(row: *const MIB_IF_ROW2) bool {
     if ((row.InterfaceAndOperStatusFlags & IF_ROW_FILTER_INTERFACE) != 0) return false;
     if (row.Type == IF_TYPE_SOFTWARE_LOOPBACK) return false;
     return row.AccessType != NET_IF_ACCESS_LOOPBACK;
-}
-
-fn freeInterfaceCounters(allocator: std.mem.Allocator, counters: []InterfaceCounter) void {
-    for (counters) |counter| allocator.free(counter.name);
-    allocator.free(counters);
 }
 
 var connection_mutex: compat.Mutex = .{};
@@ -930,11 +912,53 @@ fn detailedGpuJson(allocator: std.mem.Allocator) ![]const u8 {
     return allocator.dupe(u8, try result);
 }
 
+const NvidiaSmiLocation = enum { SystemRoot, ProgramFiles };
+
+fn nvidiaSmiPath(
+    allocator: std.mem.Allocator,
+    location: NvidiaSmiLocation,
+    directory: []const u8,
+) !?[]const u8 {
+    if (directory.len < 3 or !std.ascii.isAlphabetic(directory[0]) or directory[1] != ':')
+        return null;
+    if (directory[2] != '\\' and directory[2] != '/') return null;
+    const subpath = switch (location) {
+        .SystemRoot => "System32\\nvidia-smi.exe",
+        .ProgramFiles => "NVIDIA Corporation\\NVSMI\\nvidia-smi.exe",
+    };
+    return try std.fs.path.join(allocator, &.{ directory, subpath });
+}
+
+fn resolveNvidiaSmi(allocator: std.mem.Allocator) ![]const u8 {
+    for ([_]NvidiaSmiLocation{ .SystemRoot, .ProgramFiles }) |location| {
+        const directory = compat.getEnvVarOwned(allocator, @tagName(location)) catch |err|
+            switch (err) {
+                error.EnvironmentVariableMissing => continue,
+                else => return err,
+            };
+        defer allocator.free(directory);
+
+        const path = (try nvidiaSmiPath(allocator, location, directory)) orelse continue;
+        const stat = compat.statFile(path) catch |err| {
+            allocator.free(path);
+            switch (err) {
+                error.FileNotFound, error.NotDir, error.IsDir => continue,
+                else => return err,
+            }
+        };
+        if (stat.kind == .file) return path;
+        allocator.free(path);
+    }
+    return error.CommandFailed;
+}
+
 fn queryDetailedGpuJson(allocator: std.mem.Allocator) ![]const u8 {
+    const executable = try resolveNvidiaSmi(allocator);
+    defer allocator.free(executable);
     const result = try compat.runOutputWindows(
         allocator,
         &.{
-            "nvidia-smi.exe",
+            executable,
             "--query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu",
             "--format=csv,noheader,nounits",
         },
