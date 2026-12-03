@@ -22,6 +22,16 @@ pub const posix_motd_command =
 extern "c" fn openpty(amaster: *c_int, aslave: *c_int, name: ?[*]u8, termp: ?*const anyopaque, winp: ?*const std.posix.winsize) c_int;
 extern "c" fn ioctl(fd: std.posix.fd_t, request: c_ulong, ...) c_int;
 
+const windows = std.os.windows;
+extern "kernel32" fn CancelSynchronousIo(thread: windows.HANDLE) callconv(.winapi) windows.BOOL;
+extern "kernel32" fn ReadFile(
+    file: windows.HANDLE,
+    buffer: [*]u8,
+    len: windows.DWORD,
+    read: *windows.DWORD,
+    overlapped: ?*anyopaque,
+) callconv(.winapi) windows.BOOL;
+
 pub fn startDisabledMessage() []const u8 {
     return "\n\nWeb SSH is disabled by default. Enable it explicitly with --enable-web-ssh.";
 }
@@ -319,11 +329,6 @@ fn startLegacySession(allocator: std.mem.Allocator, cfg: anytype, request_id: []
     const url = try http.terminalWsUrl(allocator, cfg.endpoint, cfg.token, request_id);
     defer allocator.free(url);
     const ws = try ws_client.connect(allocator, url, cfg);
-    ws.acquire();
-    defer ws.release(allocator);
-    var out_thread: ?std.Thread = null;
-    // Close the shell and transport first so the output worker can leave blocking I/O.
-    defer if (out_thread) |thread| thread.join();
     defer ws.close(allocator);
 
     if (cfg.disable_web_ssh) {
@@ -337,12 +342,30 @@ fn startLegacySession(allocator: std.mem.Allocator, cfg: anytype, request_id: []
         try ws.writeText(message);
         return;
     };
-    defer session.close();
+    var output_state: LegacyOutputState = .{};
+    var out_thread: ?std.Thread = null;
+    defer {
+        session.closeInput();
+        session.closeProcess();
+        ws.shutdown();
+        output_state.stop.store(true, .release);
+        if (out_thread) |thread| {
+            if (builtin.os.tag == .windows) {
+                // A cancel can miss the read if the worker has passed its stop check.
+                while (!output_state.done.load(.acquire)) {
+                    cancelLegacyOutputRead(thread);
+                    compat.sleep(1 * std.time.ns_per_ms);
+                }
+            }
+            thread.join();
+        }
+        session.output.close(std.Options.debug_io);
+    }
 
     out_thread = try std.Thread.spawn(
         .{ .stack_size = thread_stacks.terminal_worker_stack_size },
         legacyPipeShellOutput,
-        .{ session.output, ws },
+        .{ session.output, ws, &output_state },
     );
 
     while (true) {
@@ -373,14 +396,19 @@ const ShellSession = struct {
         return startPipeFallback(allocator);
     }
 
-    fn close(self: *ShellSession) void {
-        self.gracefulShutdown();
-        self.closeForced();
+    fn closeForced(self: *ShellSession) void {
+        self.closeProcess();
+        self.closeInput();
+        self.output.close(std.Options.debug_io);
+    }
+
+    fn closeInput(self: *ShellSession) void {
+        if (self.input.handle != self.output.handle) self.input.close(std.Options.debug_io);
     }
 
     /// Do not enqueue an exit command into a backpressured terminal before
     /// signalling the process; that can prevent cleanup from ever starting.
-    fn closeForced(self: *ShellSession) void {
+    fn closeProcess(self: *ShellSession) void {
         if (builtin.os.tag == .windows) {
             if (!compat.waitWindowsProcess(self.pid.process, 2000)) {
                 compat.terminateWindowsProcess(self.pid.process, 1);
@@ -403,24 +431,6 @@ const ShellSession = struct {
                 _ = compat.waitPid(self.pid, 0) catch {};
             }
         }
-        if (self.input.handle != self.output.handle) self.input.close(std.Options.debug_io);
-        self.output.close(std.Options.debug_io);
-    }
-
-    fn gracefulShutdown(self: *ShellSession) void {
-        var buf: [256]u8 = undefined;
-        var writer = compat.fileWriter(self.input, &buf);
-        defer writer.flush() catch {};
-        var i: u8 = 0;
-        while (i < 3) : (i += 1) {
-            writer.writeAll(&.{3}) catch return;
-            compat.sleep(50 * std.time.ns_per_ms);
-        }
-        compat.sleep(200 * std.time.ns_per_ms);
-        writer.writeAll(&.{4}) catch {};
-        compat.sleep(100 * std.time.ns_per_ms);
-        writer.writeAll("exit\n") catch {};
-        compat.sleep(100 * std.time.ns_per_ms);
     }
 
     fn writeInput(self: *ShellSession, bytes: []const u8) !void {
@@ -741,22 +751,37 @@ fn writeInputBounded(fd: std.posix.fd_t, bytes: []const u8, ws: *const ws_client
     }
 }
 
-fn legacyPipeShellOutput(from: std.Io.File, ws: *ws_client.Client) void {
-    if (builtin.os.tag != .windows and from.handle >= 0) {
-        var buf: [4096]u8 = undefined;
-        while (true) {
-            const n = readUnixFd(from.handle, &buf) catch return;
-            if (n == 0) return;
-            ws.writeBinary(buf[0..n]) catch return;
-        }
-    }
-    var reader_buf: [4096]u8 = undefined;
-    var reader = from.reader(std.Options.debug_io, &reader_buf);
-    var buf: [4096]u8 = undefined;
-    while (true) {
-        const n = reader.interface.readSliceShort(&buf) catch return;
-        if (n == 0) return;
-        ws.writeBinary(buf[0..n]) catch return;
+const LegacyOutputState = struct {
+    stop: std.atomic.Value(bool) = .init(false),
+    done: std.atomic.Value(bool) = .init(false),
+};
+
+pub const LegacyOutputStateForTest = LegacyOutputState;
+pub const legacyPipeShellOutputForTest = legacyPipeShellOutput;
+pub const cancelLegacyOutputReadForTest = cancelLegacyOutputRead;
+
+fn cancelLegacyOutputRead(thread: std.Thread) void {
+    _ = CancelSynchronousIo(thread.getHandle());
+}
+
+// Zig's threaded file reader retries external cancellations on std.Thread workers.
+fn readWindowsSliceShort(file: windows.HANDLE, buffer: []u8) !usize {
+    var len: windows.DWORD = undefined;
+    if (ReadFile(file, buffer.ptr, @intCast(buffer.len), &len, null) == .FALSE)
+        return error.ReadFailed;
+    if (len == 0) return error.EndOfStream;
+    return len;
+}
+
+fn legacyPipeShellOutput(from: std.Io.File, ws: *ws_client.Client, state: *LegacyOutputState) void {
+    defer state.done.store(true, .release);
+    var buffer: [4096]u8 = undefined;
+    while (!state.stop.load(.acquire) and !ws.isClosed()) {
+        const len = if (builtin.os.tag == .windows)
+            readWindowsSliceShort(from.handle, &buffer) catch return
+        else
+            readAvailableOutput(from, &buffer) catch return;
+        if (len != 0) ws.writeBinary(buffer[0..len]) catch return;
     }
 }
 
@@ -796,20 +821,4 @@ test "terminal recovery lease only resets on browser activity" {
     try std.testing.expect(!state.markActiveAt(304_000));
     try std.testing.expect(state.expire(304_000));
     try std.testing.expect(!state.markActiveAt(304_001));
-}
-
-fn readUnixFd(fd: std.posix.fd_t, buf: []u8) !usize {
-    while (true) {
-        const rc = std.c.read(@intCast(fd), buf.ptr, buf.len);
-        if (rc < 0) {
-            const err = @as(std.posix.E, @enumFromInt(std.c._errno().*));
-            if (err == .INTR) continue;
-            if (err == .IO or err == .AGAIN) {
-                compat.sleep(20 * std.time.ns_per_ms);
-                continue;
-            }
-            return error.ReadFailed;
-        }
-        return @intCast(rc);
-    }
 }
