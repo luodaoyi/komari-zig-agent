@@ -51,7 +51,7 @@ pub fn runOutputIgnoreStderr(
 
     const stdout_file = child.stdout orelse return error.CommandFailed;
     var reader_buf: [4096]u8 = undefined;
-    var reader = stdout_file.reader(io, &reader_buf);
+    var reader = stdout_file.readerStreaming(io, &reader_buf);
     var out = std.Io.Writer.Allocating.init(allocator);
     errdefer out.deinit();
     var total: usize = 0;

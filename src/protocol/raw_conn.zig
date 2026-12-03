@@ -12,7 +12,12 @@ pub const AddressFamily = enum {
     ipv6,
 };
 
-pub const tls_ca_bundle_storage = if (std.http.Client.disable_tls) "disabled" else "per_connection";
+pub const tls_ca_bundle_storage = if (std.http.Client.disable_tls) "disabled" else "cached";
+
+const ca_bundle_ttl_ms = 600_000;
+var ca_bundle_lock: std.Io.RwLock = .init;
+var cached_ca_bundle: std.crypto.Certificate.Bundle = .empty;
+var cached_ca_bundle_loaded_ms: ?i64 = null;
 
 /// FreeBSD CA bundle files, ordered like Go crypto/x509 root_bsd.go.
 /// Zig std only tries `/etc/ssl/cert.pem` (ziglang/zig#20516), which misses
@@ -31,7 +36,7 @@ pub const freebsd_ca_cert_dir_paths = [_][]const u8{
 
 pub const TlsBuffers = struct {
     read_buf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined,
-    write_buf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined,
+    write_buf: [2048]u8 = undefined,
 };
 
 pub const RawConn = struct {
@@ -160,12 +165,10 @@ pub const RawConn = struct {
                 return err;
             };
         } else {
-            var ca_bundle = loadCaBundle() catch |err| {
+            _ = ensureCaBundle() catch |err| {
                 debug.log("tls ca bundle load failed host={s}: {s}", .{ tls_host, @errorName(err) });
                 return err;
             };
-            defer ca_bundle.deinit(std.heap.page_allocator);
-            var ca_bundle_lock: std.Io.RwLock = .init;
             self.tls_client = std.crypto.tls.Client.init(
                 &self.stream_reader.interface,
                 &self.stream_writer.interface,
@@ -175,7 +178,7 @@ pub const RawConn = struct {
                         .gpa = std.heap.page_allocator,
                         .io = std.Options.debug_io,
                         .lock = &ca_bundle_lock,
-                        .bundle = &ca_bundle,
+                        .bundle = &cached_ca_bundle,
                     } },
                     .read_buffer = tls_bufs.read_buf[0..],
                     .write_buffer = tls_bufs.write_buf[0..],
@@ -223,6 +226,31 @@ pub const RawConn = struct {
         try self.stream_writer.interface.flush();
     }
 };
+
+fn caBundleIsFresh() bool {
+    const loaded_ms = cached_ca_bundle_loaded_ms orelse return false;
+    return cached_ca_bundle.map.count() != 0 and
+        compat.monotonicMilliTimestamp() - loaded_ms < ca_bundle_ttl_ms;
+}
+
+fn ensureCaBundle() !bool {
+    const io = std.Options.debug_io;
+    {
+        try ca_bundle_lock.lockShared(io);
+        defer ca_bundle_lock.unlockShared(io);
+        if (caBundleIsFresh()) return false;
+    }
+
+    try ca_bundle_lock.lock(io);
+    defer ca_bundle_lock.unlock(io);
+    if (caBundleIsFresh()) return false;
+
+    var previous_bundle = try loadCaBundle();
+    std.mem.swap(std.crypto.Certificate.Bundle, &cached_ca_bundle, &previous_bundle);
+    cached_ca_bundle_loaded_ms = compat.monotonicMilliTimestamp();
+    previous_bundle.deinit(std.heap.page_allocator);
+    return true;
+}
 
 fn loadCaBundle() !std.crypto.Certificate.Bundle {
     if (std.http.Client.disable_tls) return error.TlsInitializationFailed;
@@ -304,6 +332,18 @@ pub fn rescanCaBundleForTest() !void {
     if (std.http.Client.disable_tls) return;
     var bundle = try loadCaBundle();
     defer bundle.deinit(std.heap.page_allocator);
+}
+
+pub fn refreshCaBundleForTest(age_ms: i64) !bool {
+    {
+        const io = std.Options.debug_io;
+        try ca_bundle_lock.lock(io);
+        defer ca_bundle_lock.unlock(io);
+        if (cached_ca_bundle_loaded_ms != null) {
+            cached_ca_bundle_loaded_ms = compat.monotonicMilliTimestamp() - age_ms;
+        }
+    }
+    return ensureCaBundle();
 }
 
 pub fn resolveAddresses(

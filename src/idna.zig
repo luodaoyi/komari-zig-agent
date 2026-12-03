@@ -11,6 +11,8 @@ const delimiter = '-';
 
 /// IDNA and punycode helpers for normalizing outbound URLs and hosts.
 pub fn convertUrlToAscii(allocator: std.mem.Allocator, url: []const u8) ![]const u8 {
+    if (isAscii(url)) return allocator.dupe(u8, url);
+
     const scheme_end = std.mem.indexOf(u8, url, "://") orelse return convertHostToAscii(allocator, url);
     const authority_start = scheme_end + 3;
     const path_start = std.mem.indexOfScalarPos(u8, url, authority_start, '/') orelse url.len;
@@ -35,7 +37,7 @@ pub fn convertUrlToAscii(allocator: std.mem.Allocator, url: []const u8) ![]const
 }
 
 pub fn convertHostToAscii(allocator: std.mem.Allocator, host: []const u8) ![]const u8 {
-    if (host.len == 0 or std.mem.indexOfScalar(u8, host, '[') != null) return allocator.dupe(u8, host);
+    if (isAscii(host) or std.mem.indexOfScalar(u8, host, '[') != null) return allocator.dupe(u8, host);
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);

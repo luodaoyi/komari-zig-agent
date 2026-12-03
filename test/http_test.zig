@@ -290,21 +290,60 @@ test "bounded response writer enforces limit while writing" {
     );
 }
 
-test "streaming response writer saves file and returns sha256" {
+const chunked_response_without_trailer_end =
+    "HTTP/1.1 200 OK\r\n" ++
+    "Transfer-Encoding: Chunked\r\n" ++
+    "Content-Length: 0\r\n" ++
+    "\r\n" ++
+    "5\r\nhello\r\n" ++
+    "6\r\n world\r\n" ++
+    "0\r\nX-First: one\r\nX-Second: two\r\n";
+
+test "http reads chunked bodies before content length and drains all trailers" {
+    const allocator = std.testing.allocator;
+    var server = try local_http.Server.start(allocator, &.{
+        chunked_response_without_trailer_end ++ "\r\n",
+        chunked_response_without_trailer_end,
+    });
+    defer server.join() catch unreachable;
+    const url = try server.url(allocator, "/");
+    defer allocator.free(url);
+    const cfg = config.Config{ .max_retries = 0 };
+
+    const body = http.getReadCfg(allocator, url, cfg);
+    defer if (body) |value| allocator.free(value) else |_| {};
+    const truncated = http.getReadCfg(allocator, url, cfg);
+    defer if (truncated) |value| allocator.free(value) else |_| {};
+
+    try std.testing.expectEqualStrings("hello world", try body);
+    try std.testing.expectError(error.EndOfStream, truncated);
+}
+
+test "http reads close-delimited responses through EOF" {
+    const allocator = std.testing.allocator;
+    const response = "HTTP/1.1 200 OK\r\n\r\nhello world";
+    var server = try local_http.Server.start(allocator, &.{response});
+    defer server.join() catch unreachable;
+    const url = try server.url(allocator, "/");
+    defer allocator.free(url);
+
+    const body = try http.getReadCfg(allocator, url, config.Config{ .max_retries = 0 });
+    defer allocator.free(body);
+    try std.testing.expectEqualStrings("hello world", body);
+}
+
+test "streaming response writer prioritizes chunked framing, drains trailers and returns sha256" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const response =
-        "HTTP/1.1 200 OK\r\n" ++
-        "Transfer-Encoding: chunked\r\n" ++
-        "\r\n" ++
-        "5\r\nhello\r\n" ++
-        "6\r\n world\r\n" ++
-        "0\r\n\r\n";
     const digest = blk: {
         var file = try tmp.dir.createFile(std.testing.io, "body", .{ .read = true });
         defer file.close(std.testing.io);
-        break :blk try http.writeResponseToFileSha256ForTest(std.testing.allocator, response, file);
+        break :blk try http.writeResponseToFileSha256ForTest(
+            std.testing.allocator,
+            chunked_response_without_trailer_end ++ "\r\n",
+            file,
+        );
     };
 
     var expected: [32]u8 = undefined;
@@ -314,6 +353,117 @@ test "streaming response writer saves file and returns sha256" {
     const body = try tmp.dir.readFileAlloc(std.testing.io, "body", std.testing.allocator, .limited(64));
     defer std.testing.allocator.free(body);
     try std.testing.expectEqualStrings("hello world", body);
+
+    var truncated = try tmp.dir.createFile(std.testing.io, "truncated", .{});
+    defer truncated.close(std.testing.io);
+    try std.testing.expectError(error.EndOfStream, http.writeResponseToFileSha256ForTest(
+        std.testing.allocator,
+        chunked_response_without_trailer_end,
+        truncated,
+    ));
+}
+
+test "buffered and streaming responses use the same body framing" {
+    const cases = [_]struct {
+        fields_and_body: []const u8,
+        expected: anyerror![]const u8,
+    }{
+        .{
+            .fields_and_body = "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            .expected = "ok",
+        },
+        .{
+            .fields_and_body = "Content-Length: invalid\r\n" ++
+                "transfer-encoding: \t, ChUnKeD ,\t\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            .expected = "ok",
+        },
+        .{
+            .fields_and_body = "Content-Length: 2\r\ncontent-length:\t02 \r\n\r\nokextra",
+            .expected = "ok",
+        },
+        .{ .fields_and_body = "Content-Length: 0\r\n\r\n", .expected = "" },
+        .{ .fields_and_body = "X-Other: ignored\r\n\r\nok", .expected = "ok" },
+        .{
+            .fields_and_body = "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n",
+            .expected = error.UnsupportedTransferEncoding,
+        },
+        .{
+            .fields_and_body = "Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n",
+            .expected = error.UnsupportedTransferEncoding,
+        },
+        .{
+            .fields_and_body = "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+            .expected = error.UnsupportedTransferEncoding,
+        },
+        .{
+            .fields_and_body = "Transfer-Encoding: gzip\r\nContent-Length: 2\r\n\r\nok",
+            .expected = error.UnsupportedTransferEncoding,
+        },
+        .{
+            .fields_and_body = "Transfer-Encoding:\r\n\r\n",
+            .expected = error.UnsupportedTransferEncoding,
+        },
+        .{
+            .fields_and_body = "Transfer-Encoding: chunked, gzip\r\n\r\n",
+            .expected = error.UnsupportedTransferEncoding,
+        },
+        .{
+            .fields_and_body = "Content-Length: 2\r\nContent-Length: 3\r\n\r\nok",
+            .expected = error.InvalidHttpResponse,
+        },
+        .{
+            .fields_and_body = "Content-Length: 2\r\nContent-Length: +2\r\n\r\nok",
+            .expected = error.InvalidHttpResponse,
+        },
+        .{ .fields_and_body = "Content-Length: \t\r\n\r\n", .expected = error.InvalidHttpResponse },
+        .{
+            .fields_and_body = "Content-Length: 67108865\r\n\r\n",
+            .expected = error.HttpResponseTooLarge,
+        },
+        .{
+            .fields_and_body = "Content-Length: 18446744073709551616\r\n\r\n",
+            .expected = error.HttpResponseTooLarge,
+        },
+        .{
+            .fields_and_body = "Content-Length: 18446744073709551616\r\nContent-Length: 2\r\n\r\n",
+            .expected = error.InvalidHttpResponse,
+        },
+    };
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    for (cases) |case| {
+        const response = try std.mem.concat(allocator, u8, &.{
+            "HTTP/1.1 200 OK\r\n",
+            case.fields_and_body,
+        });
+        defer allocator.free(response);
+        var server = try local_http.Server.start(allocator, &.{response});
+        defer server.join() catch unreachable;
+        const addr = try net.parseIp("127.0.0.1", server.ctx.listener.socket.address.getPort());
+        const buffered = http.requestReadViaAddressesForTest(
+            allocator,
+            &.{addr},
+            "/",
+            "127.0.0.1",
+            5_000,
+        );
+        defer if (buffered) |body| allocator.free(body) else |_| {};
+
+        const file = try tmp.dir.createFile(std.testing.io, "body", .{});
+        defer file.close(std.testing.io);
+        const streamed = http.writeResponseToFileSha256ForTest(allocator, response, file);
+        if (case.expected) |expected_body| {
+            try std.testing.expectEqualStrings(expected_body, try buffered);
+            var expected_digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(expected_body, &expected_digest, .{});
+            try std.testing.expectEqual(expected_digest, try streamed);
+        } else |expected_error| {
+            try std.testing.expectError(expected_error, buffered);
+            try std.testing.expectError(expected_error, streamed);
+        }
+    }
 }
 
 test "redirect locations resolve for release asset downloads" {

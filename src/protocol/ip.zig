@@ -79,13 +79,15 @@ fn getAddressFromApis(
     finder: fn ([]const u8) ?[]const u8,
 ) ![]const u8 {
     const probe_cfg = probeConfig(cfg);
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
     for (apis) |url| {
+        defer _ = scratch.reset(.free_all);
         debug.log("public IP lookup ({s}) probing {s}", .{ @tagName(family), url });
-        const body = http.getReadCfgFamily(allocator, url, probe_cfg, family, "curl/8.0.1") catch |err| {
+        const body = http.getReadCfgFamily(scratch.allocator(), url, probe_cfg, family, "curl/8.0.1") catch |err| {
             debug.log("public IP lookup ({s}) failed via {s}: {s}", .{ @tagName(family), url, @errorName(err) });
             continue;
         };
-        defer allocator.free(body);
         if (finder(body)) |addr| {
             debug.log("public IP lookup ({s}) resolved via {s}: {s}", .{ @tagName(family), url, addr });
             return allocator.dupe(u8, addr);
@@ -93,7 +95,7 @@ fn getAddressFromApis(
         debug.log("public IP lookup ({s}) returned no parsable address via {s}", .{ @tagName(family), url });
     }
     debug.log("public IP lookup ({s}) exhausted all providers", .{@tagName(family)});
-    return allocator.dupe(u8, "");
+    return "";
 }
 
 fn probeConfig(cfg: anytype) struct {

@@ -134,12 +134,26 @@ fn signalShutdownAfterDelay() void {
     compat.notifyShutdownFromSignal();
 }
 
-test "tls ca bundle storage is per connection" {
+test "tls ca bundle storage is cached when TLS is enabled" {
     if (std.http.Client.disable_tls) {
         try std.testing.expectEqualStrings("disabled", raw_conn.tls_ca_bundle_storage);
     } else {
-        try std.testing.expectEqualStrings("per_connection", raw_conn.tls_ca_bundle_storage);
+        try std.testing.expectEqualStrings("cached", raw_conn.tls_ca_bundle_storage);
     }
+}
+
+test "tls plaintext write buffer uses 2048 bytes" {
+    const buffers: raw_conn.TlsBuffers = .{};
+    try std.testing.expectEqual(2048, buffers.write_buf.len);
+}
+
+test "tls ca cache reuses fresh roots and refreshes expired roots" {
+    if (std.http.Client.disable_tls) return;
+
+    try std.testing.expect(try raw_conn.refreshCaBundleForTest(0));
+    try std.testing.expect(!try raw_conn.refreshCaBundleForTest(300_000));
+    try std.testing.expect(try raw_conn.refreshCaBundleForTest(600_000));
+    try std.testing.expect(!try raw_conn.refreshCaBundleForTest(0));
 }
 
 test "tls ca bundle can be rescanned without global cache" {

@@ -249,7 +249,7 @@ pub fn startBackground(allocator: std.mem.Allocator, cfg: config.Config) void {
 
 fn updateLoop(allocator: std.mem.Allocator, cfg: config.Config) void {
     while (true) {
-        compat.sleep(6 * 60 * 60 * std.time.ns_per_s);
+        if (compat.waitShutdownMs(6 * 60 * 60 * std.time.ms_per_s)) return;
         // Keep honoring the pending marker inside the loop so an unconfirmed
         // replacement cannot chain into another update before it proves healthy.
         if (!canCheckForUpdates(hasPendingUpdate(allocator))) continue;
@@ -341,23 +341,44 @@ fn downloadReleaseAssetToFile(allocator: std.mem.Allocator, url: []const u8, cfg
 }
 
 fn downloadGithubUrlUnchecked(allocator: std.mem.Allocator, url: []const u8, cfg: config.Config) ![]u8 {
-    if (githubReleaseAssetUrl(url)) {
-        if (try tryDownloadGithubUrlViaProxies(allocator, url, cfg)) |body| return body;
-    }
-    if (http.getReadCfg(allocator, url, cfg)) |body| return body else |last_err| {
-        if (try tryDownloadGithubUrlViaProxies(allocator, url, cfg)) |body| return body;
-        return last_err;
-    }
+    return downloadGithubWithFallback(
+        []u8,
+        allocator,
+        url,
+        .{cfg},
+        http.getReadCfg,
+        tryDownloadGithubUrlViaProxies,
+    );
 }
 
 fn downloadGithubUrlToFileUnchecked(allocator: std.mem.Allocator, url: []const u8, cfg: config.Config, file: std.Io.File) ![32]u8 {
+    return downloadGithubWithFallback(
+        [32]u8,
+        allocator,
+        url,
+        .{ cfg, file },
+        http.getToFileSha256Cfg,
+        tryDownloadGithubUrlToFileViaProxies,
+    );
+}
+
+fn downloadGithubWithFallback(
+    comptime Result: type,
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    extra_args: anytype,
+    comptime direct: anytype,
+    comptime proxies: anytype,
+) !Result {
+    const args = .{ allocator, url } ++ extra_args;
     if (githubReleaseAssetUrl(url)) {
-        if (try tryDownloadGithubUrlToFileViaProxies(allocator, url, cfg, file)) |digest| return digest;
+        if (try @call(.auto, proxies, args)) |result| return result;
+        return @call(.auto, direct, args);
     }
-    if (http.getToFileSha256Cfg(allocator, url, cfg, file)) |digest| return digest else |last_err| {
-        if (try tryDownloadGithubUrlToFileViaProxies(allocator, url, cfg, file)) |digest| return digest;
-        return last_err;
-    }
+    return @call(.auto, direct, args) catch |direct_err| {
+        if (try @call(.auto, proxies, args)) |result| return result;
+        return direct_err;
+    };
 }
 
 fn tryDownloadGithubUrlViaProxies(allocator: std.mem.Allocator, url: []const u8, cfg: config.Config) !?[]u8 {
@@ -466,6 +487,8 @@ pub fn checksumFromSums(sums: []const u8, asset_name: []const u8) ?[]const u8 {
 pub fn githubReleaseAssetUrlForTest(url: []const u8) bool {
     return githubReleaseAssetUrl(url);
 }
+
+pub const downloadGithubWithFallbackForTest = downloadGithubWithFallback;
 
 pub fn downloadGithubUrlToFileViaProxyListForTest(allocator: std.mem.Allocator, url: []const u8, file: std.Io.File, proxies: []const []const u8) !?[32]u8 {
     return tryDownloadGithubUrlToFileViaProxyList(allocator, url, config.Config{}, file, proxies);

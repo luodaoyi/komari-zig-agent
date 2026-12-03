@@ -1,6 +1,36 @@
 const std = @import("std");
 const terminal = @import("terminal/terminal.zig");
 
+test "terminal formats heartbeat replies in the stack buffer" {
+    var buffer: [256]u8 = undefined;
+    const reply = try terminal.formatHeartbeatReply(std.testing.failing_allocator, &buffer, "42");
+    try std.testing.expect(reply.ptr == buffer[0..].ptr);
+    try std.testing.expectEqualStrings("{\"type\":\"heartbeat\",\"id\":\"42\"}", reply);
+}
+
+test "terminal JSON escapes heartbeat ids" {
+    var buffer: [256]u8 = undefined;
+    const reply = try terminal.formatHeartbeatReply(
+        std.testing.failing_allocator,
+        &buffer,
+        "quote\" slash\\ newline\n",
+    );
+    try std.testing.expectEqualStrings(
+        "{\"type\":\"heartbeat\",\"id\":\"quote\\\" slash\\\\ newline\\n\"}",
+        reply,
+    );
+}
+
+test "terminal allocates heartbeat replies that exceed the stack buffer" {
+    const allocator = std.testing.allocator;
+    const id = "x" ** 257;
+    var buffer: [256]u8 = undefined;
+    const reply = try terminal.formatHeartbeatReply(allocator, &buffer, id);
+    defer if (reply.ptr != buffer[0..].ptr) allocator.free(reply);
+    try std.testing.expect(reply.ptr != buffer[0..].ptr);
+    try std.testing.expectEqualStrings("{\"type\":\"heartbeat\",\"id\":\"" ++ id ++ "\"}", reply);
+}
+
 test "terminal parses raw, control and close inputs" {
     const allocator = std.testing.allocator;
     const cases = [_]struct {

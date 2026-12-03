@@ -58,6 +58,64 @@ test "self update identifies github release asset urls" {
     try std.testing.expect(!update.githubReleaseAssetUrlForTest("https://example.com/o/r/releases/download/v1/a"));
 }
 
+const DownloadAttempts = struct {
+    const Route = enum { direct, proxies };
+
+    attempts: std.ArrayList(Route) = .empty,
+    succeeds: ?Route = null,
+
+    fn direct(allocator: std.mem.Allocator, _: []const u8, self: *DownloadAttempts) !Route {
+        try self.attempts.append(allocator, .direct);
+        return if (self.succeeds == .direct) .direct else error.DirectFailed;
+    }
+
+    fn proxies(allocator: std.mem.Allocator, _: []const u8, self: *DownloadAttempts) !?Route {
+        try self.attempts.append(allocator, .proxies);
+        return if (self.succeeds == .proxies) .proxies else null;
+    }
+};
+
+test "self update tries each GitHub download route at most once in URL-specific order" {
+    const Route = DownloadAttempts.Route;
+    const cases = [_]struct { url: []const u8, order: [2]Route }{
+        .{
+            .url = "https://github.com/o/r/releases/download/v1/a",
+            .order = .{ .proxies, .direct },
+        },
+        .{
+            .url = "https://api.github.com/repos/o/r/releases/latest",
+            .order = .{ .direct, .proxies },
+        },
+    };
+    for (cases) |case| {
+        const outcomes = [_]?Route{ null, case.order[0], case.order[1] };
+        for (outcomes) |succeeds| {
+            const allocator = std.testing.allocator;
+            var recorder: DownloadAttempts = .{ .succeeds = succeeds };
+            defer recorder.attempts.deinit(allocator);
+            const result = update.downloadGithubWithFallbackForTest(
+                Route,
+                allocator,
+                case.url,
+                .{&recorder},
+                DownloadAttempts.direct,
+                DownloadAttempts.proxies,
+            );
+            if (succeeds) |route| {
+                try std.testing.expectEqual(route, try result);
+            } else {
+                try std.testing.expectError(error.DirectFailed, result);
+            }
+            const expected_count: usize = if (succeeds == case.order[0]) 1 else 2;
+            try std.testing.expectEqualSlices(
+                Route,
+                case.order[0..expected_count],
+                recorder.attempts.items,
+            );
+        }
+    }
+}
+
 test "self update downloads release assets through proxy using real http" {
     const responses = [_][]const u8{
         "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world",

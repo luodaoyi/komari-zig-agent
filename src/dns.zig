@@ -88,9 +88,10 @@ fn resolveHostInternal(
 
     const normalized = try normalizeDnsServer(allocator, custom_dns);
     defer allocator.free(normalized);
-    return resolveWithServers(allocator, trimmed, port, &.{normalized}, deadline_ms) catch |err| switch (err) {
-        error.Canceled, error.DeadlineExpired, error.ShutdownRequested => return err,
-        else => resolveWithServers(allocator, trimmed, port, &fallback_servers, deadline_ms),
+    const deadline = deadline_ms orelse compat.monotonicMilliTimestamp() + 10_000;
+    return resolveWithServers(allocator, trimmed, port, &.{normalized}, deadline) catch |err| switch (err) {
+        error.Canceled, error.DeadlineExpired, error.InvalidDnsName, error.ShutdownRequested => return err,
+        else => resolveWithServers(allocator, trimmed, port, &fallback_servers, deadline),
     };
 }
 
@@ -177,24 +178,27 @@ pub fn resolveAllInterruptibleWith(
 fn checkDeadline(deadline_ms: ?i64) !void {
     if (deadline_ms) |deadline| {
         try std.Options.debug_io.checkCancel();
-        if (std.Io.Timestamp.now(std.Options.debug_io, .awake).toMilliseconds() >= deadline) return error.DeadlineExpired;
+        if (compat.monotonicMilliTimestamp() >= deadline) return error.DeadlineExpired;
     }
 }
 
-fn resolveWithServers(allocator: std.mem.Allocator, host: []const u8, port: u16, servers: []const []const u8, deadline_ms: ?i64) ![]net.Address {
+fn resolveWithServers(allocator: std.mem.Allocator, host: []const u8, port: u16, servers: []const []const u8, deadline_ms: i64) ![]net.Address {
     for (servers) |server| {
         try checkDeadline(deadline_ms);
         if (queryServer(allocator, server, host, port, deadline_ms)) |addrs| {
             if (addrs.len != 0) {
+                errdefer allocator.free(addrs);
                 sortAddresses(addrs);
+                try checkDeadline(deadline_ms);
                 return addrs;
             }
             allocator.free(addrs);
         } else |err| switch (err) {
-            error.Canceled, error.DeadlineExpired, error.ShutdownRequested => return err,
+            error.Canceled, error.DeadlineExpired, error.InvalidDnsName, error.ShutdownRequested => return err,
             else => {},
         }
     }
+    try checkDeadline(deadline_ms);
     return error.DnsResolveFailed;
 }
 
@@ -202,7 +206,7 @@ pub const testing = if (builtin.is_test) struct {
     pub var server_resolver: Resolver = net.resolveAll;
 } else struct {};
 
-fn resolveServerAddress(host: []const u8, port: u16, deadline_ms: ?i64) !net.Address {
+fn resolveServerAddress(host: []const u8, port: u16, deadline_ms: i64) !net.Address {
     if (compat.isShutdownRequested()) return error.ShutdownRequested;
     try checkDeadline(deadline_ms);
 
@@ -211,11 +215,9 @@ fn resolveServerAddress(host: []const u8, port: u16, deadline_ms: ?i64) !net.Add
         if (err == error.Canceled) return err;
     }
 
-    const timeout_ms: u64 = if (deadline_ms) |deadline| blk: {
-        const remaining_ms = deadline -| compat.monotonicMilliTimestamp();
-        if (remaining_ms <= 0) return error.DeadlineExpired;
-        break :blk @intCast(remaining_ms);
-    } else 0;
+    const remaining_ms = deadline_ms - compat.monotonicMilliTimestamp();
+    if (remaining_ms <= 0) return error.DeadlineExpired;
+    const timeout_ms: u64 = @intCast(remaining_ms);
     const allocator = std.heap.page_allocator;
     const resolver = if (builtin.is_test) testing.server_resolver else net.resolveAll;
     const addresses = resolveAllInterruptibleWith(allocator, host, port, timeout_ms, resolver) catch |err| switch (err) {
@@ -227,7 +229,7 @@ fn resolveServerAddress(host: []const u8, port: u16, deadline_ms: ?i64) !net.Add
     return addresses[0];
 }
 
-fn queryServer(allocator: std.mem.Allocator, server: []const u8, host: []const u8, port: u16, deadline_ms: ?i64) ![]net.Address {
+fn queryServer(allocator: std.mem.Allocator, server: []const u8, host: []const u8, port: u16, deadline_ms: i64) ![]net.Address {
     var server_addr = net.parseIpAndPort(server) catch blk: {
         const parsed = parseHostPort(server);
         break :blk resolveServerAddress(parsed.host, parsed.port, deadline_ms) catch |err| switch (err) {
@@ -235,6 +237,7 @@ fn queryServer(allocator: std.mem.Allocator, server: []const u8, host: []const u
             else => return error.DnsServerResolveFailed,
         };
     };
+    try checkDeadline(deadline_ms);
     const addr_family = net.family(server_addr);
     const sock = try udpSocket(addr_family);
     defer compat.closeFd(sock);
@@ -271,26 +274,23 @@ fn queryType(
     id: u16,
     qtype: u16,
     out: *std.ArrayList(net.Address),
-    deadline_ms: ?i64,
+    deadline_ms: i64,
 ) !void {
     if (compat.isShutdownRequested()) return error.ShutdownRequested;
     try checkDeadline(deadline_ms);
-    const request = try buildQuery(allocator, host, id, qtype);
-    defer allocator.free(request);
+    var request_buf: [512]u8 = undefined;
+    const request = try buildQueryInto(&request_buf, host, id, qtype);
     const sa = net.sockAddr(server_addr.*);
     _ = try compat.sendTo(sock, request, sa.ptr(), sa.len);
     var fds = [_]std.posix.pollfd{
         .{ .fd = sock, .events = std.posix.POLL.IN, .revents = 0 },
         .{ .fd = compat.shutdownReadFd() orelse -1, .events = std.posix.POLL.IN, .revents = 0 },
     };
-    const wait: i32 = if (deadline_ms) |deadline|
-        @intCast(@max(0, @min(3000, deadline -| compat.monotonicMilliTimestamp())))
-    else
-        3000;
+    const remaining_ms = deadline_ms -| compat.monotonicMilliTimestamp();
+    const wait: i32 = @intCast(@max(0, @min(3000, remaining_ms)));
     const fd_count: usize = if (fds[1].fd == -1) 1 else 2;
     _ = try std.posix.poll(fds[0..fd_count], wait);
-    if ((fds[1].revents & std.posix.POLL.IN) != 0 or compat.isShutdownRequested())
-        return error.ShutdownRequested;
+    if ((fds[1].revents & std.posix.POLL.IN) != 0 or compat.isShutdownRequested()) return error.ShutdownRequested;
     try checkDeadline(deadline_ms);
     if ((fds[0].revents & std.posix.POLL.IN) == 0) return;
     var buf: [1500]u8 = undefined;
@@ -315,23 +315,29 @@ fn parseHostPort(value: []const u8) HostPort {
     return .{ .host = value, .port = 53 };
 }
 
-fn buildQuery(allocator: std.mem.Allocator, host: []const u8, id: u16, qtype: u16) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(allocator);
-    try out.appendNTimes(allocator, 0, 12);
-    std.mem.writeInt(u16, out.items[0..2], id, .big);
-    std.mem.writeInt(u16, out.items[2..4], 0x0100, .big);
-    std.mem.writeInt(u16, out.items[4..6], 1, .big);
+pub const buildQueryIntoForTest = buildQueryInto;
+
+fn buildQueryInto(buf: *[512]u8, host: []const u8, id: u16, qtype: u16) ![]const u8 {
+    // Label lengths and the root terminator use two more bytes than the dotted input.
+    if (host.len > 253) return error.InvalidDnsName;
+
+    @memset(buf[0..12], 0);
+    std.mem.writeInt(u16, buf[0..2], id, .big);
+    std.mem.writeInt(u16, buf[2..4], 0x0100, .big);
+    std.mem.writeInt(u16, buf[4..6], 1, .big);
+    var offset: usize = 12;
     var labels = std.mem.splitScalar(u8, host, '.');
     while (labels.next()) |label| {
         if (label.len == 0 or label.len > 63) return error.InvalidDnsName;
-        try out.append(allocator, @intCast(label.len));
-        try out.appendSlice(allocator, label);
+        buf[offset] = @intCast(label.len);
+        offset += 1;
+        @memcpy(buf[offset..][0..label.len], label);
+        offset += label.len;
     }
-    try out.append(allocator, 0);
-    try writeU16(&out, allocator, qtype);
-    try writeU16(&out, allocator, 1);
-    return out.toOwnedSlice(allocator);
+    buf[offset] = 0;
+    std.mem.writeInt(u16, buf[offset + 1 ..][0..2], qtype, .big);
+    std.mem.writeInt(u16, buf[offset + 3 ..][0..2], 1, .big);
+    return buf[0 .. offset + 5];
 }
 
 fn parseResponse(allocator: std.mem.Allocator, bytes: []const u8, id: u16, port: u16, out: *std.ArrayList(net.Address)) !void {
@@ -377,12 +383,6 @@ fn skipName(bytes: []const u8, start: usize) !usize {
         off += len;
         if (off > bytes.len) return error.InvalidDnsResponse;
     }
-}
-
-fn writeU16(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u16) !void {
-    var buf: [2]u8 = undefined;
-    std.mem.writeInt(u16, &buf, value, .big);
-    try out.appendSlice(allocator, &buf);
 }
 
 fn sortAddresses(addrs: []net.Address) void {

@@ -274,8 +274,9 @@ fn serveConnection(allocator: std.mem.Allocator, ws: *ws_client.Client, state: *
                     .ready => if (!state.markActive()) break,
                     .heartbeat => |id| {
                         if (!state.markActive()) break;
-                        const payload = try std.json.Stringify.valueAlloc(allocator, .{ .type = "heartbeat", .id = id }, .{});
-                        defer allocator.free(payload);
+                        var buffer: [256]u8 = undefined;
+                        const payload = try formatHeartbeatReply(allocator, &buffer, id);
+                        defer if (payload.ptr != buffer[0..].ptr) allocator.free(payload);
                         ws.writeText(payload) catch return true;
                     },
                     .input, .raw => |bytes| {
@@ -303,10 +304,26 @@ fn serveConnection(allocator: std.mem.Allocator, ws: *ws_client.Client, state: *
     return false;
 }
 
+/// Returns a slice of buffer when the encoded reply fits, otherwise an owned allocation.
+pub fn formatHeartbeatReply(
+    allocator: std.mem.Allocator,
+    buffer: *[256]u8,
+    id: []const u8,
+) error{OutOfMemory}![]u8 {
+    const reply = .{ .type = "heartbeat", .id = id };
+    return std.fmt.bufPrint(buffer, "{f}", .{std.json.fmt(reply, .{})}) catch
+        std.json.Stringify.valueAlloc(allocator, reply, .{});
+}
+
 fn startLegacySession(allocator: std.mem.Allocator, cfg: anytype, request_id: []const u8) !void {
     const url = try http.terminalWsUrl(allocator, cfg.endpoint, cfg.token, request_id);
     defer allocator.free(url);
     const ws = try ws_client.connect(allocator, url, cfg);
+    ws.acquire();
+    defer ws.release(allocator);
+    var out_thread: ?std.Thread = null;
+    // Close the shell and transport first so the output worker can leave blocking I/O.
+    defer if (out_thread) |thread| thread.join();
     defer ws.close(allocator);
 
     if (cfg.disable_web_ssh) {
@@ -322,12 +339,11 @@ fn startLegacySession(allocator: std.mem.Allocator, cfg: anytype, request_id: []
     };
     defer session.close();
 
-    ws.acquire();
-    const out_thread = std.Thread.spawn(.{ .stack_size = thread_stacks.terminal_worker_stack_size }, legacyPipeShellOutput, .{ allocator, session.output, ws }) catch |err| {
-        ws.release(allocator);
-        return err;
-    };
-    out_thread.detach();
+    out_thread = try std.Thread.spawn(
+        .{ .stack_size = thread_stacks.terminal_worker_stack_size },
+        legacyPipeShellOutput,
+        .{ session.output, ws },
+    );
 
     while (true) {
         const frame = try ws.readFrame(allocator);
@@ -725,8 +741,7 @@ fn writeInputBounded(fd: std.posix.fd_t, bytes: []const u8, ws: *const ws_client
     }
 }
 
-fn legacyPipeShellOutput(allocator: std.mem.Allocator, from: std.Io.File, ws: *ws_client.Client) void {
-    defer ws.release(allocator);
+fn legacyPipeShellOutput(from: std.Io.File, ws: *ws_client.Client) void {
     if (builtin.os.tag != .windows and from.handle >= 0) {
         var buf: [4096]u8 = undefined;
         while (true) {

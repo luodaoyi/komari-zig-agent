@@ -183,6 +183,40 @@ test "literal addresses resolve before DNS and honor expired deadlines" {
     }
 }
 
+test "DNS queries encode into the caller's stack buffer" {
+    var buf: [512]u8 = undefined;
+    const header = "\x4b\x5a\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00";
+    const name = "\x07example\x03com\x00";
+    for ([_]u16{ 1, 28 }) |qtype| {
+        const query = try dns.buildQueryIntoForTest(&buf, "example.com", 0x4b5a, qtype);
+        try std.testing.expect(query.ptr == buf[0..].ptr);
+        try std.testing.expectEqualSlices(u8, header ++ name, query[0 .. query.len - 4]);
+        try std.testing.expectEqualSlices(u8, &.{ 0, @intCast(qtype), 0, 1 }, query[query.len - 4 ..]);
+    }
+
+    const label = "a" ** 63;
+    const max_host = label ++ "." ++ label ++ "." ++ label ++ "." ++ "b" ** 61;
+    const query = try dns.buildQueryIntoForTest(&buf, max_host, 0x4b5a, 1);
+    try std.testing.expectEqual(12 + 255 + 4, query.len);
+}
+
+test "DNS query encoding rejects empty labels and oversized names" {
+    var buf: [512]u8 = undefined;
+    const label = "a" ** 63;
+    const cases = [_][]const u8{
+        "",
+        ".example",
+        "example..com",
+        "example.",
+        "a" ** 64 ++ ".com",
+        label ++ "." ++ label ++ "." ++ label ++ "." ++ "b" ** 62,
+        (label ++ ".") ** 8 ++ "b",
+    };
+    for (cases) |host| {
+        try std.testing.expectError(error.InvalidDnsName, dns.buildQueryIntoForTest(&buf, host, 1, 1));
+    }
+}
+
 test "IDNA preserves ASCII host labels and encodes Unicode labels" {
     const cases = [_]struct { []const u8, []const u8 }{
         .{ "panel.example", "panel.example" },
@@ -197,6 +231,42 @@ test "IDNA preserves ASCII host labels and encodes Unicode labels" {
         try std.testing.expectEqualStrings(row[1], actual);
     }
     try std.testing.expectError(error.InvalidUtf8, idna.convertHostToAscii(allocator, "\xff.example"));
+}
+
+test "IDNA ASCII URL and host each require only one allocation" {
+    var url_allocator = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 1 });
+    const url = "https://PANEL.example:8443/api";
+    const ascii_url = try idna.convertUrlToAscii(url_allocator.allocator(), url);
+    defer url_allocator.allocator().free(ascii_url);
+    try std.testing.expectEqualStrings(url, ascii_url);
+
+    var host_allocator = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 1 });
+    const host = "PANEL.example";
+    const ascii_host = try idna.convertHostToAscii(host_allocator.allocator(), host);
+    defer host_allocator.allocator().free(ascii_host);
+    try std.testing.expectEqualStrings(host, ascii_host);
+}
+
+test "DNS and IDNA release allocations on allocation failure" {
+    try std.testing.checkAllAllocationFailures(allocator, checkDnsAndIdna, .{});
+}
+
+fn checkDnsAndIdna(gpa: std.mem.Allocator) !void {
+    const server = try dns.normalizeDnsServer(gpa, "2001:db8::1");
+    defer gpa.free(server);
+    try std.testing.expectEqualStrings("[2001:db8::1]:53", server);
+
+    const addresses = try dns.resolveHost(gpa, "192.0.2.1", 53, "");
+    defer gpa.free(addresses);
+    try std.testing.expectEqual(1, addresses.len);
+
+    const host = try idna.convertHostToAscii(gpa, "bücher.Example");
+    defer gpa.free(host);
+    try std.testing.expectEqualStrings("xn--bcher-kva.Example", host);
+
+    const url = try idna.convertUrlToAscii(gpa, "https://bücher.Example/api");
+    defer gpa.free(url);
+    try std.testing.expectEqualStrings("https://xn--bcher-kva.Example/api", url);
 }
 
 test "IDNA URL conversion preserves components outside the host" {
