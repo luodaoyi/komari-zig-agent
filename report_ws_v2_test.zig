@@ -390,10 +390,7 @@ test "v2 seen ring forgets and re-marks a wrapped entry in FIFO order" {
     try std.testing.expect(try seen.insert(allocator, "ev-3"));
 }
 
-test "v2 response stops at capacity and accepts the overflow event after ACKs drain" {
-    const allocator = std.testing.allocator;
-    report_ws.resetV2ResponseTrackingForTest();
-    defer report_ws.resetV2ResponseTrackingForTest();
+fn fillV2AckQueue(allocator: std.mem.Allocator) !void {
     var buffer: [256]u8 = undefined;
     for (0..512) |index| {
         const prefix = if (index == 0) "long" ** 17 else "ack";
@@ -402,20 +399,19 @@ test "v2 response stops at capacity and accepts the overflow event after ACKs dr
         ), .{ prefix, index });
         try report_ws.processV2ResponseBodyForTest(allocator, .{}, body);
     }
+}
+
+test "v2 response accepts the skipped overflow event after ACKs drain" {
+    const allocator = std.testing.allocator;
+    report_ws.resetV2ResponseTrackingForTest();
+    defer report_ws.resetV2ResponseTrackingForTest();
+    try fillV2AckQueue(allocator);
+
     const overflow_event =
         \\{"id":"overflow","method":"agent.event"}
     ;
-    const batch = std.fmt.comptimePrint(v2EventFormat("{s},{s},{s}"), .{
-        \\{"id":"ack-511","method":"agent.event"}
-        ,
-        overflow_event,
-        \\{"method":"agent.terminal.request","params":{"request_id":"valid"}}
-        ,
-    });
-    // The trailing event has no ID, so capacity alone cannot prevent its dispatch.
-    var failing = try failAfterParsingV2Response(batch);
-    try report_ws.processV2ResponseBodyForTest(failing.allocator(), .{}, batch);
-    try std.testing.expect(!failing.has_induced_failure);
+    const redelivery = std.fmt.comptimePrint(v2EventFormat("{s}"), .{overflow_event});
+    try report_ws.processV2ResponseBodyForTest(allocator, .{}, redelivery);
 
     const snapshot = try report_ws.snapshotV2AckEventIDsForTest(allocator);
     defer {
@@ -423,6 +419,7 @@ test "v2 response stops at capacity and accepts the overflow event after ACKs dr
         allocator.free(snapshot);
     }
     try std.testing.expectEqual(512, snapshot.len);
+    var buffer: [256]u8 = undefined;
     for (snapshot, 0..) |id, index| {
         const prefix = if (index == 0) "long" ** 17 else "ack";
         const expected = try std.fmt.bufPrint(&buffer, "{s}-{d}", .{ prefix, index });
@@ -442,9 +439,44 @@ test "v2 response stops at capacity and accepts the overflow event after ACKs dr
     try std.testing.expect(probe_allocator.has_induced_failure);
     try expectV2Acks(&.{});
 
-    const redelivery = std.fmt.comptimePrint(v2EventFormat("{s}"), .{overflow_event});
     try report_ws.processV2ResponseBodyForTest(allocator, .{}, redelivery);
     try expectV2Acks(&.{"overflow"});
+}
+
+test "v2 full ACK queue still handles ID-less events and pending ACK redeliveries" {
+    const allocator = std.testing.allocator;
+    report_ws.resetV2ResponseTrackingForTest();
+    defer report_ws.resetV2ResponseTrackingForTest();
+    try fillV2AckQueue(allocator);
+
+    const sent = try report_ws.snapshotV2AckEventIDsForTest(allocator);
+    defer {
+        for (sent) |id| allocator.free(id);
+        allocator.free(sent);
+    }
+    try std.testing.expectEqual(512, sent.len);
+
+    const batch =
+        \\{"jsonrpc":"2.0","id":"test","result":{"events":[
+        \\{"id":"overflow","method":"agent.event"},
+        \\{"method":"agent.ping","params":{
+        \\"ping_task_id":1,"ping_type":"tcp","ping_target":"localhost:80"}},
+        \\{"id":"ack-511","method":"agent.event"}
+        \\]}}
+    ;
+    // The ping's first allocation proves dispatch reached it without starting a worker.
+    var failing = try failAfterParsingV2Response(batch);
+    try report_v2.processV2ResponseBodyWithSentAcksForTest(
+        failing.allocator(),
+        .{},
+        batch,
+        "test",
+        sent,
+    );
+    try std.testing.expect(failing.has_induced_failure);
+
+    report_v2.clearV2AckEventIDsForTest(sent);
+    try expectV2Acks(&.{"ack-511"});
 }
 
 test "v2 tracking frees long IDs on forget, backpressure and reset, including on OOM" {

@@ -76,12 +76,17 @@ test "websocket mask entropy pool refills after every 64 masks" {
     for (0..2) |_| {
         try std.testing.expectEqual(@as(usize, 256), pool.offset);
         const previous = pool.bytes;
-        for (0..64) |index| {
+        const first_mask = pool.take();
+        const first_batch = pool.bytes;
+        try std.testing.expect(!std.mem.eql(u8, &previous, &first_batch));
+        try std.testing.expectEqual(@as(usize, 4), pool.offset);
+        try std.testing.expectEqualSlices(u8, first_batch[0..4], &first_mask);
+        for (1..64) |index| {
             const mask = pool.take();
+            try std.testing.expectEqualSlices(u8, &first_batch, &pool.bytes);
             try std.testing.expectEqual(@as(usize, (index + 1) * 4), pool.offset);
-            try std.testing.expectEqualSlices(u8, pool.bytes[index * 4 ..][0..4], &mask);
+            try std.testing.expectEqualSlices(u8, first_batch[index * 4 ..][0..4], &mask);
         }
-        try std.testing.expect(!std.mem.eql(u8, &previous, &pool.bytes));
     }
 }
 

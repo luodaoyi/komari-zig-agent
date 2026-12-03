@@ -114,6 +114,9 @@ fn EventIDRing(comptime capacity: usize, comptime evict_oldest: bool) type {
     };
 }
 
+/// Processes a fixture response with the ACKs sent in its request.
+pub const processV2ResponseBodyWithSentAcksForTest = processV2ResponseBody;
+
 /// Parses a fixture response to request ID "test".
 pub fn processV2ResponseBodyForTest(allocator: std.mem.Allocator, cfg: config.Config, body: []const u8) !void {
     return processV2ResponseBody(allocator, cfg, body, "test", &.{});
@@ -134,7 +137,7 @@ pub fn postReportPayload(allocator: std.mem.Allocator, cfg: config.Config, repor
 }
 
 /// The caller frees each ID and the snapshot slice.
-pub fn snapshotV2AckEventIDsForTest(allocator: std.mem.Allocator) ![]const []const u8 {
+pub fn snapshotV2AckEventIDsForTest(allocator: std.mem.Allocator) ![][]const u8 {
     return snapshotV2AckEventIDs(allocator);
 }
 
@@ -412,8 +415,8 @@ fn processV2ResponseBodyWith(
             defer v2_ack_mutex.unlock();
             // Keep the reservation private until dispatch succeeds.
             const reserved = v2_ack_event_ids.insert(std.heap.page_allocator, event_id) catch |err| {
-                // Leave the rest of the batch for redelivery once pending ACKs drain.
-                if (err == error.AckQueueFull) break;
+                // Leave this event for redelivery once pending ACKs drain.
+                if (err == error.AckQueueFull) continue;
                 return err;
             };
             if (reserved and !dispatch(allocator, null, dispatch_context, method, params, event_id)) {
