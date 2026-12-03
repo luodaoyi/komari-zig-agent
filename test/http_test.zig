@@ -363,6 +363,58 @@ test "streaming response writer prioritizes chunked framing, drains trailers and
     ));
 }
 
+test "buffered HTTP responses skip interim headers and retain protocol switches" {
+    const allocator = std.testing.allocator;
+    const ok_response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    const continue_response = "HTTP/1.1 100 Continue\r\n\r\n";
+    const hints_response = "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n";
+    const switching_response = "HTTP/1.1 101 Switching Protocols\r\n\r\n";
+
+    const cases = [_]struct { response: []const u8, expected: anyerror![]const u8 }{
+        .{ .response = continue_response ++ ok_response, .expected = "ok" },
+        .{ .response = hints_response ++ ok_response, .expected = "ok" },
+        .{ .response = switching_response ++ ok_response, .expected = error.HttpStatusNotOk },
+        .{ .response = (continue_response ** 9) ++ ok_response, .expected = error.InvalidHttpResponse },
+        .{ .response = continue_response ++ "invalid\r\n\r\n", .expected = error.InvalidHttpResponse },
+    };
+    for (cases) |case| {
+        var server = try local_http.Server.start(allocator, &.{case.response});
+        defer server.join() catch unreachable;
+        const addr = try net.parseIp("127.0.0.1", server.ctx.listener.socket.address.getPort());
+        const body = http.requestReadViaAddressesForTest(allocator, &.{addr}, "/", "127.0.0.1", 5_000);
+        defer if (body) |value| allocator.free(value) else |_| {};
+
+        if (case.expected) |expected| {
+            try std.testing.expectEqualStrings(expected, try body);
+        } else |err| {
+            try std.testing.expectError(err, body);
+        }
+    }
+}
+
+test "streaming HTTP response skips 100 Continue before writing and hashing the body" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const digest = blk: {
+        const file = try tmp.dir.createFile(std.testing.io, "body", .{});
+        defer file.close(std.testing.io);
+        break :blk try http.writeResponseToFileSha256ForTest(
+            allocator,
+            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+            file,
+        );
+    };
+    var expected_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("ok", &expected_digest, .{});
+    try std.testing.expectEqual(expected_digest, digest);
+
+    const body = try tmp.dir.readFileAlloc(std.testing.io, "body", allocator, .limited(64));
+    defer allocator.free(body);
+    try std.testing.expectEqualStrings("ok", body);
+}
+
 test "buffered and streaming responses use the same body framing" {
     const cases = [_]struct {
         fields_and_body: []const u8,

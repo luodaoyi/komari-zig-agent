@@ -66,9 +66,10 @@ pub const FileFetchResult = union(enum) {
 };
 
 pub fn readHttpResponse(allocator: std.mem.Allocator, reader: *std.Io.Reader) !HttpResponse {
-    const header = try readHeader(allocator, reader);
+    const final = try readFinalHeader(allocator, reader);
+    const header = final.header;
     defer allocator.free(header);
-    const status = try parseStatus(header);
+    const status = final.status;
     const location = if (isRedirectStatus(status)) blk: {
         const value = headerValue(header, "Location") orelse break :blk null;
         break :blk try allocator.dupe(u8, value);
@@ -102,9 +103,10 @@ pub fn readHttpResponse(allocator: std.mem.Allocator, reader: *std.Io.Reader) !H
 }
 
 pub fn readHttpBodyToFileSha256OrRedirect(allocator: std.mem.Allocator, file: std.Io.File, reader: *std.Io.Reader) !FileFetchResult {
-    const header = try readHeader(allocator, reader);
+    const final = try readFinalHeader(allocator, reader);
+    const header = final.header;
     defer allocator.free(header);
-    const status = try parseStatus(header);
+    const status = final.status;
     if (isRedirectStatus(status)) {
         const location = headerValue(header, "Location") orelse return error.HttpRedirectMissingLocation;
         return .{ .redirect = try allocator.dupe(u8, location) };
@@ -144,6 +146,31 @@ fn readUntilEndToFileSha256(file: std.Io.File, reader: *std.Io.Reader, hasher: *
         hasher.update(buf[0..n]);
         total += n;
     }
+}
+
+fn readFinalHeader(allocator: std.mem.Allocator, reader: *std.Io.Reader) !struct {
+    header: []u8,
+    status: u16,
+} {
+    for (0..8) |_| {
+        const header = try readHeader(allocator, reader);
+        errdefer allocator.free(header);
+        const status = try parseStatus(header);
+        if (status >= 100 and status < 200 and status != 101) {
+            allocator.free(header);
+            continue;
+        }
+        return .{ .header = header, .status = status };
+    }
+    return error.InvalidHttpResponse;
+}
+
+test "readHttpResponse returns 101 Switching Protocols" {
+    const allocator = std.testing.allocator;
+    var reader: std.Io.Reader = .fixed("HTTP/1.1 101 Switching Protocols\r\n\r\n");
+    const response = try readHttpResponse(allocator, &reader);
+    defer response.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 101), response.status);
 }
 
 fn readHeader(allocator: std.mem.Allocator, reader: *std.Io.Reader) ![]u8 {
