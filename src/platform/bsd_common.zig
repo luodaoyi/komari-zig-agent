@@ -230,18 +230,22 @@ pub const DiskCache = struct {
         comptime collect: fn (std.mem.Allocator, []const u8) anyerror!common.DiskInfo,
     ) !common.DiskInfo {
         self.mutex.lock();
-        defer self.mutex.unlock();
-
-        const storage = std.heap.page_allocator;
         if (self.entry) |entry| {
             if (std.mem.eql(u8, entry.mountpoints, mountpoints) and
                 cacheFresh(compat.monotonicMilliTimestamp(), entry.collected_ms, 30_000))
             {
+                self.mutex.unlock();
                 return entry.value;
             }
         }
+        self.mutex.unlock();
+
         const value = try collect(allocator, mountpoints);
+        const storage = std.heap.page_allocator;
         const key = try storage.dupe(u8, mountpoints);
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
         if (self.entry) |entry| storage.free(entry.mountpoints);
         self.entry = .{
             .mountpoints = key,

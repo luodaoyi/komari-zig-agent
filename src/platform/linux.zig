@@ -1170,18 +1170,19 @@ pub fn resolveExecutable(allocator: std.mem.Allocator, exe: []const u8) ![]const
         return exe;
     }
 
-    executable_cache_mutex.lock();
-    defer executable_cache_mutex.unlock();
-
-    const now_ms = compat.monotonicMilliTimestamp();
     const index: usize = @intCast(std.hash.Wyhash.hash(0, exe) % executable_cache.len);
     const entry = &executable_cache[index];
+    executable_cache_mutex.lock();
+    const now_ms = compat.monotonicMilliTimestamp();
     if (entry.name_len != 0 and std.mem.eql(u8, entry.name[0..entry.name_len], exe) and
         cacheFresh(now_ms, entry.timestamp_ms, executable_cache_ttl_ms))
     {
-        const dir = entry.directory orelse return error.FileNotFound;
+        const directory = entry.directory;
+        executable_cache_mutex.unlock();
+        const dir = directory orelse return error.FileNotFound;
         return std.fs.path.join(allocator, &.{ dir, exe });
     }
+    executable_cache_mutex.unlock();
 
     var directory: ?[]const u8 = null;
     var resolved: ?[]const u8 = null;
@@ -1199,11 +1200,14 @@ pub fn resolveExecutable(allocator: std.mem.Allocator, exe: []const u8) ![]const
         }
         allocator.free(full);
     }
+
+    executable_cache_mutex.lock();
+    defer executable_cache_mutex.unlock();
     if (exe.len != 0 and exe.len <= entry.name.len) {
         @memcpy(entry.name[0..exe.len], exe);
         entry.name_len = exe.len;
         entry.directory = directory;
-        entry.timestamp_ms = now_ms;
+        entry.timestamp_ms = compat.monotonicMilliTimestamp();
     }
     return resolved orelse error.FileNotFound;
 }
