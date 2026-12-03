@@ -28,16 +28,6 @@ pub fn io() std.Io {
     return process_io.io();
 }
 
-/// Releases the process I/O backend after all external users have stopped.
-pub fn deinit() void {
-    const state = process_io_state.load(.acquire);
-    std.debug.assert(state != 1);
-    if (state == 2) {
-        process_io.deinit();
-        process_io_state.store(0, .release);
-    }
-}
-
 pub fn currentEnvMap(allocator: std.mem.Allocator) !std.process.Environ.Map {
     return process_environ.createMap(allocator);
 }

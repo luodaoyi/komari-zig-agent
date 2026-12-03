@@ -94,33 +94,25 @@ fn resolveHostInternal(
     };
 }
 
+const Resolver = *const fn (std.mem.Allocator, []const u8, u16) anyerror![]net.Address;
+
 const ResolveState = struct {
     const allocator = std.heap.page_allocator;
 
     host: []const u8,
     done: compat.Wakeup,
-    mutex: std.Io.Mutex = .init,
     // The waiter and worker each retain a reference, including after detach.
     refs: std.atomic.Value(u8) = .init(2),
-    abandoned: bool = false,
     result: ?(anyerror![]net.Address) = null,
 
     fn run(
         state: *ResolveState,
         port: u16,
-        resolver_fn: *const fn (std.mem.Allocator, []const u8, u16) anyerror![]net.Address,
+        resolver_fn: Resolver,
     ) void {
         defer state.release();
-        const io = std.Options.debug_io;
         const result = resolver_fn(allocator, state.host, port);
-        state.mutex.lockUncancelable(io);
-        if (state.abandoned) {
-            state.mutex.unlock(io);
-            if (result) |addresses| allocator.free(addresses) else |_| {}
-        } else {
-            state.result = result;
-            state.mutex.unlock(io);
-        }
+        state.result = result;
         state.done.signal();
     }
 
@@ -141,7 +133,7 @@ pub fn resolveAllInterruptibleWith(
     host: []const u8,
     port: u16,
     timeout_ms: u64,
-    resolver_fn: *const fn (std.mem.Allocator, []const u8, u16) anyerror![]net.Address,
+    resolver_fn: Resolver,
 ) ![]net.Address {
     if (compat.isShutdownRequested()) return error.ShutdownRequested;
     const deadline_ms = @as(i128, compat.monotonicMilliTimestamp()) + timeout_ms;
@@ -159,13 +151,7 @@ pub fn resolveAllInterruptibleWith(
     defer state.release();
 
     {
-        errdefer {
-            const io = std.Options.debug_io;
-            state.mutex.lockUncancelable(io);
-            state.abandoned = true;
-            state.mutex.unlock(io);
-            worker.detach();
-        }
+        errdefer worker.detach();
         var fds = [_]std.posix.pollfd{
             .{ .fd = state.done.read_fd, .events = std.posix.POLL.IN, .revents = 0 },
             .{ .fd = compat.shutdownReadFd() orelse -1, .events = std.posix.POLL.IN, .revents = 0 },
@@ -212,11 +198,40 @@ fn resolveWithServers(allocator: std.mem.Allocator, host: []const u8, port: u16,
     return error.DnsResolveFailed;
 }
 
+pub const testing = if (builtin.is_test) struct {
+    pub var server_resolver: Resolver = net.resolveAll;
+} else struct {};
+
+fn resolveServerAddress(host: []const u8, port: u16, deadline_ms: ?i64) !net.Address {
+    if (compat.isShutdownRequested()) return error.ShutdownRequested;
+    try checkDeadline(deadline_ms);
+
+    // Preserve support for scoped IPv6 literals.
+    if (net.resolveOne(host, port)) |address| return address else |err| {
+        if (err == error.Canceled) return err;
+    }
+
+    const timeout_ms: u64 = if (deadline_ms) |deadline| blk: {
+        const remaining_ms = deadline -| compat.monotonicMilliTimestamp();
+        if (remaining_ms <= 0) return error.DeadlineExpired;
+        break :blk @intCast(remaining_ms);
+    } else 0;
+    const allocator = std.heap.page_allocator;
+    const resolver = if (builtin.is_test) testing.server_resolver else net.resolveAll;
+    const addresses = resolveAllInterruptibleWith(allocator, host, port, timeout_ms, resolver) catch |err| switch (err) {
+        error.Timeout => return error.DeadlineExpired,
+        else => return err,
+    };
+    defer allocator.free(addresses);
+    try checkDeadline(deadline_ms);
+    return addresses[0];
+}
+
 fn queryServer(allocator: std.mem.Allocator, server: []const u8, host: []const u8, port: u16, deadline_ms: ?i64) ![]net.Address {
     var server_addr = net.parseIpAndPort(server) catch blk: {
         const parsed = parseHostPort(server);
-        break :blk net.resolveOne(parsed.host, parsed.port) catch |err| switch (err) {
-            error.Canceled => return err,
+        break :blk resolveServerAddress(parsed.host, parsed.port, deadline_ms) catch |err| switch (err) {
+            error.Canceled, error.DeadlineExpired, error.ShutdownRequested => return err,
             else => return error.DnsServerResolveFailed,
         };
     };

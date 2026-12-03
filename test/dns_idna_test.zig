@@ -115,6 +115,32 @@ test "custom DNS stops on shutdown without trying fallback servers" {
     );
 }
 
+var release_custom_server_resolver: std.Io.Event = .unset;
+
+fn resolveBlockedCustomServer(_: std.mem.Allocator, host: []const u8, _: u16) ![]net.Address {
+    if (std.mem.eql(u8, host, "shutdown.example")) compat.notifyShutdownFromSignal();
+    release_custom_server_resolver.waitUncancelable(std.Options.debug_io);
+    return error.UnknownHostName;
+}
+
+test "custom DNS hostname lookup honors the deadline and shutdown" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try compat.initShutdownSignal();
+    defer compat.resetShutdownSignalForTest();
+    dns.testing.server_resolver = resolveBlockedCustomServer;
+    defer dns.testing.server_resolver = net.resolveAll;
+    defer release_custom_server_resolver.set(std.Options.debug_io);
+
+    try std.testing.expectError(
+        error.Timeout,
+        dns.resolveHostWithTimeout(allocator, "server.example", 8443, "timeout.example:53", 20),
+    );
+    try std.testing.expectError(
+        error.ShutdownRequested,
+        dns.resolveHostWithTimeout(allocator, "server.example", 8443, "shutdown.example:53", 5_000),
+    );
+}
+
 test "custom dns server normalization" {
     const cases = [_]struct { []const u8, []const u8 }{
         .{ "dns.example", "dns.example:53" },
