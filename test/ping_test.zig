@@ -1,5 +1,6 @@
 const builtin = @import("builtin");
 const std = @import("std");
+const compat = @import("compat");
 const ping = @import("protocol_ping");
 const net = @import("net");
 
@@ -100,6 +101,69 @@ test "icmp echo reply parser rejects mismatched payload even when seq matches" {
     try std.testing.expect(!ping.isIcmpEchoReplyForTest(&packet, 0x1234, 1, wrong, false));
 }
 
+test "ICMP address retries share a sample deadline" {
+    const Probe = struct {
+        attempts: usize = 0,
+        deadlines_ms: [3]i64 = .{0} ** 3,
+
+        fn run(addr: net.Address, self: *@This(), deadline_ms: i64) !i64 {
+            self.deadlines_ms[self.attempts] = deadline_ms;
+            self.attempts += 1;
+            switch (addr.getPort()) {
+                1 => return error.ProbeFailed,
+                2 => {
+                    const remaining_ms = deadline_ms - compat.monotonicMilliTimestamp();
+                    if (remaining_ms > 0) {
+                        try std.testing.io.sleep(.fromMilliseconds(remaining_ms), .awake);
+                    }
+                    return error.ProbeFailed;
+                },
+                else => return 1,
+            }
+        }
+    };
+    var probe: Probe = .{};
+    const addrs = [_]net.Address{
+        net.initIp4(.{ 127, 0, 0, 1 }, 1),
+        net.initIp4(.{ 127, 0, 0, 1 }, 2),
+        net.initIp4(.{ 127, 0, 0, 1 }, 3),
+    };
+    const deadline_ms = compat.monotonicMilliTimestamp() + 250;
+    try std.testing.expectError(
+        error.Timeout,
+        ping.icmpPingAddressesForTest(&addrs, deadline_ms, &probe, Probe.run),
+    );
+    try std.testing.expectEqual(@as(usize, 2), probe.attempts);
+    try std.testing.expectEqualSlices(i64, &.{ deadline_ms, deadline_ms }, probe.deadlines_ms[0..2]);
+}
+
+test "shutdown interrupts ICMP polling and stops new samples" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try compat.initShutdownSignal();
+    defer compat.resetShutdownSignalForTest();
+
+    // Use an idle pipe to exercise the same poll as an ICMP socket without raw socket access.
+    const idle = try compat.Wakeup.init();
+    defer idle.deinit();
+    const signal = try std.Thread.spawn(.{}, signalIcmpShutdownAfterDelay, .{});
+    defer signal.join();
+    const start = compat.monotonicMilliTimestamp();
+    try std.testing.expectError(
+        error.ShutdownRequested,
+        ping.waitForIcmpReplyForTest(idle.read_fd, start + 3_000),
+    );
+    try std.testing.expectError(
+        error.ShutdownRequested,
+        ping.measureWithIcmpModeForTest(std.testing.allocator, "icmp", "127.0.0.1", "", .auto),
+    );
+    try std.testing.expect(compat.monotonicMilliTimestamp() - start < 2_000);
+}
+
+fn signalIcmpShutdownAfterDelay() void {
+    compat.sleep(20 * std.time.ns_per_ms);
+    compat.notifyShutdownFromSignal();
+}
+
 test "best latency selector keeps the lowest successful sample and ignores failures" {
     try std.testing.expectEqual(@as(i64, 42), ping.bestLatencyFromSamplesForTest(&.{ -1, 130, 42, 1001 }));
     try std.testing.expectEqual(@as(i64, 1001), ping.bestLatencyFromSamplesForTest(&.{ 1500, 1001, 2000 }));
@@ -112,10 +176,52 @@ test "tcp latency selector rejects retransmission-like retry drops" {
     try std.testing.expectEqual(@as(i64, 115), ping.selectLatencyFromSamplesForTest("http", &.{ 1205, 115, 118 }));
 }
 
-test "windows icmp ping can probe loopback" {
+test "Windows IPv4 ICMP reply parser returns kernel RTT and rejects failures" {
+    // The Windows IPv4 reply layout starts with address, status, then RTT.
+    const endian = builtin.target.cpu.arch.endian();
+    var reply = [_]u8{0} ** 40;
+    try std.testing.expectEqual(@as(i64, 0), try ping.parseWindowsIcmp4ReplyForTest(1, &reply));
+    std.mem.writeInt(u32, reply[8..12], 37, endian);
+    try std.testing.expectEqual(@as(i64, 37), try ping.parseWindowsIcmp4ReplyForTest(2, &reply));
+    try std.testing.expectError(error.IcmpEchoFailed, ping.parseWindowsIcmp4ReplyForTest(0, &reply));
+    try std.testing.expectError(error.IcmpEchoFailed, ping.parseWindowsIcmp4ReplyForTest(1, &.{}));
+    std.mem.writeInt(u32, reply[4..8], 11003, endian); // IP_DEST_HOST_UNREACHABLE
+    try std.testing.expectError(error.IcmpEchoFailed, ping.parseWindowsIcmp4ReplyForTest(1, &reply));
+}
+
+test "Windows IPv6 ICMP reply parser returns kernel RTT and rejects failures" {
+    // The Windows IPv6 reply layout pads the address to 28 bytes before status.
+    const endian = builtin.target.cpu.arch.endian();
+    var reply = [_]u8{0} ** 36;
+    try std.testing.expectEqual(@as(i64, 0), try ping.parseWindowsIcmp6ReplyForTest(1, &reply));
+    std.mem.writeInt(u32, reply[32..36], 59, endian);
+    try std.testing.expectEqual(@as(i64, 59), try ping.parseWindowsIcmp6ReplyForTest(2, &reply));
+    try std.testing.expectError(error.IcmpEchoFailed, ping.parseWindowsIcmp6ReplyForTest(0, &reply));
+    try std.testing.expectError(error.IcmpEchoFailed, ping.parseWindowsIcmp6ReplyForTest(1, &.{}));
+    std.mem.writeInt(u32, reply[28..32], 11003, endian); // IP_DEST_HOST_UNREACHABLE
+    try std.testing.expectError(error.IcmpEchoFailed, ping.parseWindowsIcmp6ReplyForTest(1, &reply));
+}
+
+test "Windows IPv6 ICMP reply buffer includes room for an error and IO_STATUS_BLOCK" {
+    const expected: usize = 36 + 13 + 8 + 2 * @sizeOf(usize);
+    try std.testing.expectEqual(expected, ping.windowsIcmp6ReplyBufferSizeForTest(13));
+}
+
+test "Windows native ICMP probes IPv4 loopback" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     const latency = ping.measure(std.testing.allocator, "icmp", "127.0.0.1", "");
     try std.testing.expect(latency >= 0);
+}
+
+test "Windows native ICMP probes IPv6 loopback" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try std.testing.expect(ping.measure(std.testing.allocator, "icmp", "::1", "") >= 0);
+}
+
+test "ping rejects malformed TCP and HTTP targets" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectEqual(@as(i64, -1), ping.measure(allocator, "tcp", "localhost:65536", ""));
+    try std.testing.expectEqual(@as(i64, -1), ping.measure(allocator, "http", "gopher://localhost", ""));
 }
 
 test "http ping target validation rejects header injection and non-http schemes" {
@@ -134,6 +240,57 @@ test "HTTP ping target accepts an encoded query without a path" {
 test "TCP socket accepts receive and send timeout options" {
     if (builtin.os.tag != .windows and builtin.os.tag != .linux) return error.SkipZigTest;
     try net.socketTimeoutSmoke(100);
+}
+
+test "shutdown wakeup interrupts socket reads and prevents new connections" {
+    try std.testing.expect(!compat.isShutdownRequested());
+    try std.testing.expectEqual(null, compat.shutdownReadFd());
+    try compat.initShutdownSignal();
+    defer compat.resetShutdownSignalForTest();
+    net.setShutdownWakeup(compat.shutdownReadFd(), compat.isShutdownRequested);
+    defer net.setShutdownWakeup(null, null);
+
+    const addr = net.initIp4(.{ 127, 0, 0, 1 }, 0);
+    if (builtin.os.tag == .windows) {
+        try std.testing.expectEqual(null, compat.shutdownReadFd());
+        compat.notifyShutdownFromSignal();
+        try std.testing.expectError(error.ShutdownRequested, net.connectWithTimeout(addr, 30_000));
+        return;
+    }
+
+    const io = std.testing.io;
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try net.connectWithTimeout(listener.socket.address, 30_000);
+    defer net.close(client);
+    const peer = try listener.accept(io);
+    defer peer.close(io);
+    const fd = client.socket.handle;
+    const flags = std.c.fcntl(fd, std.posix.F.GETFL);
+    if (flags < 0) return std.posix.unexpectedErrno(std.posix.errno(flags));
+    const socket_flags: std.posix.O = @bitCast(flags);
+    try std.testing.expect(socket_flags.NONBLOCK);
+    try std.testing.expectError(error.Timeout, net.waitSocketReadyOrShutdown(fd, std.posix.POLL.IN, 0));
+
+    var timeout_ms: u64 = 1;
+    var buffer: [1]u8 = undefined;
+    var input = net.readerWithTimeout(client, &buffer, &timeout_ms);
+    try std.testing.expectError(error.ReadFailed, input.interface.takeByte());
+    try std.testing.expectEqual(error.Timeout, input.err.?);
+
+    timeout_ms = 30_000;
+    var output = net.writer(peer, &.{});
+    try output.interface.writeAll("ab");
+    try std.testing.expectEqual(@as(u8, 'a'), try input.interface.takeByte());
+
+    const start = compat.monotonicMilliTimestamp();
+    compat.notifyShutdownFromSignal();
+    try std.testing.expect(compat.isShutdownRequested());
+    try std.testing.expectError(error.ShutdownRequested, net.waitSocketReadyOrShutdown(fd, std.posix.POLL.IN, timeout_ms));
+    try std.testing.expectError(error.ReadFailed, input.interface.takeByte());
+    try std.testing.expectEqual(error.Canceled, input.err.?);
+    try std.testing.expectError(error.ShutdownRequested, net.connectWithTimeout(listener.socket.address, timeout_ms));
+    try std.testing.expect(compat.monotonicMilliTimestamp() - start < 2_000);
 }
 
 test "Windows TCP connect wait times out without network traffic" {

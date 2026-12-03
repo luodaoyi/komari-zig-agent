@@ -7,6 +7,7 @@ const posix = @import("compat/posix.zig");
 const sync = @import("compat/sync.zig");
 const time = @import("compat/time.zig");
 const format = @import("compat/format.zig");
+const wakeup = @import("compat/wakeup.zig");
 
 /// Compatibility facade kept stable while internals move to Zig 0.16 modules.
 pub const Mutex = sync.Mutex;
@@ -106,6 +107,14 @@ pub const milliTimestamp = time.milliTimestamp;
 pub const nanoTimestamp = time.nanoTimestamp;
 pub const monotonicMilliTimestamp = time.monotonicMilliTimestamp;
 pub const monotonicSeconds = time.monotonicSeconds;
+pub const Wakeup = wakeup.Wakeup;
+pub const initShutdownSignal = wakeup.initShutdownSignal;
+pub const notifyShutdownFromSignal = wakeup.notifyShutdownFromSignal;
+pub const waitShutdownMs = wakeup.waitShutdownMs;
+pub const shutdownReadFd = wakeup.shutdownReadFd;
+pub const isShutdownRequested = wakeup.isShutdownRequested;
+pub const resetShutdownSignalForTest = wakeup.resetShutdownSignalForTest;
+pub const isShutdownSignaled = isShutdownRequested;
 pub const CivilDate = time.CivilDate;
 pub const civilFromTimestamp = time.civilFromTimestamp;
 

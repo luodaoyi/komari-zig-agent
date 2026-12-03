@@ -33,12 +33,40 @@ pub fn normalizeDnsServer(allocator: std.mem.Allocator, input: []const u8) ![]co
 }
 
 pub fn resolveHost(allocator: std.mem.Allocator, host: []const u8, port: u16, custom_dns: []const u8) ![]net.Address {
-    return resolveHostUntil(allocator, host, port, custom_dns, null);
+    return resolveHostWithTimeout(allocator, host, port, custom_dns, 0);
+}
+
+pub fn resolveHostWithTimeout(
+    allocator: std.mem.Allocator,
+    host: []const u8,
+    port: u16,
+    custom_dns: []const u8,
+    timeout_ms: u64,
+) ![]net.Address {
+    const deadline_ms = if (builtin.os.tag != .windows and custom_dns.len != 0 and timeout_ms != 0)
+        compat.monotonicMilliTimestamp() +| std.math.lossyCast(i64, timeout_ms)
+    else
+        null;
+    return resolveHostInternal(allocator, host, port, custom_dns, deadline_ms, timeout_ms) catch |err| return switch (err) {
+        error.DeadlineExpired => error.Timeout,
+        else => err,
+    };
 }
 
 /// The terminal caller owns cancellation for std DNS; raw custom DNS polls
 /// also cap each wait by the same absolute monotonic attempt deadline.
 pub fn resolveHostUntil(allocator: std.mem.Allocator, host: []const u8, port: u16, custom_dns: []const u8, deadline_ms: ?i64) ![]net.Address {
+    return resolveHostInternal(allocator, host, port, custom_dns, deadline_ms, null);
+}
+
+fn resolveHostInternal(
+    allocator: std.mem.Allocator,
+    host: []const u8,
+    port: u16,
+    custom_dns: []const u8,
+    deadline_ms: ?i64,
+    system_timeout_ms: ?u64,
+) ![]net.Address {
     try checkDeadline(deadline_ms);
     const trimmed = std.mem.trim(u8, host, "[]");
     if (net.parseIp(trimmed, port)) |addr| {
@@ -48,7 +76,10 @@ pub fn resolveHostUntil(allocator: std.mem.Allocator, host: []const u8, port: u1
     } else |_| {}
 
     if (custom_dns.len == 0 or builtin.os.tag == .windows) {
-        const out = try net.resolveAll(allocator, trimmed, port);
+        const out = if (builtin.os.tag == .windows or system_timeout_ms == null)
+            try net.resolveAll(allocator, trimmed, port)
+        else
+            try resolveAllInterruptibleWith(allocator, trimmed, port, system_timeout_ms.?, net.resolveAll);
         errdefer allocator.free(out);
         try checkDeadline(deadline_ms);
         sortAddresses(out);
@@ -58,9 +89,89 @@ pub fn resolveHostUntil(allocator: std.mem.Allocator, host: []const u8, port: u1
     const normalized = try normalizeDnsServer(allocator, custom_dns);
     defer allocator.free(normalized);
     return resolveWithServers(allocator, trimmed, port, &.{normalized}, deadline_ms) catch |err| switch (err) {
-        error.Canceled, error.DeadlineExpired => return err,
+        error.Canceled, error.DeadlineExpired, error.ShutdownRequested => return err,
         else => resolveWithServers(allocator, trimmed, port, &fallback_servers, deadline_ms),
     };
+}
+
+const Resolver = *const fn (std.mem.Allocator, []const u8, u16) anyerror![]net.Address;
+
+const ResolveState = struct {
+    const allocator = std.heap.page_allocator;
+
+    host: []const u8,
+    done: compat.Wakeup,
+    // The waiter and worker each retain a reference, including after detach.
+    refs: std.atomic.Value(u8) = .init(2),
+    result: ?(anyerror![]net.Address) = null,
+
+    fn run(
+        state: *ResolveState,
+        port: u16,
+        resolver_fn: Resolver,
+    ) void {
+        defer state.release();
+        const result = resolver_fn(allocator, state.host, port);
+        state.result = result;
+        state.done.signal();
+    }
+
+    fn release(state: *ResolveState) void {
+        if (state.refs.fetchSub(1, .acq_rel) != 1) return;
+        if (state.result) |result| {
+            if (result) |addresses| allocator.free(addresses) else |_| {}
+        }
+        state.done.deinit();
+        allocator.free(state.host);
+        allocator.destroy(state);
+    }
+};
+
+/// Resolves on POSIX without retaining caller memory if the wait is interrupted.
+pub fn resolveAllInterruptibleWith(
+    allocator: std.mem.Allocator,
+    host: []const u8,
+    port: u16,
+    timeout_ms: u64,
+    resolver_fn: Resolver,
+) ![]net.Address {
+    if (compat.isShutdownRequested()) return error.ShutdownRequested;
+    const deadline_ms = @as(i128, compat.monotonicMilliTimestamp()) + timeout_ms;
+    const page_allocator = ResolveState.allocator;
+    const state, const worker = blk: {
+        const state = try page_allocator.create(ResolveState);
+        errdefer page_allocator.destroy(state);
+        const host_copy = try page_allocator.dupe(u8, host);
+        errdefer page_allocator.free(host_copy);
+        const done = try compat.Wakeup.init();
+        errdefer done.deinit();
+        state.* = .{ .host = host_copy, .done = done };
+        break :blk .{ state, try std.Thread.spawn(.{}, ResolveState.run, .{ state, port, resolver_fn }) };
+    };
+    defer state.release();
+
+    {
+        errdefer worker.detach();
+        var fds = [_]std.posix.pollfd{
+            .{ .fd = state.done.read_fd, .events = std.posix.POLL.IN, .revents = 0 },
+            .{ .fd = compat.shutdownReadFd() orelse -1, .events = std.posix.POLL.IN, .revents = 0 },
+        };
+        while (true) {
+            const remaining_ms = @max(0, deadline_ms - compat.monotonicMilliTimestamp());
+            const wait_ms: i32 = if (timeout_ms == 0) -1 else @intCast(@min(remaining_ms, std.math.maxInt(i32)));
+            fds[0].revents = 0;
+            fds[1].revents = 0;
+            const ready = try std.posix.poll(&fds, wait_ms);
+            if ((fds[1].revents & std.posix.POLL.IN) != 0 or compat.isShutdownRequested())
+                return error.ShutdownRequested;
+            if (ready != 0 and (fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP)) != 0)
+                break;
+            if (timeout_ms != 0 and compat.monotonicMilliTimestamp() >= deadline_ms)
+                return error.Timeout;
+        }
+    }
+    worker.join();
+    return allocator.dupe(net.Address, try state.result.?);
 }
 
 fn checkDeadline(deadline_ms: ?i64) !void {
@@ -80,18 +191,47 @@ fn resolveWithServers(allocator: std.mem.Allocator, host: []const u8, port: u16,
             }
             allocator.free(addrs);
         } else |err| switch (err) {
-            error.Canceled, error.DeadlineExpired => return err,
+            error.Canceled, error.DeadlineExpired, error.ShutdownRequested => return err,
             else => {},
         }
     }
     return error.DnsResolveFailed;
 }
 
+pub const testing = if (builtin.is_test) struct {
+    pub var server_resolver: Resolver = net.resolveAll;
+} else struct {};
+
+fn resolveServerAddress(host: []const u8, port: u16, deadline_ms: ?i64) !net.Address {
+    if (compat.isShutdownRequested()) return error.ShutdownRequested;
+    try checkDeadline(deadline_ms);
+
+    // Preserve support for scoped IPv6 literals.
+    if (net.resolveOne(host, port)) |address| return address else |err| {
+        if (err == error.Canceled) return err;
+    }
+
+    const timeout_ms: u64 = if (deadline_ms) |deadline| blk: {
+        const remaining_ms = deadline -| compat.monotonicMilliTimestamp();
+        if (remaining_ms <= 0) return error.DeadlineExpired;
+        break :blk @intCast(remaining_ms);
+    } else 0;
+    const allocator = std.heap.page_allocator;
+    const resolver = if (builtin.is_test) testing.server_resolver else net.resolveAll;
+    const addresses = resolveAllInterruptibleWith(allocator, host, port, timeout_ms, resolver) catch |err| switch (err) {
+        error.Timeout => return error.DeadlineExpired,
+        else => return err,
+    };
+    defer allocator.free(addresses);
+    try checkDeadline(deadline_ms);
+    return addresses[0];
+}
+
 fn queryServer(allocator: std.mem.Allocator, server: []const u8, host: []const u8, port: u16, deadline_ms: ?i64) ![]net.Address {
     var server_addr = net.parseIpAndPort(server) catch blk: {
         const parsed = parseHostPort(server);
-        break :blk net.resolveOne(parsed.host, parsed.port) catch |err| switch (err) {
-            error.Canceled => return err,
+        break :blk resolveServerAddress(parsed.host, parsed.port, deadline_ms) catch |err| switch (err) {
+            error.Canceled, error.DeadlineExpired, error.ShutdownRequested => return err,
             else => return error.DnsServerResolveFailed,
         };
     };
@@ -99,11 +239,10 @@ fn queryServer(allocator: std.mem.Allocator, server: []const u8, host: []const u
     const sock = try udpSocket(addr_family);
     defer compat.closeFd(sock);
 
-    var fds = [_]std.posix.pollfd{.{ .fd = sock, .events = std.posix.POLL.IN, .revents = 0 }};
     var out: std.ArrayList(net.Address) = .empty;
     defer out.deinit(allocator);
-    try queryType(allocator, sock, &server_addr, &fds, host, port, 0x4b5a, 1, &out, deadline_ms);
-    try queryType(allocator, sock, &server_addr, &fds, host, port, 0x4b5b, 28, &out, deadline_ms);
+    try queryType(allocator, sock, &server_addr, host, port, 0x4b5a, 1, &out, deadline_ms);
+    try queryType(allocator, sock, &server_addr, host, port, 0x4b5b, 28, &out, deadline_ms);
     return out.toOwnedSlice(allocator);
 }
 
@@ -127,7 +266,6 @@ fn queryType(
     allocator: std.mem.Allocator,
     sock: std.posix.socket_t,
     server_addr: *const net.Address,
-    fds: *[1]std.posix.pollfd,
     host: []const u8,
     port: u16,
     id: u16,
@@ -135,19 +273,26 @@ fn queryType(
     out: *std.ArrayList(net.Address),
     deadline_ms: ?i64,
 ) !void {
+    if (compat.isShutdownRequested()) return error.ShutdownRequested;
     try checkDeadline(deadline_ms);
     const request = try buildQuery(allocator, host, id, qtype);
     defer allocator.free(request);
     const sa = net.sockAddr(server_addr.*);
     _ = try compat.sendTo(sock, request, sa.ptr(), sa.len);
-    fds[0].revents = 0;
+    var fds = [_]std.posix.pollfd{
+        .{ .fd = sock, .events = std.posix.POLL.IN, .revents = 0 },
+        .{ .fd = compat.shutdownReadFd() orelse -1, .events = std.posix.POLL.IN, .revents = 0 },
+    };
     const wait: i32 = if (deadline_ms) |deadline|
-        @intCast(@max(0, @min(3000, deadline - std.Io.Timestamp.now(std.Options.debug_io, .awake).toMilliseconds())))
+        @intCast(@max(0, @min(3000, deadline -| compat.monotonicMilliTimestamp())))
     else
         3000;
-    const ready = try std.posix.poll(fds, wait);
+    const fd_count: usize = if (fds[1].fd == -1) 1 else 2;
+    _ = try std.posix.poll(fds[0..fd_count], wait);
+    if ((fds[1].revents & std.posix.POLL.IN) != 0 or compat.isShutdownRequested())
+        return error.ShutdownRequested;
     try checkDeadline(deadline_ms);
-    if (ready == 0) return;
+    if ((fds[0].revents & std.posix.POLL.IN) == 0) return;
     var buf: [1500]u8 = undefined;
     const n = try compat.recvFrom(sock, &buf);
     parseResponse(allocator, buf[0..n], id, port, out) catch {};

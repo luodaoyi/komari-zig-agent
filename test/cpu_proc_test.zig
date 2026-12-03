@@ -15,3 +15,24 @@ test "connection parser counts tcp and udp entries excluding headers" {
     ;
     try std.testing.expectEqual(@as(u64, 2), linux.countProcNetConnections(table));
 }
+
+test "proc stat reader takes only the aggregate CPU line" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const directory_len = try tmp.dir.realPath(io, &directory);
+    const root = directory[0..directory_len];
+
+    const aggregate = "cpu 100 0 100 800 5 0 0 0 0 0";
+    const per_core = "cpu0 999 0 0 0\n" ** 1024;
+    try tmp.dir.writeFile(io, .{ .sub_path = "stat", .data = aggregate ++ "\n" ++ per_core });
+    try std.testing.expectEqual(linux.parseCpuStat(aggregate), try linux.readCpuStatForTest(root));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "stat", .data = aggregate });
+    try std.testing.expectEqual(linux.parseCpuStat(aggregate), try linux.readCpuStatForTest(root));
+
+    const oversized_line = "cpu 1 2 3" ++ (" " ** 256) ++ "4\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "stat", .data = oversized_line });
+    try std.testing.expectEqual(null, try linux.readCpuStatForTest(root));
+}

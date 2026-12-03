@@ -131,9 +131,10 @@ pub fn loop(allocator: std.mem.Allocator, cfg: config.Config, stop_requested: ?*
     var update_confirmed = false;
     while (!isStopRequested(stop_requested)) {
         var ws = connectReportWsWithRetries(allocator, cfg, stop_requested) catch |err| blk: {
+            if (err == error.ShutdownRequested or isStopRequested(stop_requested)) return;
             if (v2_state.requestedProtocolVersion() >= 2 and v2_state.uploadProtocolVersion() >= 2) {
                 const fallback_ws = runPostFallback(allocator, cfg, stop_requested) catch |fallback_err| {
-                    if (isStopRequested(stop_requested)) return;
+                    if (fallback_err == error.ShutdownRequested or isStopRequested(stop_requested)) return;
                     try stdout.print("WebSocket POST fallback failed: {s}\n", .{@errorName(fallback_err)});
                     return fallback_err;
                 };
@@ -142,32 +143,29 @@ pub fn loop(allocator: std.mem.Allocator, cfg: config.Config, stop_requested: ?*
                 }
                 break :blk fallback_ws.?;
             }
-            if (isStopRequested(stop_requested)) return;
             try stdout.print("WebSocket connect failed: {s}\n", .{@errorName(err)});
             return err;
         };
+        defer ws.close(allocator);
         startReader(allocator, ws, cfg);
         var last_heartbeat = compat.monotonicSeconds();
-        var closed = false;
 
         while (!isStopRequested(stop_requested)) {
             const report_start_ms = compat.monotonicMilliTimestamp();
             const now = compat.monotonicSeconds();
             if (now - last_heartbeat >= 30) {
                 ws.writePing() catch |err| {
+                    if (isStopRequested(stop_requested)) return;
                     try stdout.print("Failed to send heartbeat: {s}\n", .{@errorName(err)});
-                    ws.close(allocator);
                     v2_state.resetConnectionProtocolVersion();
-                    closed = true;
                     break;
                 };
                 last_heartbeat = now;
             }
             writeReportOnce(allocator, ws, cfg) catch |err| {
+                if (isStopRequested(stop_requested)) return;
                 try stdout.print("WebSocket write failed: {s}\n", .{@errorName(err)});
-                ws.close(allocator);
                 v2_state.resetConnectionProtocolVersion();
-                closed = true;
                 break;
             };
             if (!update_confirmed) {
@@ -182,7 +180,6 @@ pub fn loop(allocator: std.mem.Allocator, cfg: config.Config, stop_requested: ?*
             );
             if (sleepOrStopMs(sleep_ms, stop_requested)) return;
         }
-        if (!closed and isStopRequested(stop_requested)) return;
     }
 }
 
@@ -192,23 +189,12 @@ fn isStopRequested(stop_requested: ?*const std.atomic.Value(bool)) bool {
 }
 
 fn sleepOrStop(seconds: u64, stop_requested: ?*const std.atomic.Value(bool)) bool {
-    var slept: u64 = 0;
-    while (slept < seconds) : (slept += 1) {
-        if (isStopRequested(stop_requested)) return true;
-        compat.sleep(std.time.ns_per_s);
-    }
-    return isStopRequested(stop_requested);
+    return sleepOrStopMs(seconds *| std.time.ms_per_s, stop_requested);
 }
 
 fn sleepOrStopMs(milliseconds: u64, stop_requested: ?*const std.atomic.Value(bool)) bool {
-    var remaining = milliseconds;
-    while (remaining > 0) {
-        if (isStopRequested(stop_requested)) return true;
-        const chunk: u64 = @min(remaining, @as(u64, 100));
-        compat.sleep(chunk * @as(u64, std.time.ns_per_ms));
-        remaining -= chunk;
-    }
-    return isStopRequested(stop_requested);
+    return isStopRequested(stop_requested) or compat.waitShutdownMs(milliseconds) or
+        isStopRequested(stop_requested);
 }
 
 fn connectReportWs(allocator: std.mem.Allocator, cfg: config.Config) !*ws_client.Client {
@@ -216,6 +202,7 @@ fn connectReportWs(allocator: std.mem.Allocator, cfg: config.Config) !*ws_client
     const url = try http.reportWsUrlForProtocol(allocator, cfg.endpoint, cfg.token, protocol_version);
     defer allocator.free(url);
     const ws = ws_client.connect(allocator, url, cfg) catch |err| {
+        if (err == error.ShutdownRequested or compat.isShutdownRequested()) return error.ShutdownRequested;
         const attempt = v2_state.noteV2AttemptResult(protocol_version, err);
         if (attempt.fallback) {
             const fallback_url = try http.reportWsUrlForProtocol(allocator, cfg.endpoint, cfg.token, 1);
@@ -249,6 +236,7 @@ fn runPostFallback(allocator: std.mem.Allocator, cfg: config.Config, stop_reques
         if (@as(u64, @intCast(@max(now_ms - last_report_ms, 0))) >= report_interval_ms) {
             last_report_ms = now_ms;
             postV2ReportOnce(allocator, cfg) catch |err| {
+                if (err == error.ShutdownRequested or compat.isShutdownRequested()) return error.ShutdownRequested;
                 if (v2_state.noteV2AttemptResult(2, err).fallback) {
                     v2_state.setConnectionProtocolVersion(1);
                     return err;
@@ -258,6 +246,7 @@ fn runPostFallback(allocator: std.mem.Allocator, cfg: config.Config, stop_reques
         if (@as(u64, @intCast(@max(now_ms - last_pull_ms, 0))) >= pull_interval_ms) {
             last_pull_ms = now_ms;
             report_v2.postV2PullOnce(allocator, cfg) catch |err| {
+                if (err == error.ShutdownRequested or compat.isShutdownRequested()) return error.ShutdownRequested;
                 if (v2_state.noteV2AttemptResult(2, err).fallback) {
                     v2_state.setConnectionProtocolVersion(1);
                     return err;
@@ -266,10 +255,19 @@ fn runPostFallback(allocator: std.mem.Allocator, cfg: config.Config, stop_reques
         }
         if (@as(u64, @intCast(@max(now_ms - last_reconnect_ms, 0))) >= reconnect_interval_ms) {
             last_reconnect_ms = now_ms;
-            const ws = connectReportWs(allocator, cfg) catch continue;
+            const ws = connectReportWs(allocator, cfg) catch |err| {
+                if (err == error.ShutdownRequested) return err;
+                continue;
+            };
             return ws;
         }
-        compat.sleep(100 * std.time.ns_per_ms);
+        const after_work_ms = compat.monotonicMilliTimestamp();
+        const sleep_ms = @min(
+            remainingSleepMs(last_report_ms, report_interval_ms, after_work_ms),
+            remainingSleepMs(last_pull_ms, pull_interval_ms, after_work_ms),
+            remainingSleepMs(last_reconnect_ms, reconnect_interval_ms, after_work_ms),
+        );
+        if (sleepOrStopMs(sleep_ms, stop_requested)) return null;
     }
     return null;
 }
@@ -282,6 +280,7 @@ fn connectReportWsWithRetries(allocator: std.mem.Allocator, cfg: config.Config, 
         if (isStopRequested(stop_requested)) return error.ShutdownRequested;
         debug.log("report websocket connect attempt {d} to {s}", .{ retry + 1, cfg.endpoint });
         const ws = connectReportWs(allocator, cfg) catch |err| {
+            if (err == error.ShutdownRequested or isStopRequested(stop_requested)) return error.ShutdownRequested;
             debug.log("report websocket connect attempt {d} failed: {s}", .{ retry + 1, @errorName(err) });
             if (retry >= cfg.max_retries) return err;
             if (sleepOrStop(reconnectSleepSeconds(cfg.reconnect_interval), stop_requested)) return error.ShutdownRequested;
@@ -314,6 +313,7 @@ fn readerLoop(allocator: std.mem.Allocator, conn: *ws_client.Client, cfg: config
         _ = msg_arena.reset(.{ .retain_with_limit = 8 * 1024 });
         const frame = conn.readTextFrame(allocator) catch |err| {
             conn.shutdown();
+            if (compat.isShutdownRequested()) return;
             stdout.print("WebSocket read failed: {s}\n", .{@errorName(err)}) catch {};
             return;
         };

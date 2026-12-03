@@ -2,6 +2,39 @@ const std = @import("std");
 const timing = @import("protocol_report_timing");
 const compat = @import("compat");
 
+test "wakeup returns false after a monotonic timeout" {
+    const wakeup = try compat.Wakeup.init();
+    defer wakeup.deinit();
+    try std.testing.expect(!wakeup.waitMs(0));
+    const start_ms = compat.monotonicMilliTimestamp();
+    try std.testing.expect(!wakeup.waitMs(20));
+    try std.testing.expect(compat.monotonicMilliTimestamp() - start_ms >= 20);
+}
+
+test "wakeup signals a waiting worker and stays signaled" {
+    const wakeup = try compat.Wakeup.init();
+    defer wakeup.deinit();
+    const worker = try std.Thread.spawn(.{}, struct {
+        fn run(event: compat.Wakeup) void {
+            compat.sleep(20 * std.time.ns_per_ms);
+            event.signal();
+        }
+    }.run, .{wakeup});
+    defer worker.join();
+
+    try std.testing.expect(wakeup.waitMs(2000));
+    try std.testing.expect(wakeup.waitMs(0));
+    try std.testing.expect(wakeup.waitMs(std.math.maxInt(u64)));
+}
+
+test "shutdown signal stays visible to subsequent waiters" {
+    try compat.initShutdownSignal();
+    try std.testing.expect(!compat.isShutdownSignaled());
+    compat.notifyShutdownFromSignal();
+    try std.testing.expect(compat.waitShutdownMs(0));
+    try std.testing.expect(compat.isShutdownSignaled());
+}
+
 test "report interval clamps to at least one second" {
     try std.testing.expectEqual(@as(u64, 1000), timing.reportIntervalMs(0));
     try std.testing.expectEqual(@as(u64, 1000), timing.reportIntervalMs(-1));

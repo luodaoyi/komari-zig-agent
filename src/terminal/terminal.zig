@@ -200,22 +200,33 @@ const Keepalive = struct {
     state: *SessionState,
     ws: *ws_client.Client,
     last_read: std.atomic.Value(u32),
-    stopped: std.atomic.Value(bool) = .init(false),
+    wakeup: compat.Wakeup,
 
     fn run(self: *Keepalive) void {
-        while (!self.stopped.load(.acquire)) {
+        while (true) {
             const now = nowMs();
-            if (self.state.expire(now)) {
+            const retention_deadline = self.state.deadline();
+            if (retention_deadline > 0 and retention_deadline <= now and self.state.expire(now)) {
                 self.state.finished.store(true, .release);
                 self.ws.shutdown();
                 return;
             }
             // The watchdog must never wait for the writer lock or perform I/O.
-            if (@as(i32, @bitCast(clockTick(now) -% self.last_read.load(.acquire))) >= read_wait_ms or self.ws.writeStalled(now, write_wait_ms)) {
+            const read_elapsed_ms: i32 = @bitCast(clockTick(now) -%
+                self.last_read.load(.acquire));
+            const write_started = self.ws.write_started_tick.load(.acquire);
+            const write_elapsed_ms: i32 = @bitCast((clockTick(now) | 1) -% write_started);
+            const write_remaining_ms = if (write_started != 0)
+                write_wait_ms - write_elapsed_ms
+            else
+                write_wait_ms;
+            var remaining_ms = @min(read_wait_ms - read_elapsed_ms, write_remaining_ms, 500);
+            if (remaining_ms <= 0) {
                 self.ws.shutdown();
                 return;
             }
-            compat.sleep(poll_ms * std.time.ns_per_ms);
+            if (retention_deadline > now) remaining_ms = @min(remaining_ms, retention_deadline - now);
+            if (self.wakeup.waitMs(@intCast(remaining_ms))) return;
         }
     }
 };
@@ -223,10 +234,16 @@ const Keepalive = struct {
 // Only the owner reads from a socket. A writer failing on the old, ref-counted
 // socket can wake that reader but cannot close or replace the new socket.
 fn serveConnection(allocator: std.mem.Allocator, ws: *ws_client.Client, state: *SessionState, shell: *ShellSession) !bool {
-    var keepalive: Keepalive = .{ .state = state, .ws = ws, .last_read = .init(clockTick(nowMs())) };
+    var keepalive: Keepalive = .{
+        .state = state,
+        .ws = ws,
+        .last_read = .init(clockTick(nowMs())),
+        .wakeup = try compat.Wakeup.init(),
+    };
+    defer keepalive.wakeup.deinit();
     const worker = try std.Thread.spawn(.{ .stack_size = thread_stacks.terminal_worker_stack_size }, Keepalive.run, .{&keepalive});
     defer {
-        keepalive.stopped.store(true, .release);
+        keepalive.wakeup.signal();
         ws.shutdown();
         worker.join();
     }

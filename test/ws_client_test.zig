@@ -1,4 +1,7 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const compat = @import("compat");
+const net = @import("net");
 const ws_client = @import("protocol_ws_client");
 
 test "websocket url parser handles defaults explicit ports and ipv6" {
@@ -110,6 +113,48 @@ test "websocket client retains references until the final release" {
         try std.testing.expectEqual(@as(usize, 2), client.refs.load(.monotonic));
     }
     try std.testing.expectEqual(@as(usize, 1), client.refs.load(.monotonic));
+}
+
+test "websocket shutdown interrupts POSIX sockets before the final release closes them" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var fds: [2]std.posix.fd_t = undefined;
+    const result = std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds);
+    if (result != 0) return std.posix.unexpectedErrno(std.posix.errno(result));
+    const fd = fds[0];
+    defer compat.closeFd(fds[1]);
+
+    {
+        const client = client: {
+            errdefer compat.closeFd(fd);
+            const client = try allocator.create(ws_client.Client);
+            errdefer allocator.destroy(client);
+            const RawConn = std.meta.Child(std.meta.Child(@FieldType(ws_client.Client, "raw")));
+            const stream: net.Stream = .{ .socket = .{
+                .handle = fd,
+                .address = net.initIp4(.{ 127, 0, 0, 1 }, 0),
+            } };
+            client.* = .{
+                .raw = try RawConn.fromStream(allocator, stream, "", false, false),
+                .track_write = false,
+            };
+            break :client client;
+        };
+        defer client.release(allocator);
+
+        {
+            client.acquire();
+            defer client.release(allocator);
+
+            client.shutdown();
+            var byte: [1]u8 = undefined;
+            const received = std.c.recv(fds[1], &byte, byte.len, std.posix.MSG.DONTWAIT);
+            try std.testing.expectEqual(0, received);
+        }
+        try std.testing.expect(std.c.fcntl(fd, std.posix.F.GETFD, @as(c_int, 0)) >= 0);
+    }
+    const flags = std.c.fcntl(fd, std.posix.F.GETFD, @as(c_int, 0));
+    try std.testing.expectEqual(std.posix.E.BADF, std.posix.errno(flags));
 }
 
 test "websocket write stall uses the inclusive timeout across tick wrap" {

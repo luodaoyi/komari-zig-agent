@@ -1,7 +1,138 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const compat = @import("compat");
 const net = @import("net");
 const raw_conn = @import("protocol_raw_conn");
+
+fn nonblockingSocketPair() ![2]std.posix.fd_t {
+    var fds: [2]std.posix.fd_t = undefined;
+    const rc = std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds);
+    if (rc != 0) return std.posix.unexpectedErrno(std.posix.errno(rc));
+    errdefer for (fds) |fd| compat.closeFd(fd);
+    const flags: c_int = @bitCast(std.posix.O{ .NONBLOCK = true });
+    const set_rc = std.c.fcntl(fds[0], std.posix.F.SETFL, flags);
+    if (set_rc < 0) return std.posix.unexpectedErrno(std.posix.errno(set_rc));
+    return fds;
+}
+
+test "shutdown wakeup interrupts writes with a full POSIX socket send buffer" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const fds = try nonblockingSocketPair();
+    defer for (fds) |fd| compat.closeFd(fd);
+
+    try compat.initShutdownSignal();
+    defer compat.resetShutdownSignalForTest();
+    net.setShutdownWakeup(compat.shutdownReadFd(), compat.isShutdownRequested);
+    defer net.setShutdownWakeup(null, null);
+
+    const stream: net.Stream = .{ .socket = .{
+        .handle = fds[0],
+        .address = net.initIp4(.{ 127, 0, 0, 1 }, 0),
+    } };
+    var timeout_ms: u64 = 0;
+    var plain = net.writerWithTimeout(stream, &.{}, &timeout_ms);
+    try plain.interface.writeAll("a");
+
+    timeout_ms = 5_000;
+    var buffer: [1]u8 = undefined;
+    var output = net.writerWithTimeout(stream, &buffer, &timeout_ms);
+    try output.interface.writeAll("b");
+    var parts = [_][]const u8{ "", "c", "de" };
+    try output.interface.writeSplatAll(&parts, 2);
+    var without_splat = [_][]const u8{ "f", "unused" };
+    try output.interface.writeSplatAll(&without_splat, 0);
+    try output.interface.flush();
+    const expected = "abcdedef";
+    var received: [expected.len]u8 = undefined;
+    const peer: net.Stream = .{ .socket = .{
+        .handle = fds[1],
+        .address = stream.socket.address,
+    } };
+    var input = net.readerWithTimeout(peer, &.{}, &timeout_ms);
+    try input.interface.readSliceAll(&received);
+    try std.testing.expectEqualStrings(expected, &received);
+    const payload = [_]u8{0} ** 4096;
+    while (true) {
+        const sent = std.c.send(fds[0], &payload, payload.len, 0);
+        if (sent > 0) continue;
+        if (sent == 0) break;
+        const err = std.posix.errno(sent);
+        if (err == .AGAIN or err == .MSGSIZE or err == .NOBUFS) break;
+        return std.posix.unexpectedErrno(err);
+    }
+    // A failed 4096-byte send can leave space for a smaller write.
+    while (true) {
+        const sent = std.c.send(fds[0], &payload, 1, 0);
+        if (sent > 0) continue;
+        if (sent == 0) break;
+        const err = std.posix.errno(sent);
+        if (err == .AGAIN or err == .NOBUFS) break;
+        return std.posix.unexpectedErrno(err);
+    }
+    var write_poll = [_]std.posix.pollfd{
+        .{ .fd = fds[0], .events = std.posix.POLL.OUT, .revents = 0 },
+    };
+    try std.testing.expectEqual(0, try std.posix.poll(&write_poll, 0));
+
+    output = net.writerWithTimeout(stream, &.{}, &timeout_ms);
+    timeout_ms = 1;
+    try std.testing.expectError(error.WriteFailed, output.interface.writeAll("c"));
+    try std.testing.expectEqual(error.Unexpected, output.err.?);
+
+    timeout_ms = 5_000;
+    const signal = try std.Thread.spawn(.{}, signalShutdownAfterDelay, .{});
+    defer signal.join();
+    const start = compat.monotonicMilliTimestamp();
+    try std.testing.expectError(error.WriteFailed, output.interface.writeAll("c"));
+    try std.testing.expectEqual(error.Canceled, output.err.?);
+    try std.testing.expect(compat.monotonicMilliTimestamp() - start < 2_000);
+}
+
+test "shutdown interrupts a large write after the POSIX socket stops being writable" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const fds = try nonblockingSocketPair();
+    defer for (fds) |fd| compat.closeFd(fd);
+    const send_buffer_size: c_int = 4096;
+    const rc = std.c.setsockopt(
+        fds[0],
+        std.posix.SOL.SOCKET,
+        std.posix.SO.SNDBUF,
+        &send_buffer_size,
+        @sizeOf(c_int),
+    );
+    if (rc < 0) return std.posix.unexpectedErrno(std.posix.errno(rc));
+
+    try compat.initShutdownSignal();
+    defer compat.resetShutdownSignalForTest();
+    net.setShutdownWakeup(compat.shutdownReadFd(), compat.isShutdownRequested);
+    defer net.setShutdownWakeup(null, null);
+
+    var write_poll = [_]std.posix.pollfd{
+        .{ .fd = fds[0], .events = std.posix.POLL.OUT, .revents = 0 },
+    };
+    try std.testing.expectEqual(1, try std.posix.poll(&write_poll, 0));
+    try std.testing.expect(write_poll[0].revents & std.posix.POLL.OUT != 0);
+
+    const stream: net.Stream = .{ .socket = .{
+        .handle = fds[0],
+        .address = net.initIp4(.{ 127, 0, 0, 1 }, 0),
+    } };
+    var timeout_ms: u64 = 5_000;
+    var output = net.writerWithTimeout(stream, &.{}, &timeout_ms);
+    const signal = try std.Thread.spawn(.{}, signalShutdownAfterDelay, .{});
+    defer signal.join();
+    const start = compat.monotonicMilliTimestamp();
+    const payload = &([_]u8{0} ** (256 * 1024));
+    try std.testing.expectError(error.WriteFailed, output.interface.writeAll(payload));
+    try std.testing.expectEqual(error.Canceled, output.err.?);
+    try std.testing.expect(compat.monotonicMilliTimestamp() - start < 2_000);
+    try std.testing.expectEqual(0, try std.posix.poll(&write_poll, 0));
+}
+
+fn signalShutdownAfterDelay() void {
+    compat.sleep(20 * std.time.ns_per_ms);
+    compat.notifyShutdownFromSignal();
+}
 
 test "tls ca bundle storage is per connection" {
     if (std.http.Client.disable_tls) {

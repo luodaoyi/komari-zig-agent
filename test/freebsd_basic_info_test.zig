@@ -127,3 +127,84 @@ test "FreeBSD monitoring disk list releases native mount fields" {
     }
     try std.testing.expect(names.len != 0);
 }
+
+test "FreeBSD native process and interface collectors return filtered data" {
+    if (@import("builtin").os.tag != .freebsd) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+
+    try std.testing.expect(try freebsd.processCountNative(allocator) > 0);
+    const names = try freebsd.interfaceList(allocator, "lo0", "");
+    defer {
+        for (names) |name| allocator.free(name);
+        allocator.free(names);
+    }
+    try std.testing.expectEqual(@as(usize, 0), names.len);
+    const local = try freebsd.localIpFromInterfaces(allocator, "lo0", "");
+    defer allocator.free(local.ipv4);
+    defer allocator.free(local.ipv6);
+    try std.testing.expectEqualStrings("", local.ipv4);
+    try std.testing.expectEqualStrings("", local.ipv6);
+}
+
+test "FreeBSD snapshot samples memory, uptime, processes and CPU" {
+    if (@import("builtin").os.tag != .freebsd) return error.SkipZigTest;
+
+    const first = try freebsd.snapshot(.{});
+    try std.testing.expect(first.ram.total > 0);
+    try std.testing.expect(first.ram.used <= first.ram.total);
+    try std.testing.expect(first.uptime > 0);
+    try std.testing.expect(first.process > 0);
+
+    const second = try freebsd.snapshot(.{});
+    try std.testing.expect(second.process > 0);
+    try std.testing.expect(second.cpu.usage >= 0.001 and second.cpu.usage <= 100);
+}
+
+test "FreeBSD connection counts preserve both successful counts" {
+    var cache: freebsd.ConnectionCache = .{};
+    const counter = socketCounter(12, 5);
+    const info = try freebsd.collectConnectionsWith(&cache, std.testing.allocator, counter);
+    try std.testing.expectEqual(@as(u64, 12), info.tcp);
+    try std.testing.expectEqual(@as(u64, 5), info.udp);
+    try std.testing.expectEqual(info, cache.entry.?.value);
+}
+
+test "FreeBSD connection counts preserve UDP when TCP fails without caching" {
+    var cache: freebsd.ConnectionCache = .{};
+    const counter = socketCounter(error.TcpCountFailed, 5);
+    const info = try freebsd.collectConnectionsWith(&cache, std.testing.allocator, counter);
+    try std.testing.expectEqual(@as(u64, 0), info.tcp);
+    try std.testing.expectEqual(@as(u64, 5), info.udp);
+    try std.testing.expect(cache.entry == null);
+}
+
+test "FreeBSD connection counts preserve TCP when UDP fails without caching" {
+    var cache: freebsd.ConnectionCache = .{};
+    const counter = socketCounter(12, error.UdpCountFailed);
+    const info = try freebsd.collectConnectionsWith(&cache, std.testing.allocator, counter);
+    try std.testing.expectEqual(@as(u64, 12), info.tcp);
+    try std.testing.expectEqual(@as(u64, 0), info.udp);
+    try std.testing.expect(cache.entry == null);
+}
+
+test "FreeBSD connection counts return an error when both protocols fail" {
+    var cache: freebsd.ConnectionCache = .{};
+    const counter = socketCounter(error.TcpCountFailed, error.UdpCountFailed);
+    try std.testing.expectError(
+        error.TcpCountFailed,
+        freebsd.collectConnectionsWith(&cache, std.testing.allocator, counter),
+    );
+}
+
+fn socketCounter(
+    comptime tcp: anyerror!u64,
+    comptime udp: anyerror!u64,
+) *const fn (std.mem.Allocator, []const u8) anyerror!u64 {
+    return struct {
+        fn count(_: std.mem.Allocator, protocol: []const u8) anyerror!u64 {
+            if (std.mem.eql(u8, protocol, "tcp")) return tcp;
+            try std.testing.expectEqualStrings("udp", protocol);
+            return udp;
+        }
+    }.count;
+}

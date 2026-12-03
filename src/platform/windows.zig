@@ -9,11 +9,56 @@ const report_netstatic = @import("report_netstatic");
 
 pub const normalizeArch = common.normalizeArch;
 
+const collector = @This();
+pub const windows_testing = if (builtin.is_test) struct {
+    pub const MemoryStatus = MEMORYSTATUSEX;
+    pub const InterfaceRow = MIB_IF_ROW2;
+    pub const Cache = TtlCache;
+    pub const memAndSwapInfo = collector.memAndSwapInfo;
+    pub const memAndSwapFromStatus = collector.memAndSwapFromStatus;
+    pub const interfaceName = collector.interfaceName;
+    pub const virtualizationFromBios = collector.virtualizationFromBios;
+    pub const cpuPhysicalCoreCount = collector.cpuPhysicalCoreCount;
+    pub const gpuName = collector.gpuName;
+    pub const nvidiaSmiPath = collector.nvidiaSmiPath;
+    pub const virtualization = collector.virtualization;
+} else struct {};
+
 var sample_mutex: compat.Mutex = .{};
 var previous_cpu: ?common.CpuTimes = null;
 var previous_network: ?common.NetworkSample = null;
 const unknown_cpu_physical_cores = std.math.maxInt(u32);
 var cached_cpu_physical_cores = std.atomic.Value(u32).init(unknown_cpu_physical_cores);
+
+const disk_ttl_ms = 30 * std.time.ms_per_s;
+const connections_ttl_ms = 5 * std.time.ms_per_s;
+const process_ttl_ms = 5 * std.time.ms_per_s;
+const gpu_positive_ttl_ms = 5 * std.time.ms_per_s;
+const gpu_negative_ttl_ms = 60 * std.time.ms_per_s;
+
+fn TtlCache(comptime T: type) type {
+    return struct {
+        expires_at_ms: i64 = 0,
+        value: ?T = null,
+
+        pub fn get(self: *const @This(), now_ms: i64) ?T {
+            return if (now_ms < self.expires_at_ms) self.value else null;
+        }
+
+        pub fn put(self: *@This(), now_ms: i64, ttl_ms: i64, value: T) void {
+            self.value = value;
+            self.expires_at_ms = now_ms + ttl_ms;
+        }
+    };
+}
+
+var disk_mutex: compat.Mutex = .{};
+var disk_cache: TtlCache(common.DiskInfo) = .{};
+var disk_cache_mountpoints: []const u8 = "";
+var process_mutex: compat.Mutex = .{};
+var process_cache: TtlCache(u64) = .{};
+var gpu_mutex: compat.Mutex = .{};
+var gpu_cache: TtlCache(anyerror![]const u8) = .{};
 
 const FILETIME = extern struct {
     dwLowDateTime: windows.DWORD,
@@ -142,15 +187,10 @@ const IP_ADAPTER_ADDRESSES_LH = extern struct {
     FirstPrefix: ?*anyopaque,
 };
 
-const InterfaceCounter = struct {
-    name: []const u8,
-    in_octets: u64,
-    out_octets: u64,
-};
-
 const TH32CS_SNAPPROCESS: windows.DWORD = 0x00000002;
 const DRIVE_FIXED: windows.DWORD = 3;
 const KEY_QUERY_VALUE: u32 = 0x0001;
+const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008;
 const REG_SZ: windows.DWORD = 1;
 const REG_EXPAND_SZ: windows.DWORD = 2;
 const REG_DWORD: windows.DWORD = 4;
@@ -164,9 +204,13 @@ const IF_OPER_STATUS_UP: u32 = 1;
 const IF_ROW_FILTER_INTERFACE: u8 = 0x02;
 const TCP_TABLE_OWNER_PID_ALL: u32 = 5;
 const UDP_TABLE_OWNER_PID: u32 = 1;
+const RELATION_PROCESSOR_CORE: u32 = 0;
+const COMPUTER_NAME_DNS_HOSTNAME: u32 = 1;
 
 const current_version_key = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
 const cpu_key = "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0";
+const bios_key = "HARDWARE\\DESCRIPTION\\System\\BIOS";
+const display_class_key = "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
 
 extern "kernel32" fn GetSystemTimes(
     lpIdleTime: *FILETIME,
@@ -175,6 +219,18 @@ extern "kernel32" fn GetSystemTimes(
 ) callconv(.winapi) windows.BOOL;
 
 extern "kernel32" fn GlobalMemoryStatusEx(lpBuffer: *MEMORYSTATUSEX) callconv(.winapi) windows.BOOL;
+
+extern "kernel32" fn GetLogicalProcessorInformationEx(
+    relationship: u32,
+    buffer: ?*anyopaque,
+    length: *windows.DWORD,
+) callconv(.winapi) windows.BOOL;
+
+extern "kernel32" fn GetComputerNameExW(
+    name_type: u32,
+    buffer: [*]u16,
+    size: *windows.DWORD,
+) callconv(.winapi) windows.BOOL;
 
 extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
 
@@ -236,6 +292,17 @@ extern "advapi32" fn RegQueryValueExW(
 
 extern "advapi32" fn RegCloseKey(hKey: windows.HKEY) callconv(.winapi) i32;
 
+extern "advapi32" fn RegEnumKeyExW(
+    key: windows.HKEY,
+    index: windows.DWORD,
+    name: [*]u16,
+    name_length: *windows.DWORD,
+    reserved: ?*windows.DWORD,
+    class: ?[*]u16,
+    class_length: ?*windows.DWORD,
+    last_write_time: ?*FILETIME,
+) callconv(.winapi) i32;
+
 extern "iphlpapi" fn GetIfTable2(table: *?*MIB_IF_TABLE2) callconv(.winapi) windows.DWORD;
 
 extern "iphlpapi" fn FreeMibTable(memory: *anyopaque) callconv(.winapi) void;
@@ -267,9 +334,8 @@ extern "iphlpapi" fn GetAdaptersAddresses(
 ) callconv(.winapi) windows.DWORD;
 
 pub fn basicInfo(allocator: std.mem.Allocator) !common.BasicInfo {
-    const ram = memInfo() catch common.MemInfo{};
-    const swap = swapInfo() catch common.MemInfo{};
-    const disk = diskInfoWithMountpoints(allocator, "") catch common.DiskInfo{};
+    const memory = memAndSwapInfo() catch MemAndSwapInfo{};
+    const disk = cachedDiskInfo("") catch common.DiskInfo{};
     var info = common.BasicInfo{
         .cpu = .{
             .name = cpuName(allocator) catch "Unknown",
@@ -280,8 +346,8 @@ pub fn basicInfo(allocator: std.mem.Allocator) !common.BasicInfo {
         },
         .os_name = osName(allocator) catch "Microsoft Windows",
         .kernel_version = kernelVersion(allocator) catch "",
-        .mem_total = ram.total,
-        .swap_total = swap.total,
+        .mem_total = memory.ram.total,
+        .swap_total = memory.swap.total,
         .disk_total = disk.total,
         .gpu_name = gpuName(allocator) catch "None",
         .virtualization = virtualization(allocator) catch "none",
@@ -291,20 +357,21 @@ pub fn basicInfo(allocator: std.mem.Allocator) !common.BasicInfo {
 }
 
 pub fn snapshot(options: common.SnapshotOptions) !common.Snapshot {
+    const memory = memAndSwapInfo() catch MemAndSwapInfo{};
     return .{
         .cpu = .{
             .architecture = normalizeArch(@tagName(builtin.cpu.arch)),
             .cores = cpuCoreCount(),
             .usage = cpuUsage() catch 0.001,
         },
-        .ram = memInfo() catch .{},
-        .swap = swapInfo() catch .{},
+        .ram = memory.ram,
+        .swap = memory.swap,
         .load = .{},
-        .disk = diskInfoWithMountpoints(std.heap.page_allocator, options.include_mountpoints) catch .{},
+        .disk = cachedDiskInfo(options.include_mountpoints) catch .{},
         .network = networkInfo(options) catch .{},
         .connections = connectionsInfo(),
         .uptime = uptime(),
-        .process = processCount() catch 0,
+        .process = cachedProcessCount() catch 0,
         .gpu_json = if (options.enable_gpu) detailedGpuJson(std.heap.page_allocator) catch "" else "",
         .message = "",
     };
@@ -345,13 +412,25 @@ pub fn monitoringDiskList(allocator: std.mem.Allocator, include_mountpoints: []c
 }
 
 pub fn interfaceList(allocator: std.mem.Allocator, include_nics: []const u8, exclude_nics: []const u8) ![]const []const u8 {
-    const counters = try collectInterfaceCounters(allocator);
-    defer freeInterfaceCounters(allocator, counters);
+    var table_ptr: ?*MIB_IF_TABLE2 = null;
+    if (GetIfTable2(&table_ptr) != 0) return error.WinApiFailed;
+    const table = table_ptr orelse return error.WinApiFailed;
+    defer FreeMibTable(table);
+    const rows: [*]const MIB_IF_ROW2 = @ptrCast(&table.Table[0]);
 
     var out: std.ArrayList([]const u8) = .empty;
-    for (counters) |counter| {
-        if (!common.shouldIncludeNetworkInterface(counter.name, include_nics, exclude_nics, .windows)) continue;
-        try out.append(allocator, try allocator.dupe(u8, counter.name));
+    errdefer {
+        for (out.items) |name| allocator.free(name);
+        out.deinit(allocator);
+    }
+
+    var utf8: [1024]u8 = undefined;
+    for (0..table.NumEntries) |i| {
+        const name = interfaceName(&rows[i], &utf8) orelse continue;
+        if (!common.shouldIncludeNetworkInterface(name, include_nics, exclude_nics, .windows))
+            continue;
+        try out.ensureUnusedCapacity(allocator, 1);
+        out.appendAssumeCapacity(try allocator.dupe(u8, name));
     }
     return out.toOwnedSlice(allocator);
 }
@@ -372,31 +451,31 @@ fn cpuPhysicalCoreCount(allocator: std.mem.Allocator) !u32 {
     const cached = cached_cpu_physical_cores.load(.acquire);
     if (cached != unknown_cpu_physical_cores) return cached;
 
-    const output = runPowerShell(
-        allocator,
-        "Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | ForEach-Object { $_.NumberOfCores }",
-        16 * 1024,
-    ) catch {
-        cached_cpu_physical_cores.store(0, .release);
-        return 0;
-    };
-    defer allocator.free(output);
-
-    var total: u32 = 0;
-    var saw_value = false;
-    var lines = std.mem.splitScalar(u8, output, '\n');
-    while (lines.next()) |line_raw| {
-        const line = std.mem.trim(u8, line_raw, " \t\r\n");
-        if (line.len == 0) continue;
-        const value = std.fmt.parseInt(u32, line, 10) catch continue;
-        if (value == 0) continue;
-        total = total +| value;
-        saw_value = true;
+    var size: windows.DWORD = 0;
+    if (GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, null, &size) != .FALSE or
+        windows.GetLastError() != .INSUFFICIENT_BUFFER)
+    {
+        return error.WinApiFailed;
+    }
+    const buffer = try allocator.alignedAlloc(u8, .@"8", size);
+    defer allocator.free(buffer);
+    if (GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buffer.ptr, &size) == .FALSE) {
+        return error.WinApiFailed;
     }
 
-    const result: u32 = if (saw_value) total else 0;
-    cached_cpu_physical_cores.store(result, .release);
-    return result;
+    var total: u32 = 0;
+    var records: []const u8 = buffer[0..size];
+    while (records.len != 0) {
+        if (records.len < 8) return error.InvalidProcessorInformation;
+        const relationship = std.mem.readInt(u32, records[0..4], .little);
+        const record_size = std.mem.readInt(u32, records[4..8], .little);
+        if (record_size < 8 or record_size > records.len) return error.InvalidProcessorInformation;
+        if (relationship == RELATION_PROCESSOR_CORE) total += 1;
+        records = records[record_size..];
+    }
+
+    cached_cpu_physical_cores.store(total, .release);
+    return total;
 }
 
 fn cpuName(allocator: std.mem.Allocator) ![]const u8 {
@@ -469,21 +548,27 @@ fn fileTimeToU64(value: FILETIME) u64 {
     return (@as(u64, value.dwHighDateTime) << 32) | value.dwLowDateTime;
 }
 
-fn memInfo() !common.MemInfo {
-    const status = try memoryStatus();
-    return .{
-        .total = status.ullTotalPhys,
-        .used = if (status.ullTotalPhys >= status.ullAvailPhys) status.ullTotalPhys - status.ullAvailPhys else 0,
-    };
+const MemAndSwapInfo = struct {
+    ram: common.MemInfo = .{},
+    swap: common.MemInfo = .{},
+};
+
+fn memAndSwapInfo() !MemAndSwapInfo {
+    return memAndSwapFromStatus(try memoryStatus());
 }
 
-fn swapInfo() !common.MemInfo {
-    const status = try memoryStatus();
-    const total = if (status.ullTotalPageFile > status.ullTotalPhys) status.ullTotalPageFile - status.ullTotalPhys else 0;
-    const available = if (status.ullAvailPageFile > status.ullAvailPhys) status.ullAvailPageFile - status.ullAvailPhys else 0;
+fn memAndSwapFromStatus(status: MEMORYSTATUSEX) MemAndSwapInfo {
+    const swap_total = status.ullTotalPageFile -| status.ullTotalPhys;
+    const swap_available = status.ullAvailPageFile -| status.ullAvailPhys;
     return .{
-        .total = total,
-        .used = if (total >= available) total - available else 0,
+        .ram = .{
+            .total = status.ullTotalPhys,
+            .used = status.ullTotalPhys -| status.ullAvailPhys,
+        },
+        .swap = .{
+            .total = swap_total,
+            .used = swap_total -| swap_available,
+        },
     };
 }
 
@@ -492,6 +577,33 @@ fn memoryStatus() !MEMORYSTATUSEX {
     status.dwLength = @sizeOf(MEMORYSTATUSEX);
     if (GlobalMemoryStatusEx(&status) == .FALSE) return error.WinApiFailed;
     return status;
+}
+
+fn cachedDiskInfo(include_mountpoints: []const u8) !common.DiskInfo {
+    {
+        disk_mutex.lock();
+        defer disk_mutex.unlock();
+        if (std.mem.eql(u8, disk_cache_mountpoints, include_mountpoints)) {
+            if (disk_cache.get(compat.monotonicMilliTimestamp())) |value| return value;
+        }
+    }
+
+    const allocator = std.heap.page_allocator;
+    const value = try diskInfoWithMountpoints(allocator, include_mountpoints);
+
+    disk_mutex.lock();
+    defer disk_mutex.unlock();
+
+    const now_ms = compat.monotonicMilliTimestamp();
+    if (std.mem.eql(u8, disk_cache_mountpoints, include_mountpoints)) {
+        if (disk_cache.get(now_ms)) |cached| return cached;
+    } else {
+        const mountpoints = try allocator.dupe(u8, include_mountpoints);
+        allocator.free(disk_cache_mountpoints);
+        disk_cache_mountpoints = mountpoints;
+    }
+    disk_cache.put(now_ms, disk_ttl_ms, value);
+    return value;
 }
 
 fn diskInfoWithMountpoints(allocator: std.mem.Allocator, include_mountpoints: []const u8) !common.DiskInfo {
@@ -546,20 +658,36 @@ fn fsTypeForRoot(allocator: std.mem.Allocator, root: [:0]const u16) ![]const u8 
 }
 
 fn networkInfo(options: common.SnapshotOptions) !common.NetworkInfo {
-    const counters = try collectInterfaceCounters(std.heap.page_allocator);
-    defer freeInterfaceCounters(std.heap.page_allocator, counters);
+    var table_ptr: ?*MIB_IF_TABLE2 = null;
+    if (GetIfTable2(&table_ptr) != 0) return error.WinApiFailed;
+    const table = table_ptr orelse return error.WinApiFailed;
+    defer FreeMibTable(table);
+    const rows: [*]const MIB_IF_ROW2 = @ptrCast(&table.Table[0]);
 
     var current = common.NetworkInfo{};
-    for (counters) |counter| {
-        if (!common.shouldIncludeNetworkInterface(counter.name, options.include_nics, options.exclude_nics, .windows)) continue;
-        current.totalUp += counter.out_octets;
-        current.totalDown += counter.in_octets;
+    var utf8: [1024]u8 = undefined;
+    for (0..table.NumEntries) |i| {
+        const row: *const MIB_IF_ROW2 = &rows[i];
+        const name = interfaceName(row, &utf8) orelse continue;
+        if (!common.shouldIncludeNetworkInterface(name, options.include_nics, options.exclude_nics, .windows)) continue;
+        current.totalUp += row.OutOctets;
+        current.totalDown += row.InOctets;
     }
 
-    const now_ms = compat.milliTimestamp();
+    updateNetworkSample(&current, options);
+    if (options.month_rotate != 0) {
+        const totals = report_netstatic.applyMonthlyTotalsFiltered(std.heap.page_allocator, options.month_rotate, options.include_nics, options.exclude_nics);
+        current.totalUp = totals.up;
+        current.totalDown = totals.down;
+    }
+    return current;
+}
+
+fn updateNetworkSample(current: *common.NetworkInfo, options: common.SnapshotOptions) void {
     sample_mutex.lock();
     defer sample_mutex.unlock();
 
+    const now_ms = compat.monotonicMilliTimestamp();
     if (previous_network) |previous| {
         if (common.networkSampleMatches(previous, options)) {
             const elapsed_ms: u64 = @intCast(@max(now_ms - previous.timestamp_ms, 0));
@@ -574,67 +702,33 @@ fn networkInfo(options: common.SnapshotOptions) !common.NetworkInfo {
         .include_nics = options.include_nics,
         .exclude_nics = options.exclude_nics,
     };
-
-    if (options.month_rotate != 0) {
-        const totals = report_netstatic.applyMonthlyTotalsFiltered(std.heap.page_allocator, options.month_rotate, options.include_nics, options.exclude_nics);
-        current.totalUp = totals.up;
-        current.totalDown = totals.down;
-    }
-    return current;
 }
 
-fn collectInterfaceCounters(allocator: std.mem.Allocator) ![]InterfaceCounter {
-    var table_ptr: ?*MIB_IF_TABLE2 = null;
-    if (GetIfTable2(&table_ptr) != 0 or table_ptr == null) return error.WinApiFailed;
-    defer FreeMibTable(@ptrCast(table_ptr.?));
-
-    const table = table_ptr.?;
-    const rows: [*]const MIB_IF_ROW2 = @ptrCast(&table.Table[0]);
-    var out: std.ArrayList(InterfaceCounter) = .empty;
-
-    for (0..table.NumEntries) |i| {
-        const row = rows[i];
-        const name = interfaceName(allocator, row) catch continue;
-        if (name.len == 0) {
-            allocator.free(name);
-            continue;
-        }
-        if (isLoopbackInterface(row, name)) {
-            allocator.free(name);
-            continue;
-        }
-        try out.append(allocator, .{
-            .name = name,
-            .in_octets = row.InOctets,
-            .out_octets = row.OutOctets,
-        });
-    }
-
-    return out.toOwnedSlice(allocator);
-}
-
-fn interfaceName(allocator: std.mem.Allocator, row: MIB_IF_ROW2) ![]const u8 {
+fn interfaceName(row: *const MIB_IF_ROW2, utf8: *[1024]u8) ?[]const u8 {
+    if (!interfacePassesPreFilter(row)) return null;
     const alias_end = compat.utf16BufLen(&row.Alias);
-    if (alias_end != 0) return std.unicode.utf16LeToUtf8Alloc(allocator, row.Alias[0..alias_end]);
-    const desc_end = compat.utf16BufLen(&row.Description);
-    if (desc_end != 0) return std.unicode.utf16LeToUtf8Alloc(allocator, row.Description[0..desc_end]);
-    return allocator.dupe(u8, "");
+    const utf16 = if (alias_end != 0)
+        row.Alias[0..alias_end]
+    else
+        row.Description[0..compat.utf16BufLen(&row.Description)];
+    if (utf16.len == 0) return null;
+    comptime std.debug.assert(@typeInfo(@FieldType(MIB_IF_ROW2, "Alias")).array.len * 3 <= 1024);
+    comptime std.debug.assert(@typeInfo(@FieldType(MIB_IF_ROW2, "Description")).array.len * 3 <= 1024);
+    const len = std.unicode.utf16LeToUtf8(utf8, utf16) catch return null;
+    const name = utf8[0..len];
+    if (containsIgnoreCase(name, "loopback")) return null;
+    return name;
 }
 
-fn isLoopbackInterface(row: MIB_IF_ROW2, name: []const u8) bool {
-    if (row.OperStatus != IF_OPER_STATUS_UP) return true;
-    if ((row.InterfaceAndOperStatusFlags & IF_ROW_FILTER_INTERFACE) != 0) return true;
-    if (row.Type == IF_TYPE_SOFTWARE_LOOPBACK) return true;
-    if (row.AccessType == NET_IF_ACCESS_LOOPBACK) return true;
-    return std.ascii.indexOfIgnoreCase(name, "loopback") != null;
-}
-
-fn freeInterfaceCounters(allocator: std.mem.Allocator, counters: []InterfaceCounter) void {
-    for (counters) |counter| allocator.free(counter.name);
-    allocator.free(counters);
+fn interfacePassesPreFilter(row: *const MIB_IF_ROW2) bool {
+    if (row.OperStatus != IF_OPER_STATUS_UP) return false;
+    if ((row.InterfaceAndOperStatusFlags & IF_ROW_FILTER_INTERFACE) != 0) return false;
+    if (row.Type == IF_TYPE_SOFTWARE_LOOPBACK) return false;
+    return row.AccessType != NET_IF_ACCESS_LOOPBACK;
 }
 
 var connection_mutex: compat.Mutex = .{};
+var connection_cache: TtlCache(common.ConnectionInfo) = .{};
 var tcp4_table: net.WindowsConnectionTable = .{};
 var tcp6_table: net.WindowsConnectionTable = .{};
 var udp4_table: net.WindowsConnectionTable = .{};
@@ -643,18 +737,77 @@ var udp6_table: net.WindowsConnectionTable = .{};
 fn connectionsInfo() common.ConnectionInfo {
     connection_mutex.lock();
     defer connection_mutex.unlock();
+    if (connection_cache.get(compat.monotonicMilliTimestamp())) |value| return value;
+
     const allocator = std.heap.page_allocator;
-    return .{
-        .tcp = tcp4_table.count(allocator, TableReader{ .tcp = true, .family = AF_INET }) +
-            tcp6_table.count(allocator, TableReader{ .tcp = true, .family = AF_INET6 }),
-        .udp = udp4_table.count(allocator, TableReader{ .tcp = false, .family = AF_INET }) +
-            udp6_table.count(allocator, TableReader{ .tcp = false, .family = AF_INET6 }),
+    const value: common.ConnectionInfo = .{
+        .tcp = tcp4_table.count(allocator, TableReader{
+            .tcp = true,
+            .family = AF_INET,
+            .row_size = @sizeOf(MIB_TCPROW_OWNER_PID),
+        }) + tcp6_table.count(allocator, TableReader{
+            .tcp = true,
+            .family = AF_INET6,
+            .row_size = @sizeOf(MIB_TCP6ROW_OWNER_PID),
+        }),
+        .udp = udp4_table.count(allocator, TableReader{
+            .tcp = false,
+            .family = AF_INET,
+            .row_size = @sizeOf(MIB_UDPROW_OWNER_PID),
+        }) + udp6_table.count(allocator, TableReader{
+            .tcp = false,
+            .family = AF_INET6,
+            .row_size = @sizeOf(MIB_UDP6ROW_OWNER_PID),
+        }),
     };
+    connection_cache.put(compat.monotonicMilliTimestamp(), connections_ttl_ms, value);
+    return value;
+}
+
+const MIB_TCPROW_OWNER_PID = extern struct {
+    dwState: u32,
+    dwLocalAddr: u32,
+    dwLocalPort: u32,
+    dwRemoteAddr: u32,
+    dwRemotePort: u32,
+    dwOwningPid: u32,
+};
+
+const MIB_TCP6ROW_OWNER_PID = extern struct {
+    ucLocalAddr: [16]u8,
+    dwLocalScopeId: u32,
+    dwLocalPort: u32,
+    ucRemoteAddr: [16]u8,
+    dwRemoteScopeId: u32,
+    dwRemotePort: u32,
+    dwState: u32,
+    dwOwningPid: u32,
+};
+
+const MIB_UDPROW_OWNER_PID = extern struct {
+    dwLocalAddr: u32,
+    dwLocalPort: u32,
+    dwOwningPid: u32,
+};
+
+const MIB_UDP6ROW_OWNER_PID = extern struct {
+    ucLocalAddr: [16]u8,
+    dwLocalScopeId: u32,
+    dwLocalPort: u32,
+    dwOwningPid: u32,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(MIB_TCPROW_OWNER_PID) == 24);
+    std.debug.assert(@sizeOf(MIB_TCP6ROW_OWNER_PID) == 56);
+    std.debug.assert(@sizeOf(MIB_UDPROW_OWNER_PID) == 12);
+    std.debug.assert(@sizeOf(MIB_UDP6ROW_OWNER_PID) == 28);
 }
 
 const TableReader = struct {
     tcp: bool,
     family: u32,
+    row_size: usize,
 
     pub fn read(self: TableReader, buffer: []u8, size: *u32) u32 {
         const ptr: ?*anyopaque = if (buffer.len == 0) null else buffer.ptr;
@@ -665,6 +818,16 @@ const TableReader = struct {
     }
 };
 
+fn cachedProcessCount() !u64 {
+    process_mutex.lock();
+    defer process_mutex.unlock();
+    if (process_cache.get(compat.monotonicMilliTimestamp())) |value| return value;
+
+    const value = try processCount();
+    process_cache.put(compat.monotonicMilliTimestamp(), process_ttl_ms, value);
+    return value;
+}
+
 fn processCount() !u64 {
     const snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == windows.INVALID_HANDLE_VALUE) return error.WinApiFailed;
@@ -672,13 +835,14 @@ fn processCount() !u64 {
 
     var entry = std.mem.zeroes(PROCESSENTRY32W);
     entry.dwSize = @sizeOf(PROCESSENTRY32W);
-    if (Process32FirstW(snap, &entry) == .FALSE) return 0;
-
-    var count: u64 = 0;
-    while (true) {
-        count += 1;
-        if (Process32NextW(snap, &entry) == .FALSE) break;
+    if (Process32FirstW(snap, &entry) == .FALSE) {
+        if (windows.GetLastError() == .NO_MORE_FILES) return 0;
+        return error.WinApiFailed;
     }
+
+    var count: u64 = 1;
+    while (Process32NextW(snap, &entry) != .FALSE) count += 1;
+    if (windows.GetLastError() != .NO_MORE_FILES) return error.WinApiFailed;
     return count;
 }
 
@@ -687,50 +851,153 @@ fn uptime() u64 {
 }
 
 fn gpuName(allocator: std.mem.Allocator) ![]const u8 {
-    const output = try runPowerShell(
-        allocator,
-        "Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }",
-        128 * 1024,
-    );
-    defer allocator.free(output);
-    return gpu.allocOutputNames(allocator, .{ .output = output, .empty_name = "None" });
+    const path = std.unicode.utf8ToUtf16LeStringLiteral(display_class_key);
+    var class_key: windows.HKEY = undefined;
+    if (RegOpenKeyExW(windows.HKEY_LOCAL_MACHINE, path, 0, KEY_ENUMERATE_SUB_KEYS, &class_key) != 0) {
+        return error.RegistryOpenFailed;
+    }
+    defer _ = RegCloseKey(class_key);
+
+    var names: gpu.NameList = .{};
+    defer names.deinit(allocator);
+    var index: windows.DWORD = 0;
+    while (true) : (index += 1) {
+        // Registry key names are at most 255 UTF-16 code units.
+        var subkey: [256]u16 = undefined;
+        var length: windows.DWORD = subkey.len;
+        switch (RegEnumKeyExW(class_key, index, &subkey, &length, null, null, null, null)) {
+            0 => {},
+            @intFromEnum(windows.Win32Error.NO_MORE_ITEMS) => break,
+            else => return error.RegistryReadFailed,
+        }
+        const subkey_z = subkey[0..length :0];
+        var adapter: windows.HKEY = undefined;
+        switch (RegOpenKeyExW(class_key, subkey_z.ptr, 0, KEY_QUERY_VALUE, &adapter)) {
+            0 => {},
+            @intFromEnum(windows.Win32Error.FILE_NOT_FOUND),
+            @intFromEnum(windows.Win32Error.ACCESS_DENIED),
+            => continue,
+            else => return error.RegistryOpenFailed,
+        }
+        defer _ = RegCloseKey(adapter);
+
+        const value_name = std.unicode.utf8ToUtf16LeStringLiteral("DriverDesc");
+        const name = readRegistryString(allocator, adapter, value_name) catch |err| switch (err) {
+            error.RegistryValueNotFound => continue,
+            else => return err,
+        };
+        defer allocator.free(name);
+        try names.append(allocator, name);
+    }
+    return names.format(allocator, "None");
 }
 
 fn detailedGpuJson(allocator: std.mem.Allocator) ![]const u8 {
-    const output = try runPowerShell(
+    gpu_mutex.lock();
+    defer gpu_mutex.unlock();
+
+    if (gpu_cache.get(compat.monotonicMilliTimestamp())) |cached| {
+        // The reporting caller owns its JSON even if another snapshot refreshes the cache.
+        return allocator.dupe(u8, try cached);
+    }
+
+    const cache_allocator = std.heap.page_allocator;
+    const result = queryDetailedGpuJson(cache_allocator);
+    const ttl_ms: i64 = if (result) |_| gpu_positive_ttl_ms else |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => gpu_negative_ttl_ms,
+    };
+    if (gpu_cache.value) |previous| {
+        if (previous) |json| cache_allocator.free(json) else |_| {}
+    }
+    gpu_cache.put(compat.monotonicMilliTimestamp(), ttl_ms, result);
+    return allocator.dupe(u8, try result);
+}
+
+const NvidiaSmiLocation = enum { SystemRoot, ProgramFiles };
+
+fn nvidiaSmiPath(
+    allocator: std.mem.Allocator,
+    location: NvidiaSmiLocation,
+    directory: []const u8,
+) !?[]const u8 {
+    if (directory.len < 3 or !std.ascii.isAlphabetic(directory[0]) or directory[1] != ':')
+        return null;
+    if (directory[2] != '\\' and directory[2] != '/') return null;
+    const subpath = switch (location) {
+        .SystemRoot => "System32\\nvidia-smi.exe",
+        .ProgramFiles => "NVIDIA Corporation\\NVSMI\\nvidia-smi.exe",
+    };
+    return try std.fs.path.join(allocator, &.{ directory, subpath });
+}
+
+fn resolveNvidiaSmi(allocator: std.mem.Allocator) ![]const u8 {
+    for ([_]NvidiaSmiLocation{ .SystemRoot, .ProgramFiles }) |location| {
+        const directory = compat.getEnvVarOwned(allocator, @tagName(location)) catch |err|
+            switch (err) {
+                error.EnvironmentVariableMissing => continue,
+                else => return err,
+            };
+        defer allocator.free(directory);
+
+        const path = (try nvidiaSmiPath(allocator, location, directory)) orelse continue;
+        const stat = compat.statFile(path) catch |err| {
+            allocator.free(path);
+            switch (err) {
+                error.FileNotFound, error.NotDir, error.IsDir => continue,
+                else => return err,
+            }
+        };
+        if (stat.kind == .file) return path;
+        allocator.free(path);
+    }
+    return error.CommandFailed;
+}
+
+fn queryDetailedGpuJson(allocator: std.mem.Allocator) ![]const u8 {
+    const executable = try resolveNvidiaSmi(allocator);
+    defer allocator.free(executable);
+    const result = try compat.runOutputWindows(
         allocator,
-        "& nvidia-smi --query-gpu=name,memory.total,memory.used,utilization.gpu," ++
-            "temperature.gpu --format=csv,noheader,nounits 2>$null",
+        &.{
+            executable,
+            "--query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu",
+            "--format=csv,noheader,nounits",
+        },
         256 * 1024,
     );
-    defer allocator.free(output);
-    return gpu.allocNvidiaDetailedJson(allocator, output);
+    defer allocator.free(result.stdout);
+    if (result.term != .exited or result.term.exited != 0) return error.CommandFailed;
+    return gpu.allocNvidiaDetailedJson(allocator, result.stdout);
 }
 
 fn virtualization(allocator: std.mem.Allocator) ![]const u8 {
-    const output = try runPowerShell(
-        allocator,
-        "$cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue; if ($cs) { \"$($cs.Manufacturer)|$($cs.Model)\" }",
-        32 * 1024,
-    );
-    defer allocator.free(output);
+    const manufacturer = readRegistryStringValue(allocator, bios_key, "SystemManufacturer") catch |err| switch (err) {
+        error.RegistryValueNotFound => "",
+        else => return err,
+    };
+    defer allocator.free(manufacturer);
+    const model = readRegistryStringValue(allocator, bios_key, "SystemProductName") catch |err| switch (err) {
+        error.RegistryValueNotFound => "",
+        else => return err,
+    };
+    defer allocator.free(model);
+    return allocator.dupe(u8, virtualizationFromBios(manufacturer, model));
+}
 
-    const line = std.mem.trim(u8, output, " \t\r\n");
-    if (line.len == 0) return allocator.dupe(u8, "none");
-
-    const sep = std.mem.indexOfScalar(u8, line, '|') orelse return allocator.dupe(u8, "none");
-    const manufacturer = std.mem.trim(u8, line[0..sep], " \t");
-    const model = std.mem.trim(u8, line[sep + 1 ..], " \t");
-
-    if (containsIgnoreCase(manufacturer, "vmware") or containsIgnoreCase(model, "vmware")) return allocator.dupe(u8, "vmware");
-    if (containsIgnoreCase(manufacturer, "microsoft") and (containsIgnoreCase(model, "virtual") or containsIgnoreCase(model, "hyper-v"))) return allocator.dupe(u8, "microsoft");
-    if (containsIgnoreCase(manufacturer, "oracle") or containsIgnoreCase(manufacturer, "innotek") or containsIgnoreCase(model, "virtualbox")) return allocator.dupe(u8, "oracle");
-    if (containsIgnoreCase(manufacturer, "qemu") or containsIgnoreCase(model, "qemu")) return allocator.dupe(u8, "qemu");
-    if (containsIgnoreCase(manufacturer, "kvm") or containsIgnoreCase(model, "kvm")) return allocator.dupe(u8, "kvm");
-    if (containsIgnoreCase(manufacturer, "xen") or containsIgnoreCase(model, "xen") or containsIgnoreCase(model, "domu")) return allocator.dupe(u8, "xen");
-    if (containsIgnoreCase(manufacturer, "parallels") or containsIgnoreCase(model, "parallels")) return allocator.dupe(u8, "parallels");
-    if (containsIgnoreCase(model, "virtual")) return allocator.dupe(u8, "virtualized");
-    return allocator.dupe(u8, "none");
+fn virtualizationFromBios(manufacturer: []const u8, model: []const u8) []const u8 {
+    if (containsIgnoreCase(manufacturer, "vmware") or containsIgnoreCase(model, "vmware")) return "vmware";
+    if (containsIgnoreCase(manufacturer, "microsoft") and
+        (containsIgnoreCase(model, "virtual") or containsIgnoreCase(model, "hyper-v"))) return "microsoft";
+    if (containsIgnoreCase(manufacturer, "oracle") or containsIgnoreCase(manufacturer, "innotek") or
+        containsIgnoreCase(model, "virtualbox")) return "oracle";
+    if (containsIgnoreCase(manufacturer, "qemu") or containsIgnoreCase(model, "qemu")) return "qemu";
+    if (containsIgnoreCase(manufacturer, "kvm") or containsIgnoreCase(model, "kvm")) return "kvm";
+    if (containsIgnoreCase(manufacturer, "xen") or containsIgnoreCase(model, "xen") or
+        containsIgnoreCase(model, "domu")) return "xen";
+    if (containsIgnoreCase(manufacturer, "parallels") or containsIgnoreCase(model, "parallels")) return "parallels";
+    if (containsIgnoreCase(model, "virtual")) return "virtualized";
+    return "none";
 }
 
 fn readRegistryStringValue(allocator: std.mem.Allocator, subkey: []const u8, value_name: []const u8) ![]const u8 {
@@ -744,10 +1011,21 @@ fn readRegistryStringValue(allocator: std.mem.Allocator, subkey: []const u8, val
         return error.RegistryOpenFailed;
     }
     defer _ = RegCloseKey(key);
+    return readRegistryString(allocator, key, value_name_w.ptr);
+}
 
+fn readRegistryString(
+    allocator: std.mem.Allocator,
+    key: windows.HKEY,
+    value_name_w: [*:0]const u16,
+) ![]const u8 {
     var value_type: windows.DWORD = 0;
     var size: windows.DWORD = 0;
-    if (RegQueryValueExW(key, value_name_w.ptr, null, &value_type, null, &size) != 0) return error.RegistryReadFailed;
+    switch (RegQueryValueExW(key, value_name_w, null, &value_type, null, &size)) {
+        0 => {},
+        @intFromEnum(windows.Win32Error.FILE_NOT_FOUND) => return error.RegistryValueNotFound,
+        else => return error.RegistryReadFailed,
+    }
     if (value_type != REG_SZ and value_type != REG_EXPAND_SZ) return error.RegistryBadType;
 
     const word_count: usize = @intCast((size + 1) / 2);
@@ -755,9 +1033,10 @@ fn readRegistryStringValue(allocator: std.mem.Allocator, subkey: []const u8, val
     defer allocator.free(words);
 
     var read_size = size;
-    if (RegQueryValueExW(key, value_name_w.ptr, null, &value_type, @ptrCast(words.ptr), &read_size) != 0) {
+    if (RegQueryValueExW(key, value_name_w, null, &value_type, @ptrCast(words.ptr), &read_size) != 0) {
         return error.RegistryReadFailed;
     }
+    if (value_type != REG_SZ and value_type != REG_EXPAND_SZ) return error.RegistryBadType;
 
     var utf16_len: usize = @intCast(read_size / 2);
     if (utf16_len != 0 and words[utf16_len - 1] == 0) utf16_len -= 1;
@@ -853,47 +1132,59 @@ fn formatSocketIp(allocator: std.mem.Allocator, sockaddr: *const std.c.sockaddr)
         AF_INET => blk: {
             const sa4: *const std.c.sockaddr.in = @ptrCast(@alignCast(sockaddr));
             const bytes: *const [4]u8 = @ptrCast(&sa4.addr);
-            break :blk std.fmt.allocPrint(allocator, "{d}.{d}.{d}.{d}", .{ bytes[0], bytes[1], bytes[2], bytes[3] });
+            break :blk formatIp(allocator, .{ .ip4 = .{ .bytes = bytes.*, .port = 0 } });
         },
         AF_INET6 => blk: {
             const sa6: *const std.c.sockaddr.in6 = @ptrCast(@alignCast(sockaddr));
-            var buf: [96]u8 = undefined;
-            var writer: std.Io.Writer = .fixed(&buf);
             const ip: std.Io.net.IpAddress = .{ .ip6 = .{ .bytes = sa6.addr, .port = 0 } };
-            try ip.format(&writer);
-            const formatted = writer.buffered();
-            if (std.mem.startsWith(u8, formatted, "[") and std.mem.endsWith(u8, formatted, "]:0")) {
-                break :blk allocator.dupe(u8, formatted[1 .. formatted.len - 3]);
-            }
-            break :blk allocator.dupe(u8, formatted);
+            break :blk formatIp(allocator, ip);
         },
         else => error.UnsupportedAddressFamily,
     };
 }
 
 fn detectHostLocalIp(allocator: std.mem.Allocator) !common.LocalIpInfo {
-    const output = try runPowerShell(
-        allocator,
-        "[System.Net.Dns]::GetHostAddresses([System.Net.Dns]::GetHostName()) | ForEach-Object { $_.IPAddressToString }",
-        64 * 1024,
-    );
-    defer allocator.free(output);
-
-    var ipv4: []const u8 = "";
-    var ipv6: []const u8 = "";
-    var lines = std.mem.splitScalar(u8, output, '\n');
-    while (lines.next()) |line_raw| {
-        const line = std.mem.trim(u8, line_raw, " \t\r\n");
-        if (line.len == 0) continue;
-        if (ipv4.len == 0 and isUsableIpv4(line)) {
-            ipv4 = try allocator.dupe(u8, line);
-            continue;
-        }
-        if (ipv6.len == 0 and isUsableIpv6(line)) {
-            ipv6 = try allocator.dupe(u8, line);
-        }
+    var hostname_w: [256]u16 = undefined;
+    var hostname_len: windows.DWORD = hostname_w.len;
+    if (GetComputerNameExW(COMPUTER_NAME_DNS_HOSTNAME, &hostname_w, &hostname_len) == .FALSE) {
+        return error.WinApiFailed;
     }
-    return .{ .ipv4 = ipv4, .ipv6 = ipv6 };
+    var hostname: [hostname_w.len * 3]u8 = undefined;
+    const length = try std.unicode.utf16LeToUtf8(&hostname, hostname_w[0..hostname_len]);
+    const addresses = try net.resolveAll(allocator, hostname[0..length], 0);
+    defer allocator.free(addresses);
+
+    var result: common.LocalIpInfo = .{};
+    errdefer allocator.free(result.ipv4);
+    errdefer allocator.free(result.ipv6);
+    for (addresses) |address| {
+        if (address == .ip4 and result.ipv4.len != 0) continue;
+        if (address == .ip6 and result.ipv6.len != 0) continue;
+        const ip = try formatIp(allocator, address);
+        if (address == .ip4 and isUsableIpv4(ip)) {
+            result.ipv4 = ip;
+        } else if (address == .ip6 and isUsableIpv6(ip)) {
+            result.ipv6 = ip;
+        } else {
+            allocator.free(ip);
+        }
+        if (result.ipv4.len != 0 and result.ipv6.len != 0) break;
+    }
+    return result;
+}
+
+fn formatIp(allocator: std.mem.Allocator, address: net.Address) ![]const u8 {
+    if (address == .ip4) {
+        const bytes = address.ip4.bytes;
+        return std.fmt.allocPrint(allocator, "{d}.{d}.{d}.{d}", .{
+            bytes[0], bytes[1], bytes[2], bytes[3],
+        });
+    }
+    var buffer: [96]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try address.ip6.format(&writer);
+    const formatted = writer.buffered();
+    return allocator.dupe(u8, formatted[1 .. formatted.len - "]:0".len]);
 }
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -912,28 +1203,6 @@ fn isUsableIpv6(value: []const u8) bool {
     if (std.ascii.eqlIgnoreCase(value, "::1")) return false;
     if (std.ascii.startsWithIgnoreCase(value, "fe80:")) return false;
     return true;
-}
-
-fn runPowerShell(allocator: std.mem.Allocator, script: []const u8, limit: usize) ![]u8 {
-    const work_allocator = std.heap.page_allocator;
-    const wrapped = try std.fmt.allocPrint(
-        work_allocator,
-        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; {s}",
-        .{script},
-    );
-    defer work_allocator.free(wrapped);
-
-    const result = try compat.runOutputWindows(
-        work_allocator,
-        &.{ "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", wrapped },
-        limit,
-    );
-    if (result.term != .exited or result.term.exited != 0) {
-        work_allocator.free(result.stdout);
-        return error.CommandFailed;
-    }
-    defer work_allocator.free(result.stdout);
-    return allocator.dupe(u8, result.stdout);
 }
 
 fn driveRoot(index: u8) [4:0]u16 {

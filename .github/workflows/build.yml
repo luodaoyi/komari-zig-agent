@@ -64,6 +64,17 @@ jobs:
           datagram="$(zig-out/bin/komari-agent ping-test icmp 127.0.0.1 '' datagram)"
           echo "datagram=$datagram"
           test "$datagram" -ge 0
+      - name: Native ICMP ping smoke (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $rtt = .\zig-out\bin\komari-agent.exe ping-test icmp 127.0.0.1
+          if ($LASTEXITCODE -ne 0) { throw "Windows native ICMP ping smoke failed with exit code $LASTEXITCODE" }
+          Write-Host "windows_icmp_rtt=$rtt"
+          $rttInt = 0
+          if (-not [int]::TryParse(($rtt | Out-String).Trim(), [ref]$rttInt) -or $rttInt -lt 0) {
+              throw "Unexpected Windows ICMP RTT output: $rtt"
+          }
       - name: Native mock panel business smoke
         if: runner.os != 'Windows'
         run: python3 scripts/mock_komari_business_e2e.py panel zig-out/bin/komari-agent --cf --no-exec
@@ -213,6 +224,7 @@ jobs:
           sudo sysctl -w net.ipv4.ping_group_range='0 2147483647' >/dev/null
           python3 -m py_compile scripts/mock_komari_business_e2e.py
           python3 -m py_compile scripts/mock_komari_v2_e2e.py
+          python3 scripts/mock_komari_business_e2e.py sigterm zig-out/bin/komari-agent
           python3 scripts/mock_komari_business_e2e.py panel zig-out/bin/komari-agent --cf --no-exec
           python3 scripts/mock_komari_business_e2e.py panel zig-out/bin/komari-agent
           python3 scripts/mock_komari_business_e2e.py panel zig-out/bin/komari-agent --terminal --no-exec

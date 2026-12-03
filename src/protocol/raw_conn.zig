@@ -37,6 +37,7 @@ pub const TlsBuffers = struct {
 pub const RawConn = struct {
     allocator: std.mem.Allocator,
     stream: net.Stream,
+    timeout_ms: u64,
     stream_reader: net.Stream.Reader,
     stream_writer: net.Stream.Writer,
     tls_client: ?std.crypto.tls.Client = null,
@@ -67,7 +68,8 @@ pub const RawConn = struct {
         family: AddressFamily,
         timeout_ms: u64,
     ) !*RawConn {
-        const addrs = try dns.resolveHost(allocator, host, port, custom_dns);
+        if (compat.isShutdownRequested()) return error.ShutdownRequested;
+        const addrs = try dns.resolveHostWithTimeout(allocator, host, port, custom_dns, timeout_ms);
         defer allocator.free(addrs);
         var last_err: ?anyerror = null;
         for (addrs) |addr| {
@@ -75,6 +77,7 @@ pub const RawConn = struct {
             var addr_buf: [96]u8 = undefined;
             debug.log("tcp connect start {s}:{d} via {s} tls={}", .{ host, port, formatAddress(&addr_buf, addr), use_tls });
             return connectResolved(allocator, addr, host, use_tls, ignore_unsafe_cert, timeout_ms) catch |err| {
+                if (err == error.ShutdownRequested) return err;
                 last_err = err;
                 debug.log("tcp connect failed via {s}: {s}", .{ formatAddress(&addr_buf, addr), @errorName(err) });
                 continue;
@@ -95,7 +98,7 @@ pub const RawConn = struct {
         errdefer net.close(stream);
         var addr_buf: [96]u8 = undefined;
         debug.log("tcp connect established via {s}", .{formatAddress(&addr_buf, addr)});
-        return fromStream(allocator, stream, tls_host, use_tls, ignore_unsafe_cert);
+        return fromStreamWithTimeout(allocator, stream, tls_host, use_tls, ignore_unsafe_cert, timeout_ms);
     }
 
     pub fn fromStream(
@@ -105,16 +108,28 @@ pub const RawConn = struct {
         use_tls: bool,
         ignore_unsafe_cert: bool,
     ) !*RawConn {
+        return fromStreamWithTimeout(allocator, stream, tls_host, use_tls, ignore_unsafe_cert, 0);
+    }
+
+    fn fromStreamWithTimeout(
+        allocator: std.mem.Allocator,
+        stream: net.Stream,
+        tls_host: []const u8,
+        use_tls: bool,
+        ignore_unsafe_cert: bool,
+        timeout_ms: u64,
+    ) !*RawConn {
         const raw = try allocator.create(RawConn);
         errdefer allocator.destroy(raw);
         raw.* = .{
             .allocator = allocator,
             .stream = stream,
+            .timeout_ms = timeout_ms,
             .stream_reader = undefined,
             .stream_writer = undefined,
         };
-        raw.stream_reader = net.reader(raw.stream, raw.socket_read_buf[0..]);
-        raw.stream_writer = net.writer(raw.stream, raw.socket_write_buf[0..]);
+        raw.stream_reader = net.readerWithTimeout(raw.stream, &raw.socket_read_buf, &raw.timeout_ms);
+        raw.stream_writer = net.writerWithTimeout(raw.stream, raw.socket_write_buf[0..], &raw.timeout_ms);
         if (use_tls) try raw.startTls(tls_host, ignore_unsafe_cert);
         return raw;
     }
@@ -140,6 +155,7 @@ pub const RawConn = struct {
                     .allow_truncation_attacks = true,
                 },
             ) catch |err| {
+                if (compat.isShutdownRequested()) return error.ShutdownRequested;
                 debug.log("tls handshake failed host={s} verify=off: {s}", .{ tls_host, @errorName(err) });
                 return err;
             };
@@ -168,6 +184,7 @@ pub const RawConn = struct {
                     .allow_truncation_attacks = true,
                 },
             ) catch |err| {
+                if (compat.isShutdownRequested()) return error.ShutdownRequested;
                 debug.log("tls handshake failed host={s} verify=on: {s}", .{ tls_host, @errorName(err) });
                 return err;
             };
