@@ -753,8 +753,8 @@ def run_agent(agent_path, endpoint, token, timeout, protocol_version, no_exec, d
         "--custom-ipv6",
         "2001:db8::20",
     ]
-    if not no_exec:
-        cmd.append("--enable-web-ssh")
+    if no_exec:
+        cmd.append("--disable-web-ssh")
     if disable_compression:
         cmd.append("--disable-compression")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

@@ -33,7 +33,7 @@ extern "kernel32" fn ReadFile(
 ) callconv(.winapi) windows.BOOL;
 
 pub fn startDisabledMessage() []const u8 {
-    return "\n\nWeb SSH is disabled by default. Enable it explicitly with --enable-web-ssh.";
+    return "\n\nWeb SSH is disabled. Enable it by running without the --disable-web-ssh flag.";
 }
 
 const retention_ms: i64 = 5 * 60 * 1000;

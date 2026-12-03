@@ -697,8 +697,8 @@ def run_panel_e2e(args):
     ]
     if custom_dns:
         cmd += ["--custom-dns", custom_dns]
-    if exec_enabled or state.terminal_enabled:
-        cmd += ["--enable-web-ssh"]
+    if not (exec_enabled or state.terminal_enabled):
+        cmd += ["--disable-web-ssh"]
     if args.cf:
         cmd += ["--cf-access-client-id", CF_ID, "--cf-access-client-secret", CF_SECRET]
     if args.netstatic:

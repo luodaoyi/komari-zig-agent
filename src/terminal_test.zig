@@ -151,10 +151,10 @@ test "terminal MOTD prelude always uses POSIX sh before the login shell" {
     try std.testing.expect(std.mem.indexOf(u8, terminal.posix_motd_command, "unsetopt") == null);
 }
 
-test "terminal disabled message instructs explicit opt-in" {
+test "terminal disabled message points to the disable flag" {
     const msg = terminal.startDisabledMessage();
     try std.testing.expect(std.mem.indexOf(u8, msg, "disabled") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "--enable-web-ssh") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "--disable-web-ssh") != null);
 }
 
 test "terminal treats out-of-range resize dimensions independently" {
