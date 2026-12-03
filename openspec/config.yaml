@@ -5,8 +5,8 @@ context: |
   Supported targets: Linux (x86_64, aarch64, x86, arm, mips*, riscv64, s390x, loongarch64),
   FreeBSD (x86_64, aarch64, x86, arm), macOS (x86_64, aarch64), Windows (x86_64, aarch64, x86).
   Security invariants:
-  - Remote shell / Web SSH / remote exec MUST remain fail-closed (`disable_web_ssh = true`) by default unless explicitly opted in at runtime (`--enable-web-ssh`, `AGENT_ENABLE_WEB_SSH=true`, JSON `enable_web_ssh: true`, or legacy `--disable-web-ssh=false`).
-  - Configuration precedence is `JSON > Env > CLI > Default`; same-layer conflicts or malformed booleans fail closed.
+  - Web SSH / remote exec is enabled by default (`disable_web_ssh = false`) for backward compatibility with existing installations. It can be explicitly disabled with `--disable-web-ssh`, `AGENT_DISABLE_WEB_SSH=true`, JSON `disable_web_ssh: true`, or `--enable-web-ssh=false`. The `--enable-web-ssh`, `AGENT_ENABLE_WEB_SSH`, and `enable_web_ssh` options remain accepted for compatibility.
+  - Configuration precedence is `JSON > Env > CLI > Default`. Same-layer conflicts or malformed explicit booleans still fail closed (`disable_web_ssh = true`).
   Anti-duplication & modularity invariants:
   - Reuse or extract shared helpers instead of duplicating logic across files (`src/compat/*` for cross-module helpers; `src/platform/common.zig` and `src/platform/bsd_common.zig` for platform helpers; `test/json_test_helpers.zig` for test JSON assertions).
   - Newly split production files should target <= 600 lines with single responsibility and clean facade re-exports preserving public APIs.
