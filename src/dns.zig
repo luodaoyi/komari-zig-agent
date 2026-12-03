@@ -5,12 +5,12 @@ const compat = @import("compat");
 
 const fallback_servers = [_][]const u8{
     "[2606:4700:4700::1111]:53",
-    "[2606:4700:4700::1001]:53",
-    "[2001:4860:4860::8888]:53",
-    "[2001:4860:4860::8844]:53",
     "114.114.114.114:53",
+    "[2606:4700:4700::1001]:53",
     "1.1.1.1:53",
+    "[2001:4860:4860::8888]:53",
     "8.8.8.8:53",
+    "[2001:4860:4860::8844]:53",
     "8.8.4.4:53",
     "223.5.5.5:53",
     "119.29.29.29:53",
@@ -89,9 +89,14 @@ fn resolveHostInternal(
     const normalized = try normalizeDnsServer(allocator, custom_dns);
     defer allocator.free(normalized);
     const deadline = deadline_ms orelse compat.monotonicMilliTimestamp() + 10_000;
-    return resolveWithServers(allocator, trimmed, port, &.{normalized}, deadline) catch |err| switch (err) {
+    // Keep part of the default budget for fallback, even if resolving the
+    // configured server itself is slow. Explicit caller deadlines are unchanged.
+    const primary_budget_ms: ?i64 = if (deadline_ms == null) 6_000 else null;
+    const fallback_budget_ms: ?i64 = if (deadline_ms == null) 1_500 else null;
+    const fallback = if (builtin.is_test) testing.fallback_order else &fallback_servers;
+    return resolveWithServers(allocator, trimmed, port, &.{normalized}, deadline, primary_budget_ms) catch |err| switch (err) {
         error.Canceled, error.DeadlineExpired, error.InvalidDnsName, error.ShutdownRequested => return err,
-        else => resolveWithServers(allocator, trimmed, port, &fallback_servers, deadline),
+        else => resolveWithServers(allocator, trimmed, port, fallback, deadline, fallback_budget_ms),
     };
 }
 
@@ -182,10 +187,21 @@ fn checkDeadline(deadline_ms: ?i64) !void {
     }
 }
 
-fn resolveWithServers(allocator: std.mem.Allocator, host: []const u8, port: u16, servers: []const []const u8, deadline_ms: i64) ![]net.Address {
+fn resolveWithServers(
+    allocator: std.mem.Allocator,
+    host: []const u8,
+    port: u16,
+    servers: []const []const u8,
+    deadline_ms: i64,
+    server_budget_ms: ?i64,
+) ![]net.Address {
     for (servers) |server| {
         try checkDeadline(deadline_ms);
-        if (queryServer(allocator, server, host, port, deadline_ms)) |addrs| {
+        const attempt_deadline = if (server_budget_ms) |budget|
+            @min(deadline_ms, compat.monotonicMilliTimestamp() + budget)
+        else
+            deadline_ms;
+        if (queryServer(allocator, server, host, port, attempt_deadline)) |addrs| {
             if (addrs.len != 0) {
                 errdefer allocator.free(addrs);
                 sortAddresses(addrs);
@@ -194,7 +210,8 @@ fn resolveWithServers(allocator: std.mem.Allocator, host: []const u8, port: u16,
             }
             allocator.free(addrs);
         } else |err| switch (err) {
-            error.Canceled, error.DeadlineExpired, error.InvalidDnsName, error.ShutdownRequested => return err,
+            error.DeadlineExpired => try checkDeadline(deadline_ms),
+            error.Canceled, error.InvalidDnsName, error.ShutdownRequested => return err,
             else => {},
         }
     }
@@ -204,6 +221,7 @@ fn resolveWithServers(allocator: std.mem.Allocator, host: []const u8, port: u16,
 
 pub const testing = if (builtin.is_test) struct {
     pub var server_resolver: Resolver = net.resolveAll;
+    pub var fallback_order: []const []const u8 = &fallback_servers;
 } else struct {};
 
 fn resolveServerAddress(host: []const u8, port: u16, deadline_ms: i64) !net.Address {
@@ -245,7 +263,10 @@ fn queryServer(allocator: std.mem.Allocator, server: []const u8, host: []const u
     var out: std.ArrayList(net.Address) = .empty;
     defer out.deinit(allocator);
     try queryType(allocator, sock, &server_addr, host, port, 0x4b5a, 1, &out, deadline_ms);
-    try queryType(allocator, sock, &server_addr, host, port, 0x4b5b, 28, &out, deadline_ms);
+    queryType(allocator, sock, &server_addr, host, port, 0x4b5b, 28, &out, deadline_ms) catch |err| {
+        // A server's attempt can time out after already returning an A answer.
+        if (err != error.DeadlineExpired or out.items.len == 0) return err;
+    };
     return out.toOwnedSlice(allocator);
 }
 
