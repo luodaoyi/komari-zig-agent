@@ -17,6 +17,7 @@ const ServerMessage = @import("ws_message.zig").ServerMessage;
 
 var v2_ack_mutex: compat.Mutex = .{};
 var v2_ack_event_ids: AckEventQueue = .{};
+var v2_seen_mutex: compat.Mutex = .{};
 var v2_seen_event_ids: SeenEventRing = .{};
 
 const max_v2_seen_event_ids: usize = 256;
@@ -71,9 +72,13 @@ fn EventIDRing(comptime capacity: usize, comptime evict_oldest: bool) type {
             return null;
         }
 
+        pub fn contains(ring: *const Ring, id: []const u8) bool {
+            return ring.find(id) != null;
+        }
+
         pub fn insert(ring: *Ring, allocator: std.mem.Allocator, id: []const u8) !bool {
             if (id.len == 0) return true;
-            if (ring.find(id) != null) return false;
+            if (ring.contains(id)) return false;
             if (!evict_oldest and ring.len == capacity) return error.AckQueueFull;
             const item = try EventID.init(allocator, id);
             if (evict_oldest and ring.len == capacity) ring.remove(allocator, 0);
@@ -367,6 +372,17 @@ fn processV2ResponseBody(
     expected_request_id: []const u8,
     sent: [][]const u8,
 ) !void {
+    return processV2ResponseBodyWith(allocator, cfg, body, expected_request_id, sent, processV2Event);
+}
+
+fn processV2ResponseBodyWith(
+    allocator: std.mem.Allocator,
+    dispatch_context: anytype,
+    body: []const u8,
+    expected_request_id: []const u8,
+    sent: [][]const u8,
+    comptime dispatch: anytype,
+) !void {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidV2Response;
@@ -387,17 +403,30 @@ fn processV2ResponseBody(
             const event_id = if (event.get("id")) |id_value| if (id_value == .string) id_value.string else "" else "";
             const method = if (event.get("method")) |method_value| if (method_value == .string) method_value.string else "" else "";
             const params = event.get("params");
-            // Leave the rest of the batch for redelivery after pending ACKs are flushed.
-            if (event_id.len != 0 and !hasAckCapacityFor(event_id)) break;
-            if (processV2Event(allocator, null, cfg, method, params, event_id)) {
-                try addV2AckEventID(std.heap.page_allocator, &v2_ack_event_ids, event_id);
-                // Keep an ACK pending if the server redelivered its event.
-                for (sent) |*id| {
-                    if (!std.mem.eql(u8, id.*, event_id)) continue;
-                    allocator.free(id.*);
-                    id.* = "";
-                    break;
-                }
+            if (event_id.len == 0) {
+                _ = dispatch(allocator, null, dispatch_context, method, params, event_id);
+                continue;
+            }
+
+            v2_ack_mutex.lock();
+            defer v2_ack_mutex.unlock();
+            // Keep the reservation private until dispatch succeeds.
+            const reserved = v2_ack_event_ids.insert(std.heap.page_allocator, event_id) catch |err| {
+                // Leave the rest of the batch for redelivery once pending ACKs drain.
+                if (err == error.AckQueueFull) break;
+                return err;
+            };
+            if (reserved and !dispatch(allocator, null, dispatch_context, method, params, event_id)) {
+                v2_ack_event_ids.forget(std.heap.page_allocator, event_id);
+                continue;
+            }
+
+            // Keep an ACK pending if the server redelivered its event.
+            for (sent) |*id| {
+                if (!std.mem.eql(u8, id.*, event_id)) continue;
+                allocator.free(id.*);
+                id.* = "";
+                break;
             }
         }
     }
@@ -536,12 +565,6 @@ fn freeAckSnapshot(allocator: std.mem.Allocator, snapshot: []const []const u8) v
     allocator.free(snapshot);
 }
 
-fn hasAckCapacityFor(event_id: []const u8) bool {
-    v2_ack_mutex.lock();
-    defer v2_ack_mutex.unlock();
-    return v2_ack_event_ids.len < max_v2_ack_event_ids or v2_ack_event_ids.find(event_id) != null;
-}
-
 pub const clearV2AckEventIDsForTest = clearV2AckEventIDs;
 
 fn clearV2AckEventIDs(sent: []const []const u8) void {
@@ -551,29 +574,17 @@ fn clearV2AckEventIDs(sent: []const []const u8) void {
     for (sent) |id| v2_ack_event_ids.forget(std.heap.page_allocator, id);
 }
 
-pub const addV2AckEventIDForTest = addV2AckEventID;
-
-fn addV2AckEventID(
-    allocator: std.mem.Allocator,
-    ids: *AckEventQueue,
-    id: []const u8,
-) !void {
-    v2_ack_mutex.lock();
-    defer v2_ack_mutex.unlock();
-    _ = try ids.insert(allocator, id);
-}
-
 fn markV2EventSeen(id: []const u8) bool {
     if (id.len == 0) return true;
-    v2_ack_mutex.lock();
-    defer v2_ack_mutex.unlock();
+    v2_seen_mutex.lock();
+    defer v2_seen_mutex.unlock();
     return v2_seen_event_ids.insert(std.heap.page_allocator, id) catch true;
 }
 
 fn forgetV2EventSeen(id: []const u8) void {
     if (id.len == 0) return;
-    v2_ack_mutex.lock();
-    defer v2_ack_mutex.unlock();
+    v2_seen_mutex.lock();
+    defer v2_seen_mutex.unlock();
     v2_seen_event_ids.forget(std.heap.page_allocator, id);
 }
 
@@ -607,6 +618,56 @@ test "v2 seen event id cache evicts oldest entries past capacity" {
 fn resetV2ResponseTracking() void {
     v2_ack_mutex.lock();
     defer v2_ack_mutex.unlock();
+    v2_seen_mutex.lock();
+    defer v2_seen_mutex.unlock();
     v2_ack_event_ids.reset(std.heap.page_allocator);
     v2_seen_event_ids.reset(std.heap.page_allocator);
+}
+
+test "v2 redelivery skips dispatch while an evicted seen ID still has a pending ACK" {
+    const allocator = std.testing.allocator;
+    const Counter = struct {
+        first_dispatch_count: usize = 0,
+
+        fn dispatch(
+            event_allocator: std.mem.Allocator,
+            conn: ?*ws_client.Client,
+            counter: *@This(),
+            method: []const u8,
+            params: ?std.json.Value,
+            event_id: []const u8,
+        ) bool {
+            if (std.mem.eql(u8, event_id, "E0")) counter.first_dispatch_count += 1;
+            return processV2Event(event_allocator, conn, .{}, method, params, event_id);
+        }
+    };
+
+    resetV2ResponseTracking();
+    defer resetV2ResponseTracking();
+    var counter: Counter = .{};
+    const event_format =
+        "{{\"jsonrpc\":\"2.0\",\"id\":\"test\",\"result\":{{\"events\":[" ++
+        "{{\"id\":\"E{d}\",\"method\":\"agent.event\"}}]}}}}";
+    const first = std.fmt.comptimePrint(event_format, .{0});
+    try processV2ResponseBodyWith(allocator, &counter, first, "test", &.{}, Counter.dispatch);
+    try std.testing.expectEqual(1, counter.first_dispatch_count);
+    try std.testing.expect(v2_ack_event_ids.contains("E0"));
+    try std.testing.expect(v2_seen_event_ids.contains("E0"));
+
+    var buffer: [128]u8 = undefined;
+    for (1..261) |index| {
+        const body = try std.fmt.bufPrint(&buffer, event_format, .{index});
+        try processV2ResponseBodyWith(allocator, &counter, body, "test", &.{}, Counter.dispatch);
+    }
+    try std.testing.expectEqual(261, v2_ack_event_ids.len);
+    try std.testing.expect(v2_ack_event_ids.contains("E0"));
+    try std.testing.expect(!v2_seen_event_ids.contains("E0"));
+
+    const sent = try snapshotV2AckEventIDs(allocator);
+    defer freeAckSnapshot(allocator, sent);
+    try processV2ResponseBodyWith(allocator, &counter, first, "test", sent, Counter.dispatch);
+    try std.testing.expectEqual(1, counter.first_dispatch_count);
+    clearV2AckEventIDs(sent);
+    try std.testing.expectEqual(1, v2_ack_event_ids.len);
+    try std.testing.expect(v2_ack_event_ids.contains("E0"));
 }

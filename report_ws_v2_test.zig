@@ -409,10 +409,10 @@ test "v2 response stops at capacity and accepts the overflow event after ACKs dr
         \\{"id":"ack-511","method":"agent.event"}
         ,
         overflow_event,
-        \\{"id":"ack-1","method":"agent.terminal.request","params":{"request_id":"valid"}}
+        \\{"method":"agent.terminal.request","params":{"request_id":"valid"}}
         ,
     });
-    // If the batch continues past overflow, the old ACK's event attempts to allocate.
+    // The trailing event has no ID, so capacity alone cannot prevent its dispatch.
     var failing = try failAfterParsingV2Response(batch);
     try report_ws.processV2ResponseBodyForTest(failing.allocator(), .{}, batch);
     try std.testing.expect(!failing.has_induced_failure);
@@ -465,16 +465,16 @@ fn checkLongEventIDs(allocator: std.mem.Allocator) !void {
 
     var acks: report_v2.AckEventQueue = .{};
     defer acks.reset(allocator);
-    try report_v2.addV2AckEventIDForTest(allocator, &acks, long_id);
-    try report_v2.addV2AckEventIDForTest(std.testing.failing_allocator, &acks, long_id);
+    try std.testing.expect(try acks.insert(allocator, long_id));
+    try std.testing.expect(!try acks.insert(std.testing.failing_allocator, long_id));
     var buffer: [32]u8 = undefined;
     for (0..511) |index| {
         const id = try std.fmt.bufPrint(&buffer, "ack-{d}", .{index});
-        try report_v2.addV2AckEventIDForTest(std.testing.failing_allocator, &acks, id);
+        try std.testing.expect(try acks.insert(std.testing.failing_allocator, id));
     }
     try std.testing.expectError(
         error.AckQueueFull,
-        report_v2.addV2AckEventIDForTest(std.testing.failing_allocator, &acks, long_id ++ "c"),
+        acks.insert(std.testing.failing_allocator, long_id ++ "c"),
     );
     try std.testing.expectEqual(512, acks.len);
     try std.testing.expect(!try acks.insert(std.testing.failing_allocator, long_id));
