@@ -69,7 +69,7 @@ pub const RawConn = struct {
         timeout_ms: u64,
     ) !*RawConn {
         if (compat.isShutdownRequested()) return error.ShutdownRequested;
-        const addrs = try dns.resolveHost(allocator, host, port, custom_dns);
+        const addrs = try dns.resolveHostWithTimeout(allocator, host, port, custom_dns, timeout_ms);
         defer allocator.free(addrs);
         var last_err: ?anyerror = null;
         for (addrs) |addr| {
@@ -129,7 +129,7 @@ pub const RawConn = struct {
             .stream_writer = undefined,
         };
         raw.stream_reader = net.readerWithTimeout(raw.stream, &raw.socket_read_buf, &raw.timeout_ms);
-        raw.stream_writer = net.writer(raw.stream, raw.socket_write_buf[0..]);
+        raw.stream_writer = net.writerWithTimeout(raw.stream, raw.socket_write_buf[0..], &raw.timeout_ms);
         if (use_tls) try raw.startTls(tls_host, ignore_unsafe_cert);
         return raw;
     }

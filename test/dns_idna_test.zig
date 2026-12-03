@@ -1,8 +1,110 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const compat = @import("compat");
 const dns = @import("dns");
 const idna = @import("idna");
+const net = @import("net");
 
 const allocator = std.testing.allocator;
+
+fn resolveLiteral(worker_allocator: std.mem.Allocator, host: []const u8, port: u16) ![]net.Address {
+    const address = try net.parseIp(host, port);
+    return worker_allocator.dupe(net.Address, &.{address});
+}
+
+var release_timeout_resolver: std.Io.Event = .unset;
+var release_shutdown_resolver: std.Io.Event = .unset;
+
+fn resolveAfterTimeout(worker_allocator: std.mem.Allocator, host: []const u8, port: u16) ![]net.Address {
+    release_timeout_resolver.waitUncancelable(std.Options.debug_io);
+    return resolveLiteral(worker_allocator, host, port);
+}
+
+fn resolveAfterShutdown(worker_allocator: std.mem.Allocator, host: []const u8, port: u16) ![]net.Address {
+    compat.notifyShutdownFromSignal();
+    release_shutdown_resolver.waitUncancelable(std.Options.debug_io);
+    return resolveLiteral(worker_allocator, host, port);
+}
+
+test "interruptible DNS copies worker results and propagates resolver errors" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const expected = try net.parseIp("192.0.2.1", 8443);
+    const addresses = try dns.resolveAllInterruptibleWith(allocator, "192.0.2.1", 8443, 0, resolveLiteral);
+    defer allocator.free(addresses);
+    try std.testing.expectEqual(1, addresses.len);
+    try std.testing.expect(expected.eql(&addresses[0]));
+
+    try std.testing.expectError(
+        error.ParseFailed,
+        dns.resolveAllInterruptibleWith(allocator, "", 8443, 0, resolveLiteral),
+    );
+}
+
+test "interruptible DNS returns on timeout while the resolver is blocked" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    defer release_timeout_resolver.set(std.Options.debug_io);
+    try std.testing.expectError(
+        error.Timeout,
+        dns.resolveAllInterruptibleWith(allocator, "192.0.2.1", 8443, 10, resolveAfterTimeout),
+    );
+}
+
+test "interruptible DNS wakes on shutdown while the resolver is blocked" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try compat.initShutdownSignal();
+    defer compat.resetShutdownSignalForTest();
+    defer release_shutdown_resolver.set(std.Options.debug_io);
+
+    const start_ms = compat.monotonicMilliTimestamp();
+    try std.testing.expectError(
+        error.ShutdownRequested,
+        dns.resolveAllInterruptibleWith(allocator, "192.0.2.1", 8443, 5_000, resolveAfterShutdown),
+    );
+    try std.testing.expect(compat.monotonicMilliTimestamp() - start_ms < 5_000);
+    try std.testing.expectError(
+        error.ShutdownRequested,
+        dns.resolveAllInterruptibleWith(allocator, "192.0.2.1", 8443, 0, resolveLiteral),
+    );
+}
+
+test "custom DNS uses the supplied deadline with a silent UDP server" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const loopback = net.initIp4(.{ 127, 0, 0, 1 }, 0);
+    const socket = try loopback.bind(io, .{ .mode = .dgram });
+    defer socket.close(io);
+    var server_buf: [32]u8 = undefined;
+    const server = try std.fmt.bufPrint(&server_buf, "127.0.0.1:{d}", .{socket.address.getPort()});
+    try std.testing.expectError(
+        error.Timeout,
+        dns.resolveHostWithTimeout(allocator, "server.example", 8443, server, 20),
+    );
+}
+
+fn requestShutdownOnQuery(fd: std.posix.fd_t) void {
+    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    const ready = std.posix.poll(&fds, 5_000) catch @panic("UDP poll failed");
+    if (ready != 0) compat.notifyShutdownFromSignal();
+}
+
+test "custom DNS stops on shutdown without trying fallback servers" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try compat.initShutdownSignal();
+    defer compat.resetShutdownSignalForTest();
+
+    const io = std.testing.io;
+    const loopback = net.initIp4(.{ 127, 0, 0, 1 }, 0);
+    const socket = try loopback.bind(io, .{ .mode = .dgram });
+    defer socket.close(io);
+    var server_buf: [32]u8 = undefined;
+    const server = try std.fmt.bufPrint(&server_buf, "127.0.0.1:{d}", .{socket.address.getPort()});
+    const worker = try std.Thread.spawn(.{}, requestShutdownOnQuery, .{socket.handle});
+    defer worker.join();
+    try std.testing.expectError(
+        error.ShutdownRequested,
+        dns.resolveHostWithTimeout(allocator, "server.example", 8443, server, 5_000),
+    );
+}
 
 test "custom dns server normalization" {
     const cases = [_]struct { []const u8, []const u8 }{

@@ -1,7 +1,51 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const compat = @import("compat");
 const net = @import("net");
 const raw_conn = @import("protocol_raw_conn");
+
+test "shutdown wakeup interrupts writes with a full POSIX socket send buffer" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fds: [2]std.posix.fd_t = undefined;
+    const rc = std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds);
+    if (rc != 0) return std.posix.unexpectedErrno(std.posix.errno(rc));
+    defer for (fds) |fd| compat.closeFd(fd);
+
+    try compat.initShutdownSignal();
+    defer compat.resetShutdownSignalForTest();
+    net.setShutdownWakeup(compat.shutdownReadFd(), compat.isShutdownRequested);
+    defer net.setShutdownWakeup(null, null);
+
+    const stream: net.Stream = .{ .socket = .{
+        .handle = fds[0],
+        .address = net.initIp4(.{ 127, 0, 0, 1 }, 0),
+    } };
+    var timeout_ms: u64 = 0;
+    var plain = net.writerWithTimeout(stream, &.{}, &timeout_ms);
+    try plain.interface.writeAll("a");
+
+    timeout_ms = 5_000;
+    var output = net.writerWithTimeout(stream, &.{}, &timeout_ms);
+    try output.interface.writeAll("b");
+
+    const payload = [_]u8{0} ** 4096;
+    while (true) {
+        const sent = std.c.send(fds[0], &payload, payload.len, std.posix.MSG.DONTWAIT);
+        if (sent >= 0) continue;
+        const err = std.posix.errno(sent);
+        if (err == .AGAIN) break;
+        return std.posix.unexpectedErrno(err);
+    }
+
+    timeout_ms = 1;
+    try std.testing.expectError(error.WriteFailed, output.interface.writeAll("c"));
+    try std.testing.expectEqual(error.Unexpected, output.err.?);
+
+    timeout_ms = 5_000;
+    compat.notifyShutdownFromSignal();
+    try std.testing.expectError(error.WriteFailed, output.interface.writeAll("c"));
+    try std.testing.expectEqual(error.Canceled, output.err.?);
+}
 
 test "tls ca bundle storage is per connection" {
     if (std.http.Client.disable_tls) {

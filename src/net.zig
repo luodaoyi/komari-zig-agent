@@ -214,6 +214,35 @@ pub fn writer(stream: Stream, buffer: []u8) Stream.Writer {
     return stream.writer(if (builtin.os.tag == .windows) Winsock.io else std.Options.debug_io, buffer);
 }
 
+const shutdown_writer_vtable: std.Io.VTable = blk: {
+    var vtable = std.Io.failing.vtable.*;
+    vtable.netWrite = writeOrShutdown;
+    break :blk vtable;
+};
+
+/// Uses the configured send timeout while waiting on the socket and wakeup.
+pub fn writerWithTimeout(stream: Stream, buffer: []u8, timeout_ms: *u64) Stream.Writer {
+    if (builtin.os.tag == .windows or timeout_ms.* == 0) return writer(stream, buffer);
+    return stream.writer(.{ .userdata = timeout_ms, .vtable = &shutdown_writer_vtable }, buffer);
+}
+
+fn writeOrShutdown(
+    userdata: ?*anyopaque,
+    dest: net.Socket.Handle,
+    header: []const u8,
+    data: []const []const u8,
+    splat: usize,
+) Stream.Writer.Error!usize {
+    const timeout_ms: *const u64 = @ptrCast(@alignCast(userdata.?));
+    waitSocketReadyOrShutdown(dest, std.posix.POLL.OUT, timeout_ms.*) catch |err| switch (err) {
+        error.ShutdownRequested => return error.Canceled,
+        error.Timeout => return error.Unexpected, // Stream.Writer.Error has no Timeout.
+        else => |write_err| return write_err,
+    };
+    const io = std.Options.debug_io;
+    return io.vtable.netWrite(io.userdata, dest, header, data, splat);
+}
+
 pub const SockAddr = struct {
     storage: std.posix.sockaddr.storage = undefined,
     len: std.posix.socklen_t,
