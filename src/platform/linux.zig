@@ -524,38 +524,62 @@ fn dirExists(path: []const u8) bool {
     return stat.kind == .directory;
 }
 
+const GpuProbes = struct {
+    command: *const fn (std.mem.Allocator, []const []const u8) anyerror![]const u8 = commandOutput,
+    sysfs: *const fn (std.mem.Allocator) anyerror![]const u8 = gpuNameFromSysfsDrm,
+};
+
+const GpuDiscovery = struct {
+    probes: GpuProbes = .{},
+    failure: ?anyerror = null,
+
+    // A later probe can find a GPU, so report the first failure only if nothing is found.
+    fn recordError(self: *GpuDiscovery, err: anyerror) !void {
+        switch (err) {
+            error.FileNotFound, error.NoGpuDetails => {},
+            error.OutOfMemory => return err,
+            else => if (self.failure == null) {
+                self.failure = err;
+            },
+        }
+    }
+};
+
 fn gpuName(allocator: std.mem.Allocator) ![]const u8 {
-    if (gpuNameFromLspci(allocator)) |line| {
+    var discovery: GpuDiscovery = .{};
+    return gpuNameWith(allocator, &discovery);
+}
+
+fn gpuNameWith(allocator: std.mem.Allocator, discovery: *GpuDiscovery) ![]const u8 {
+    if (gpuNameFromLspci(allocator, discovery.probes)) |line| {
         if (!std.mem.eql(u8, line, "None")) return line;
         allocator.free(line);
-    } else |_| {}
-    if (gpuNameFromSysfsDrm(allocator)) |line| {
+    } else |err| try discovery.recordError(err);
+    if (discovery.probes.sysfs(allocator)) |line| {
         if (!std.mem.eql(u8, line, "None")) return line;
         allocator.free(line);
-    } else |_| {}
-    if (commandGpuNames(allocator, &.{ "nvidia-smi", "--query-gpu=name", "--format=csv,noheader" })) |line| {
-        if (line.len != 0) return line;
+    } else |err| try discovery.recordError(err);
+
+    const commands = [_][]const []const u8{
+        &.{ "nvidia-smi", "--query-gpu=name", "--format=csv,noheader" },
+        &.{ "/opt/rocm/bin/rocm-smi", "--showproductname" },
+        &.{ "rocm-smi", "--showproductname" },
+    };
+    for (commands) |argv| {
+        const output = discovery.probes.command(allocator, argv) catch |err| {
+            try discovery.recordError(err);
+            continue;
+        };
+        defer allocator.free(output);
+        const line = try gpu.allocOutputNames(allocator, .{ .output = output, .empty_name = "None" });
+        if (!std.mem.eql(u8, line, "None")) return line;
         allocator.free(line);
-    } else |_| {}
-    if (commandGpuNames(allocator, &.{ "/opt/rocm/bin/rocm-smi", "--showproductname" })) |line| {
-        if (line.len != 0) return line;
-        allocator.free(line);
-    } else |_| {}
-    if (commandGpuNames(allocator, &.{ "rocm-smi", "--showproductname" })) |line| {
-        if (line.len != 0) return line;
-        allocator.free(line);
-    } else |_| {}
+    }
     return allocator.dupe(u8, "None");
 }
 
-fn commandGpuNames(allocator: std.mem.Allocator, argv: []const []const u8) ![]const u8 {
-    const output = try commandOutput(allocator, argv);
-    defer allocator.free(output);
-    return gpu.allocOutputNames(allocator, .{ .output = output, .empty_name = "None" });
-}
-
-fn gpuNameFromLspci(allocator: std.mem.Allocator) ![]const u8 {
-    const out = commandOutput(allocator, &.{"lspci"}) catch return allocator.dupe(u8, "None");
+fn gpuNameFromLspci(allocator: std.mem.Allocator, probes: GpuProbes) ![]const u8 {
+    const out = try probes.command(allocator, &.{"lspci"});
     defer allocator.free(out);
     const priority = [_][]const u8{ "nvidia", "amd", "radeon", "intel", "arc", "snap", "qualcomm", "snapdragon" };
     var priority_names: gpu.NameList = .{};
@@ -615,7 +639,7 @@ fn isVirtualGpuName(name: []const u8) bool {
 }
 
 fn gpuNameFromSysfsDrm(allocator: std.mem.Allocator) ![]const u8 {
-    var dir = compat.openDir("/sys/class/drm", .{ .iterate = true }) catch return allocator.dupe(u8, "None");
+    var dir = try compat.openDir("/sys/class/drm", .{ .iterate = true });
     defer dir.close(std.Options.debug_io);
     var it = dir.iterate();
     var counts: gpu.NameList = .{};
@@ -747,28 +771,42 @@ fn extractModelNumberAfter(allocator: std.mem.Allocator, text: []const u8, needl
     return allocator.dupe(u8, text[start..end]);
 }
 
-fn detailedGpuJson(allocator: std.mem.Allocator) ![]const u8 {
-    if (nvidiaDetailedGpuJson(allocator)) |json| return json else |err| {
-        if (err == error.OutOfMemory) return err;
+fn detailedGpuJson(
+    allocator: std.mem.Allocator,
+    discovery: *GpuDiscovery,
+) ![]const u8 {
+    if (nvidiaDetailedGpuJson(allocator, discovery.probes)) |json| return json else |err| {
+        try discovery.recordError(err);
     }
-    if (amdDetailedGpuJson(allocator)) |json| return json else |err| {
-        if (err == error.OutOfMemory) return err;
+    if (amdDetailedGpuJson(allocator, discovery)) |json| return json else |err| {
+        try discovery.recordError(err);
     }
     return error.NoGpuDetails;
 }
 
 fn gpuReportJson(allocator: std.mem.Allocator) ![]const u8 {
+    return gpuReportJsonWith(allocator, &cached_gpu, .{});
+}
+
+pub const gpuReportJsonForTest = gpuReportJsonWith;
+
+fn gpuReportJsonWith(
+    allocator: std.mem.Allocator,
+    cache: *?CachedGpuReport,
+    probes: GpuProbes,
+) ![]const u8 {
     {
         cache_mutex.lock();
         defer cache_mutex.unlock();
-        if (cached_gpu) |sample| {
+        if (cache.*) |sample| {
             if (try sample.get(allocator, compat.monotonicMilliTimestamp())) |value| return value;
         }
     }
 
     const cache_allocator = std.heap.page_allocator;
-    const value = detailedGpuJson(cache_allocator) catch |err| switch (err) {
-        error.NoGpuDetails => modelGpuJson(cache_allocator) catch |model_err| switch (model_err) {
+    var discovery: GpuDiscovery = .{ .probes = probes };
+    const value = detailedGpuJson(cache_allocator, &discovery) catch |err| switch (err) {
+        error.NoGpuDetails => modelGpuJson(cache_allocator, &discovery) catch |model_err| switch (model_err) {
             error.NoGpuModels => "",
             else => return model_err,
         },
@@ -777,7 +815,7 @@ fn gpuReportJson(allocator: std.mem.Allocator) ![]const u8 {
     cache_mutex.lock();
     defer cache_mutex.unlock();
     const now_ms = compat.monotonicMilliTimestamp();
-    if (cached_gpu) |sample| {
+    if (cache.*) |sample| {
         errdefer cache_allocator.free(value);
         if (try sample.get(allocator, now_ms)) |hit| {
             cache_allocator.free(value);
@@ -785,39 +823,51 @@ fn gpuReportJson(allocator: std.mem.Allocator) ![]const u8 {
         }
         cache_allocator.free(sample.value);
     }
-    cached_gpu = .{ .value = value, .timestamp_ms = now_ms };
+    cache.* = .{ .value = value, .timestamp_ms = now_ms };
     if (value.len == 0) return "";
     return allocator.dupe(u8, value);
 }
 
-fn modelGpuJson(allocator: std.mem.Allocator) ![]const u8 {
+fn modelGpuJson(
+    allocator: std.mem.Allocator,
+    discovery: *GpuDiscovery,
+) ![]const u8 {
     var models: std.ArrayList(u8) = .empty;
     defer models.deinit(allocator);
     try models.append(allocator, '[');
     var count: usize = 0;
-    nvidiaGpuModels(allocator, &models, &count) catch |err| {
-        if (err == error.OutOfMemory) return err;
+    nvidiaGpuModels(allocator, &models, &count, discovery.probes) catch |err| {
+        try discovery.recordError(err);
     };
     if (count == 0) {
-        amdGpuModels(allocator, &models, &count) catch |err| {
-            if (err == error.OutOfMemory) return err;
+        amdGpuModels(allocator, &models, &count, discovery) catch |err| {
+            try discovery.recordError(err);
         };
     }
     if (count == 0) {
-        const name = try gpuName(allocator);
+        const name = try gpuNameWith(allocator, discovery);
         defer allocator.free(name);
         if (!std.mem.eql(u8, name, "None")) {
             try compat.appendPrint(allocator, &models, "{f}", .{std.json.fmt(name, .{})});
             count = 1;
         }
     }
+    if (count == 0) return discovery.failure orelse error.NoGpuModels;
     try models.append(allocator, ']');
-    if (count == 0) return error.NoGpuModels;
     return std.fmt.allocPrint(allocator, "{{\"models\":{s}}}", .{models.items});
 }
 
-fn nvidiaGpuModels(allocator: std.mem.Allocator, models: *std.ArrayList(u8), count: *usize) !void {
-    const output = try commandOutput(allocator, &.{ "nvidia-smi", "--query-gpu=name", "--format=csv,noheader" });
+fn nvidiaGpuModels(
+    allocator: std.mem.Allocator,
+    models: *std.ArrayList(u8),
+    count: *usize,
+    probes: GpuProbes,
+) !void {
+    const output = try probes.command(allocator, &.{
+        "nvidia-smi",
+        "--query-gpu=name",
+        "--format=csv,noheader",
+    });
     defer allocator.free(output);
     var lines = std.mem.splitScalar(u8, output, '\n');
     while (lines.next()) |raw| {
@@ -829,8 +879,13 @@ fn nvidiaGpuModels(allocator: std.mem.Allocator, models: *std.ArrayList(u8), cou
     }
 }
 
-fn amdGpuModels(allocator: std.mem.Allocator, models: *std.ArrayList(u8), count: *usize) !void {
-    const output = commandOutput(allocator, &.{ "/opt/rocm/bin/rocm-smi", "--showallinfo", "--json" }) catch try commandOutput(allocator, &.{ "rocm-smi", "--showallinfo", "--json" });
+fn amdGpuModels(
+    allocator: std.mem.Allocator,
+    models: *std.ArrayList(u8),
+    count: *usize,
+    discovery: *GpuDiscovery,
+) !void {
+    const output = try amdGpuOutput(allocator, discovery);
     defer allocator.free(output);
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, output, .{});
     defer parsed.deinit();
@@ -846,14 +901,35 @@ fn amdGpuModels(allocator: std.mem.Allocator, models: *std.ArrayList(u8), count:
     }
 }
 
-fn nvidiaDetailedGpuJson(allocator: std.mem.Allocator) ![]const u8 {
-    const output = try commandOutput(allocator, &.{ "nvidia-smi", "--query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits" });
+fn nvidiaDetailedGpuJson(
+    allocator: std.mem.Allocator,
+    probes: GpuProbes,
+) ![]const u8 {
+    const output = try probes.command(allocator, &.{
+        "nvidia-smi",
+        "--query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu",
+        "--format=csv,noheader,nounits",
+    });
     defer allocator.free(output);
     return gpu.allocNvidiaDetailedJson(allocator, output);
 }
 
-fn amdDetailedGpuJson(allocator: std.mem.Allocator) ![]const u8 {
-    const output = commandOutput(allocator, &.{ "/opt/rocm/bin/rocm-smi", "--showallinfo", "--json" }) catch try commandOutput(allocator, &.{ "rocm-smi", "--showallinfo", "--json" });
+fn amdGpuOutput(
+    allocator: std.mem.Allocator,
+    discovery: *GpuDiscovery,
+) ![]const u8 {
+    const argv: []const []const u8 = &.{ "/opt/rocm/bin/rocm-smi", "--showallinfo", "--json" };
+    return discovery.probes.command(allocator, argv) catch |err| {
+        try discovery.recordError(err);
+        return discovery.probes.command(allocator, &.{ "rocm-smi", "--showallinfo", "--json" });
+    };
+}
+
+fn amdDetailedGpuJson(
+    allocator: std.mem.Allocator,
+    discovery: *GpuDiscovery,
+) ![]const u8 {
+    const output = try amdGpuOutput(allocator, discovery);
     defer allocator.free(output);
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, output, .{});
     defer parsed.deinit();

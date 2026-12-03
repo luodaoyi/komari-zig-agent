@@ -195,6 +195,16 @@ fn addTest(
     if (target.result.os.tag == .windows) {
         tests.root_module.linkSystemLibrary("advapi32", .{});
         tests.root_module.linkSystemLibrary("iphlpapi", .{});
+        const platform_windows = b.createModule(.{
+            .root_source_file = b.path("src/platform/windows.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        addCompatImports(platform_windows, compat_module, net_module);
+        platform_windows.addImport("debug", debug_module);
+        platform_windows.addImport("report_netstatic", report_netstatic);
+        tests.root_module.addImport("platform_windows", platform_windows);
+
         const platform_provider = b.createModule(.{
             .root_source_file = b.path("src/platform/provider.zig"),
             .target = target,
@@ -204,6 +214,19 @@ fn addTest(
         platform_provider.addImport("debug", debug_module);
         platform_provider.addImport("report_netstatic", report_netstatic);
         tests.root_module.addImport("platform_provider", platform_provider);
+
+        // Route shared files to a single module when testing both entry points.
+        platform_provider.addImport("windows.zig", platform_windows);
+        for ([_][]const u8{ "common.zig", "gpu.zig" }) |file| {
+            const shared = b.createModule(.{
+                .root_source_file = b.path(b.fmt("src/platform/{s}", .{file})),
+                .target = target,
+                .optimize = optimize,
+            });
+            shared.addImport("compat", compat_module);
+            platform_windows.addImport(file, shared);
+            platform_provider.addImport(file, shared);
+        }
     }
     tests.root_module.addImport("version", version_module);
     tests.root_module.addImport("thread_stacks", b.createModule(.{

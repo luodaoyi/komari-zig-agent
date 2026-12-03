@@ -234,13 +234,81 @@ fn writeOrShutdown(
     splat: usize,
 ) Stream.Writer.Error!usize {
     const timeout_ms: *const u64 = @ptrCast(@alignCast(userdata.?));
-    waitSocketReadyOrShutdown(dest, std.posix.POLL.OUT, timeout_ms.*) catch |err| switch (err) {
-        error.ShutdownRequested => return error.Canceled,
-        error.Timeout => return error.Unexpected, // Stream.Writer.Error has no Timeout.
-        else => |write_err| return write_err,
+    const slice = if (header.len != 0) header else blk: {
+        const count = data.len -| @as(usize, @intFromBool(splat == 0));
+        for (data[0..count]) |bytes| {
+            if (bytes.len != 0) break :blk bytes;
+        }
+        return 0;
     };
-    const io = std.Options.debug_io;
-    return io.vtable.netWrite(io.userdata, dest, header, data, splat);
+    checkShutdown() catch return error.Canceled;
+    const start = std.Io.Timestamp.now(std.Options.debug_io, .awake);
+    const saved_flags = try socketFcntl(dest, std.posix.F.GETFL, 0);
+    const nonblock: u32 = @bitCast(std.posix.O{ .NONBLOCK = true });
+    const changed_flags = saved_flags & nonblock == 0;
+    if (changed_flags) _ = try socketFcntl(dest, std.posix.F.SETFL, saved_flags | nonblock);
+    defer if (changed_flags) {
+        _ = socketFcntl(dest, std.posix.F.SETFL, saved_flags) catch |err| {
+            std.log.warn("Restoring socket flags failed ({t})", .{err});
+        };
+    };
+
+    while (true) {
+        checkShutdown() catch return error.Canceled;
+        // Preserve SIGPIPE suppression when the peer has closed the connection.
+        const flags = std.posix.MSG.NOSIGNAL;
+        const send_errno, const sent = if (builtin.os.tag == .linux and !builtin.link_libc) blk: {
+            const rc = std.os.linux.sendto(dest, slice.ptr, slice.len, flags, null, 0);
+            break :blk .{ std.os.linux.errno(rc), @as(isize, @bitCast(rc)) };
+        } else blk: {
+            const rc = std.c.send(dest, slice.ptr, slice.len, flags);
+            break :blk .{ std.posix.errno(rc), rc };
+        };
+        switch (send_errno) {
+            .SUCCESS => return if (sent > 0) @intCast(sent) else error.Unexpected,
+            .AGAIN, .INTR => {},
+            .ALREADY => return error.FastOpenAlreadyInProgress,
+            .CONNRESET => return error.ConnectionResetByPeer,
+            .NOBUFS, .NOMEM => return error.SystemResources,
+            .PIPE, .NOTCONN => return error.SocketUnconnected,
+            .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+            .HOSTUNREACH => return error.HostUnreachable,
+            .NETUNREACH => return error.NetworkUnreachable,
+            .NETDOWN => return error.NetworkDown,
+            else => return std.posix.unexpectedErrno(send_errno),
+        }
+        const remaining_ms = remainingSocketTimeoutMs(start, timeout_ms.*);
+        if (remaining_ms == 0) return error.Unexpected; // Stream.Writer.Error has no Timeout.
+        if (send_errno == .INTR) continue;
+        waitSocketReadyOrShutdown(dest, std.posix.POLL.OUT, remaining_ms) catch |err| switch (err) {
+            error.ShutdownRequested => return error.Canceled,
+            error.Timeout => return error.Unexpected,
+            else => |write_err| return write_err,
+        };
+    }
+}
+
+fn socketFcntl(fd: std.posix.fd_t, cmd: c_int, flags: u32) std.posix.UnexpectedError!u32 {
+    while (true) {
+        const errno, const result = if (builtin.os.tag == .linux and !builtin.link_libc) blk: {
+            const rc = std.os.linux.fcntl(fd, cmd, flags);
+            break :blk .{ std.os.linux.errno(rc), @as(u32, @truncate(rc)) };
+        } else blk: {
+            const rc = std.c.fcntl(fd, cmd, @as(c_int, @bitCast(flags)));
+            break :blk .{ std.posix.errno(rc), @as(u32, @bitCast(rc)) };
+        };
+        switch (errno) {
+            .SUCCESS => return result,
+            .INTR => continue,
+            else => return std.posix.unexpectedErrno(errno),
+        }
+    }
+}
+
+fn remainingSocketTimeoutMs(start: std.Io.Timestamp, timeout_ms: u64) u64 {
+    const now = std.Io.Timestamp.now(std.Options.debug_io, .awake);
+    const elapsed_ms: u64 = @intCast(@max(0, start.durationTo(now).toMilliseconds()));
+    return timeout_ms -| elapsed_ms;
 }
 
 pub const SockAddr = struct {
@@ -419,9 +487,24 @@ pub fn waitSocketReadyOrShutdown(fd: std.posix.fd_t, events: i16, timeout_ms: u6
         .{ .fd = fd, .events = events, .revents = 0 },
         .{ .fd = shutdown_read_fd orelse -1, .events = std.posix.POLL.IN, .revents = 0 },
     };
-    const ready = try std.posix.poll(&fds, pollTimeoutMs(timeout_ms));
-    if (ready == 0) return error.Timeout;
-    if (fds[1].revents & std.posix.POLL.IN != 0) return error.ShutdownRequested;
+    const start = std.Io.Timestamp.now(std.Options.debug_io, .awake);
+    var remaining_ms = timeout_ms;
+    while (true) {
+        try checkShutdown();
+        const ready = std.posix.system.poll(&fds, fds.len, pollTimeoutMs(remaining_ms));
+        switch (std.posix.errno(ready)) {
+            .SUCCESS => {
+                if (fds[1].revents & std.posix.POLL.IN != 0) return error.ShutdownRequested;
+                try checkShutdown();
+                if (ready != 0) return;
+            },
+            .INTR => {},
+            .NOMEM => return error.SystemResources,
+            else => |err| return std.posix.unexpectedErrno(err),
+        }
+        remaining_ms = remainingSocketTimeoutMs(start, timeout_ms);
+        if (remaining_ms == 0) return error.Timeout;
+    }
 }
 
 fn waitForConnectPosix(fd: std.posix.fd_t, timeout_ms: u64) !void {

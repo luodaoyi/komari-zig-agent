@@ -285,3 +285,43 @@ test "GPU cache allocation failure preserves the cached report" {
     std.testing.failing_allocator.free(empty);
     try std.testing.expectEqualStrings("", empty);
 }
+
+test "GPU report caches clean absence and retries failed NVIDIA queries" {
+    const allocator = std.testing.allocator;
+    var cache: ?linux.CachedGpuReportForTest = null;
+
+    inline for (.{ "--format=csv,noheader,nounits", "--format=csv,noheader" }) |failed_format| {
+        const probe = struct {
+            fn command(gpa: std.mem.Allocator, argv: []const []const u8) anyerror![]const u8 {
+                if (!std.mem.eql(u8, argv[0], "nvidia-smi")) return error.FileNotFound;
+                if (std.mem.eql(u8, argv[2], failed_format)) return error.CommandFailed;
+                return gpa.dupe(u8, "");
+            }
+        };
+        try std.testing.expectError(error.CommandFailed, linux.gpuReportJsonForTest(
+            allocator,
+            &cache,
+            .{ .command = probe.command, .sysfs = noGpuInSysfs },
+        ));
+        try std.testing.expect(cache == null);
+    }
+
+    const value = try linux.gpuReportJsonForTest(
+        allocator,
+        &cache,
+        .{ .command = noGpuCommand, .sysfs = noGpuInSysfs },
+    );
+    defer allocator.free(value);
+    try std.testing.expectEqualStrings("", value);
+    const entry = cache orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("", entry.value);
+}
+
+fn noGpuCommand(allocator: std.mem.Allocator, argv: []const []const u8) anyerror![]const u8 {
+    if (std.mem.eql(u8, argv[0], "nvidia-smi")) return allocator.dupe(u8, "");
+    return error.FileNotFound;
+}
+
+fn noGpuInSysfs(_: std.mem.Allocator) anyerror![]const u8 {
+    return error.FileNotFound;
+}

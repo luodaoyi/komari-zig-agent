@@ -55,14 +55,18 @@ pub fn allocPingResultJson(allocator: std.mem.Allocator, task_id: u64, ping_type
 }
 
 pub fn measure(allocator: std.mem.Allocator, ping_type: []const u8, target: []const u8, custom_dns: []const u8) i64 {
-    return measureWithIcmpMode(allocator, ping_type, target, custom_dns, .auto);
+    return measureWithIcmpMode(allocator, ping_type, target, custom_dns, .auto) catch -1;
 }
 
 pub fn measureDiagnostic(allocator: std.mem.Allocator, ping_type: []const u8, target: []const u8, custom_dns: []const u8, icmp_mode: []const u8) i64 {
-    return measureWithIcmpMode(allocator, ping_type, target, custom_dns, parseIcmpMode(icmp_mode) orelse .auto);
+    const mode = parseIcmpMode(icmp_mode) orelse .auto;
+    return measureWithIcmpMode(allocator, ping_type, target, custom_dns, mode) catch -1;
 }
 
-fn measureWithIcmpMode(allocator: std.mem.Allocator, ping_type: []const u8, target: []const u8, custom_dns: []const u8, icmp_mode: IcmpMode) i64 {
+pub const measureWithIcmpModeForTest = measureWithIcmpMode;
+
+fn measureWithIcmpMode(allocator: std.mem.Allocator, ping_type: []const u8, target: []const u8, custom_dns: []const u8, icmp_mode: IcmpMode) error{ShutdownRequested}!i64 {
+    if (compat.isShutdownRequested()) return error.ShutdownRequested;
     const kind = normalizePingType(ping_type) orelse return -1;
     const http_target = if (kind == .http)
         parseHttpPingTarget(allocator, target) catch return -1
@@ -78,18 +82,25 @@ fn measureWithIcmpMode(allocator: std.mem.Allocator, ping_type: []const u8, targ
         .http => .{ http_target.?.host, http_target.?.port },
         .icmp => .{ parseHostOnly(target), @as(u16, 0) },
     };
-    const addrs = dns.resolveHost(allocator, host, port, custom_dns) catch return -1;
+    const addrs = dns.resolveHost(allocator, host, port, custom_dns) catch |err| {
+        if (@as(anyerror, err) == error.ShutdownRequested) return error.ShutdownRequested;
+        return -1;
+    };
     defer allocator.free(addrs);
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     var samples = [_]i64{ -1, -1, -1 };
     for (&samples) |*sample| {
+        if (compat.isShutdownRequested()) return error.ShutdownRequested;
         sample.* = (switch (kind) {
             .tcp => tcpPing(addrs),
             .http => httpPing(arena.allocator(), addrs, http_target.?),
             .icmp => icmpPing(addrs, icmp_mode),
-        }) catch -1;
+        }) catch |err| switch (err) {
+            error.ShutdownRequested => return error.ShutdownRequested,
+            else => -1,
+        };
         // Reset still clears the arena when retaining capacity fails.
         _ = arena.reset(.{ .retain_with_limit = 16 * 1024 });
     }
@@ -199,10 +210,15 @@ pub fn icmpProbeIdentityForTest(nonce: u64) IcmpProbeIdentity {
 
 fn icmpPing(addrs: []const net.Address, icmp_mode: IcmpMode) !i64 {
     for (addrs) |addr| {
-        if (builtin.os.tag == .windows) {
-            return icmpPingWindows(addr) catch continue;
-        }
-        return icmpPingAddress(addr, icmp_mode) catch continue;
+        if (compat.isShutdownRequested()) return error.ShutdownRequested;
+        const latency: anyerror!i64 = if (builtin.os.tag == .windows)
+            icmpPingWindows(addr)
+        else
+            icmpPingAddress(addr, icmp_mode);
+        return latency catch |err| switch (err) {
+            error.ShutdownRequested => return error.ShutdownRequested,
+            else => continue,
+        };
     }
     return -1;
 }
@@ -377,11 +393,9 @@ fn icmpPingAddress(addr: net.Address, icmp_mode: IcmpMode) !i64 {
     const start = compat.monotonicMilliTimestamp();
     const sa = net.sockAddr(addr);
     _ = try compat.sendTo(sock, &packet, sa.ptr(), sa.len);
-    var fds = [_]std.posix.pollfd{.{ .fd = sock, .events = std.posix.POLL.IN, .revents = 0 }};
     while (compat.monotonicMilliTimestamp() - start < 3000) {
         const left: i32 = @intCast(@max(1, 3000 - (compat.monotonicMilliTimestamp() - start)));
-        const ready = try std.posix.poll(&fds, left);
-        if (ready == 0) return error.Timeout;
+        try waitForIcmpReply(sock, left);
         var buf: [1500]u8 = undefined;
         const n = try compat.recvFrom(sock, &buf);
         if (isEchoReply(buf[0..n], probe.ident, probe.seq, payload, privileged))
@@ -429,17 +443,29 @@ fn icmp6PingAddress(addr: net.Address, icmp_mode: IcmpMode) !i64 {
     const start = compat.monotonicMilliTimestamp();
     const sa = net.sockAddr(addr);
     _ = try compat.sendTo(sock, &packet, sa.ptr(), sa.len);
-    var fds = [_]std.posix.pollfd{.{ .fd = sock, .events = std.posix.POLL.IN, .revents = 0 }};
     while (compat.monotonicMilliTimestamp() - start < 3000) {
         const left: i32 = @intCast(@max(1, 3000 - (compat.monotonicMilliTimestamp() - start)));
-        const ready = try std.posix.poll(&fds, left);
-        if (ready == 0) return error.Timeout;
+        try waitForIcmpReply(sock, left);
         var buf: [1500]u8 = undefined;
         const n = try compat.recvFrom(sock, &buf);
         if (isEchoReply6(buf[0..n], probe.ident, probe.seq, payload, privileged))
             return compat.monotonicMilliTimestamp() - start;
     }
     return error.Timeout;
+}
+
+pub const waitForIcmpReplyForTest = waitForIcmpReply;
+
+fn waitForIcmpReply(sock: std.posix.fd_t, timeout_ms: i32) !void {
+    var fds = [_]std.posix.pollfd{
+        .{ .fd = sock, .events = std.posix.POLL.IN, .revents = 0 },
+        .{ .fd = compat.shutdownReadFd() orelse -1, .events = std.posix.POLL.IN, .revents = 0 },
+    };
+    const fd_count: usize = if (fds[1].fd == -1) 1 else 2;
+    const ready = try std.posix.poll(fds[0..fd_count], timeout_ms);
+    if ((fds[1].revents & std.posix.POLL.IN) != 0 or compat.isShutdownRequested())
+        return error.ShutdownRequested;
+    if (ready == 0) return error.Timeout;
 }
 
 fn openIcmp6Socket(icmp_mode: IcmpMode) !IcmpSocket {

@@ -101,6 +101,30 @@ test "icmp echo reply parser rejects mismatched payload even when seq matches" {
     try std.testing.expect(!ping.isIcmpEchoReplyForTest(&packet, 0x1234, 1, wrong, false));
 }
 
+test "shutdown interrupts ICMP polling and stops new samples" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try compat.initShutdownSignal();
+    defer compat.resetShutdownSignalForTest();
+
+    // Use an idle pipe to exercise the same poll as an ICMP socket without raw socket access.
+    const idle = try compat.Wakeup.init();
+    defer idle.deinit();
+    const signal = try std.Thread.spawn(.{}, signalIcmpShutdownAfterDelay, .{});
+    defer signal.join();
+    const start = compat.monotonicMilliTimestamp();
+    try std.testing.expectError(error.ShutdownRequested, ping.waitForIcmpReplyForTest(idle.read_fd, 3_000));
+    try std.testing.expectError(
+        error.ShutdownRequested,
+        ping.measureWithIcmpModeForTest(std.testing.allocator, "icmp", "127.0.0.1", "", .auto),
+    );
+    try std.testing.expect(compat.monotonicMilliTimestamp() - start < 2_000);
+}
+
+fn signalIcmpShutdownAfterDelay() void {
+    compat.sleep(20 * std.time.ns_per_ms);
+    compat.notifyShutdownFromSignal();
+}
+
 test "best latency selector keeps the lowest successful sample and ignores failures" {
     try std.testing.expectEqual(@as(i64, 42), ping.bestLatencyFromSamplesForTest(&.{ -1, 130, 42, 1001 }));
     try std.testing.expectEqual(@as(i64, 1001), ping.bestLatencyFromSamplesForTest(&.{ 1500, 1001, 2000 }));

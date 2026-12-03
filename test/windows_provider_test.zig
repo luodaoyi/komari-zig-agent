@@ -165,12 +165,31 @@ const GrowingTableReader = struct {
     }
 };
 
-// For direct collector tests, bind platform_provider to src/platform/windows.zig.
-// The normal build binds it to the OS dispatch module and exercises the public API above.
 fn windowsTesting() ?type {
     if (builtin.os.tag != .windows) return null;
-    const provider = @import("platform_provider");
-    return if (@hasDecl(provider, "windows_testing")) provider.windows_testing else null;
+    return @import("platform_windows").windows_testing;
+}
+
+test "windows collector builds NVIDIA SMI paths from absolute local directories" {
+    const win = (comptime windowsTesting()) orelse return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+
+    const system_path = (try win.nvidiaSmiPath(allocator, .SystemRoot, "D:\\Windows\\")) orelse
+        return error.TestUnexpectedResult;
+    defer allocator.free(system_path);
+    try std.testing.expectEqualStrings("D:\\Windows\\System32\\nvidia-smi.exe", system_path);
+
+    const program_path = (try win.nvidiaSmiPath(allocator, .ProgramFiles, "C:\\Program Files")) orelse
+        return error.TestUnexpectedResult;
+    defer allocator.free(program_path);
+    try std.testing.expectEqualStrings(
+        "C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe",
+        program_path,
+    );
+
+    for ([_][]const u8{ "", "Windows", "C:Windows", "\\Windows", "\\\\server\\share" }) |path| {
+        try std.testing.expectEqual(null, try win.nvidiaSmiPath(allocator, .SystemRoot, path));
+    }
 }
 
 test "windows collector memory derives RAM and swap from the same status" {

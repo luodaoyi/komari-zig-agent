@@ -14,7 +14,9 @@ var sample_mutex: compat.Mutex = .{};
 var previous_network: ?common.NetworkSample = null;
 var previous_cpu: ?[4]u32 = null;
 var disk_cache: bsd_common.DiskCache = .{};
-var connection_cache: bsd_common.TimedCache(common.ConnectionInfo, 5_000) = .{};
+const connection_cache_ttl_ms = 5_000;
+pub const ConnectionCache = bsd_common.TimedCache(common.ConnectionInfo, connection_cache_ttl_ms);
+var connection_cache: ConnectionCache = .{};
 var process_cache: bsd_common.TimedCache(u64, 5_000) = .{};
 
 const host_cpu_load_info = 3;
@@ -342,33 +344,44 @@ fn fillLocalIp(allocator: std.mem.Allocator, info: *common.BasicInfo) !void {
 }
 
 fn connectionsInfo(allocator: std.mem.Allocator) !common.ConnectionInfo {
-    return connection_cache.get(allocator, collectConnections);
-}
-
-fn collectConnections(allocator: std.mem.Allocator) !common.ConnectionInfo {
-    return collectConnectionsWith(allocator, countTcpPcbs, countUdpPcbs);
+    return collectConnectionsWith(&connection_cache, allocator, countTcpPcbs, countUdpPcbs);
 }
 
 /// Runs the connection collector with injected counters instead of sysctl queries.
 pub const collectConnectionsForTest = collectConnectionsWith;
 
 fn collectConnectionsWith(
+    cache: *ConnectionCache,
     allocator: std.mem.Allocator,
     tcp_counter: *const fn (std.mem.Allocator) anyerror!u64,
     udp_counter: *const fn (std.mem.Allocator) anyerror!u64,
 ) !common.ConnectionInfo {
+    cache.mutex.lock();
+    defer cache.mutex.unlock();
+
+    if (cache.entry) |entry| {
+        const now_ms = compat.monotonicMilliTimestamp();
+        if (bsd_common.cacheFresh(now_ms, entry.collected_ms, connection_cache_ttl_ms)) {
+            return entry.value;
+        }
+    }
+
     var tcp_error: ?anyerror = null;
-    const tcp = tcp_counter(allocator) catch |err| blk: {
+    const tcp: ?u64 = tcp_counter(allocator) catch |err| blk: {
         if (err == error.OutOfMemory) return err;
         tcp_error = err;
-        break :blk 0;
+        break :blk null;
     };
-    const udp = udp_counter(allocator) catch |err| blk: {
+    const udp: ?u64 = udp_counter(allocator) catch |err| blk: {
         if (err == error.OutOfMemory) return err;
         if (tcp_error) |first_error| return first_error;
-        break :blk 0;
+        break :blk null;
     };
-    return .{ .tcp = tcp, .udp = udp };
+    const value: common.ConnectionInfo = .{ .tcp = tcp orelse 0, .udp = udp orelse 0 };
+    if (tcp != null and udp != null) {
+        cache.entry = .{ .value = value, .collected_ms = compat.monotonicMilliTimestamp() };
+    }
+    return value;
 }
 
 fn countTcpPcbs(allocator: std.mem.Allocator) anyerror!u64 {

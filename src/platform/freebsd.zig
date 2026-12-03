@@ -15,7 +15,9 @@ var sample_mutex: compat.Mutex = .{};
 var previous_network: ?common.NetworkSample = null;
 var previous_cpu: ?common.CpuTimes = null;
 var disk_cache: bsd_common.DiskCache = .{};
-var connection_cache: bsd_common.TimedCache(common.ConnectionInfo, 5_000) = .{};
+const connection_cache_ttl_ms = 5_000;
+pub const ConnectionCache = bsd_common.TimedCache(common.ConnectionInfo, connection_cache_ttl_ms);
+var connection_cache: ConnectionCache = .{};
 var process_cache: bsd_common.TimedCache(u64, 5_000) = .{};
 
 /// FreeBSD collectors for system info, disks, and interfaces.
@@ -284,30 +286,41 @@ fn localIpFromIfconfig(allocator: std.mem.Allocator, include_nics: []const u8, e
 }
 
 fn connectionsInfo(allocator: std.mem.Allocator) !common.ConnectionInfo {
-    return connection_cache.get(allocator, collectConnections);
-}
-
-fn collectConnections(allocator: std.mem.Allocator) !common.ConnectionInfo {
-    return collectConnectionsWith(allocator, countSocketRows);
+    return collectConnectionsWith(&connection_cache, allocator, countSocketRows);
 }
 
 /// Counts TCP and UDP independently, preserving the count when only one succeeds.
 pub fn collectConnectionsWith(
+    cache: *ConnectionCache,
     allocator: std.mem.Allocator,
     count_fn: *const fn (std.mem.Allocator, []const u8) anyerror!u64,
 ) !common.ConnectionInfo {
+    cache.mutex.lock();
+    defer cache.mutex.unlock();
+
+    if (cache.entry) |entry| {
+        const now_ms = compat.monotonicMilliTimestamp();
+        if (bsd_common.cacheFresh(now_ms, entry.collected_ms, connection_cache_ttl_ms)) {
+            return entry.value;
+        }
+    }
+
     var tcp_error: ?anyerror = null;
-    const tcp = count_fn(allocator, "tcp") catch |err| blk: {
+    const tcp: ?u64 = count_fn(allocator, "tcp") catch |err| blk: {
         debug.log("FreeBSD TCP connection count failed: {s}", .{@errorName(err)});
         tcp_error = err;
-        break :blk 0;
+        break :blk null;
     };
-    const udp = count_fn(allocator, "udp") catch |err| blk: {
+    const udp: ?u64 = count_fn(allocator, "udp") catch |err| blk: {
         debug.log("FreeBSD UDP connection count failed: {s}", .{@errorName(err)});
         if (tcp_error) |first_error| return first_error;
-        break :blk 0;
+        break :blk null;
     };
-    return .{ .tcp = tcp, .udp = udp };
+    const value: common.ConnectionInfo = .{ .tcp = tcp orelse 0, .udp = udp orelse 0 };
+    if (tcp != null and udp != null) {
+        cache.entry = .{ .value = value, .collected_ms = compat.monotonicMilliTimestamp() };
+    }
+    return value;
 }
 
 fn countSocketRows(allocator: std.mem.Allocator, protocol: []const u8) !u64 {
