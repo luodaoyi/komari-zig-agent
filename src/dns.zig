@@ -121,8 +121,7 @@ const ResolveState = struct {
             state.result = result;
             state.mutex.unlock(io);
         }
-        // Closing the sole write end makes poll report completion even without a write.
-        compat.closeFd(state.done.write_fd);
+        state.done.signal();
     }
 
     fn release(state: *ResolveState) void {
@@ -130,7 +129,7 @@ const ResolveState = struct {
         if (state.result) |result| {
             if (result) |addresses| allocator.free(addresses) else |_| {}
         }
-        compat.closeFd(state.done.read_fd);
+        state.done.deinit();
         allocator.free(state.host);
         allocator.destroy(state);
     }
@@ -174,10 +173,15 @@ pub fn resolveAllInterruptibleWith(
         while (true) {
             const remaining_ms = @max(0, deadline_ms - compat.monotonicMilliTimestamp());
             const wait_ms: i32 = if (timeout_ms == 0) -1 else @intCast(@min(remaining_ms, std.math.maxInt(i32)));
+            fds[0].revents = 0;
+            fds[1].revents = 0;
             const ready = try std.posix.poll(&fds, wait_ms);
-            if (fds[1].revents != 0 or compat.isShutdownRequested()) return error.ShutdownRequested;
-            if (ready != 0) break;
-            if (compat.monotonicMilliTimestamp() >= deadline_ms) return error.Timeout;
+            if ((fds[1].revents & std.posix.POLL.IN) != 0 or compat.isShutdownRequested())
+                return error.ShutdownRequested;
+            if (ready != 0 and (fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP)) != 0)
+                break;
+            if (timeout_ms != 0 and compat.monotonicMilliTimestamp() >= deadline_ms)
+                return error.Timeout;
         }
     }
     worker.join();
@@ -268,10 +272,12 @@ fn queryType(
         @intCast(@max(0, @min(3000, deadline -| compat.monotonicMilliTimestamp())))
     else
         3000;
-    const ready = try std.posix.poll(&fds, wait);
-    if (fds[1].revents != 0 or compat.isShutdownRequested()) return error.ShutdownRequested;
+    const fd_count: usize = if (fds[1].fd == -1) 1 else 2;
+    _ = try std.posix.poll(fds[0..fd_count], wait);
+    if ((fds[1].revents & std.posix.POLL.IN) != 0 or compat.isShutdownRequested())
+        return error.ShutdownRequested;
     try checkDeadline(deadline_ms);
-    if (ready == 0) return;
+    if ((fds[0].revents & std.posix.POLL.IN) == 0) return;
     var buf: [1500]u8 = undefined;
     const n = try compat.recvFrom(sock, &buf);
     parseResponse(allocator, buf[0..n], id, port, out) catch {};

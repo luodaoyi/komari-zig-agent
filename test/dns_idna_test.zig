@@ -42,6 +42,7 @@ test "interruptible DNS copies worker results and propagates resolver errors" {
 
 test "interruptible DNS returns on timeout while the resolver is blocked" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
+    release_timeout_resolver.reset();
     defer release_timeout_resolver.set(std.Options.debug_io);
     try std.testing.expectError(
         error.Timeout,
@@ -53,6 +54,7 @@ test "interruptible DNS wakes on shutdown while the resolver is blocked" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     try compat.initShutdownSignal();
     defer compat.resetShutdownSignalForTest();
+    release_shutdown_resolver.reset();
     defer release_shutdown_resolver.set(std.Options.debug_io);
 
     const start_ms = compat.monotonicMilliTimestamp();
@@ -81,10 +83,13 @@ test "custom DNS uses the supplied deadline with a silent UDP server" {
     );
 }
 
-fn requestShutdownOnQuery(fd: std.posix.fd_t) void {
-    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-    const ready = std.posix.poll(&fds, 5_000) catch @panic("UDP poll failed");
-    if (ready != 0) compat.notifyShutdownFromSignal();
+fn requestShutdownOnQuery(fd: std.posix.fd_t, shutdown_fd: std.posix.fd_t) void {
+    var fds = [_]std.posix.pollfd{
+        .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
+        .{ .fd = shutdown_fd, .events = std.posix.POLL.IN, .revents = 0 },
+    };
+    _ = std.posix.poll(&fds, 5_000) catch @panic("UDP poll failed");
+    if ((fds[0].revents & std.posix.POLL.IN) != 0) compat.notifyShutdownFromSignal();
 }
 
 test "custom DNS stops on shutdown without trying fallback servers" {
@@ -98,8 +103,12 @@ test "custom DNS stops on shutdown without trying fallback servers" {
     defer socket.close(io);
     var server_buf: [32]u8 = undefined;
     const server = try std.fmt.bufPrint(&server_buf, "127.0.0.1:{d}", .{socket.address.getPort()});
-    const worker = try std.Thread.spawn(.{}, requestShutdownOnQuery, .{socket.handle});
-    defer worker.join();
+    const shutdown_fd = compat.shutdownReadFd() orelse return error.MissingShutdownFd;
+    const worker = try std.Thread.spawn(.{}, requestShutdownOnQuery, .{ socket.handle, shutdown_fd });
+    defer {
+        compat.notifyShutdownFromSignal();
+        worker.join();
+    }
     try std.testing.expectError(
         error.ShutdownRequested,
         dns.resolveHostWithTimeout(allocator, "server.example", 8443, server, 5_000),

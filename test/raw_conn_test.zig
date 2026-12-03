@@ -33,9 +33,21 @@ test "shutdown wakeup interrupts writes with a full POSIX socket send buffer" {
         const sent = std.c.send(fds[0], &payload, payload.len, std.posix.MSG.DONTWAIT);
         if (sent >= 0) continue;
         const err = std.posix.errno(sent);
+        if (err == .AGAIN or err == .MSGSIZE or err == .NOBUFS) break;
+        return std.posix.unexpectedErrno(err);
+    }
+    // A failed 4096-byte send can leave space for a smaller write.
+    while (true) {
+        const sent = std.c.send(fds[0], &payload, 1, std.posix.MSG.DONTWAIT);
+        if (sent >= 0) continue;
+        const err = std.posix.errno(sent);
         if (err == .AGAIN) break;
         return std.posix.unexpectedErrno(err);
     }
+    var write_poll = [_]std.posix.pollfd{
+        .{ .fd = fds[0], .events = std.posix.POLL.OUT, .revents = 0 },
+    };
+    try std.testing.expectEqual(0, try std.posix.poll(&write_poll, 0));
 
     timeout_ms = 1;
     try std.testing.expectError(error.WriteFailed, output.interface.writeAll("c"));
