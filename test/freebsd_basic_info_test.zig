@@ -159,3 +159,45 @@ test "FreeBSD snapshot samples memory, uptime, processes and CPU" {
     try std.testing.expect(second.process > 0);
     try std.testing.expect(second.cpu.usage >= 0.001 and second.cpu.usage <= 100);
 }
+
+test "FreeBSD connection counts preserve both successful counts" {
+    const counter = socketCounter(12, 5);
+    const info = try freebsd.collectConnectionsWith(std.testing.allocator, counter);
+    try std.testing.expectEqual(@as(u64, 12), info.tcp);
+    try std.testing.expectEqual(@as(u64, 5), info.udp);
+}
+
+test "FreeBSD connection counts preserve UDP when TCP fails" {
+    const counter = socketCounter(error.TcpCountFailed, 5);
+    const info = try freebsd.collectConnectionsWith(std.testing.allocator, counter);
+    try std.testing.expectEqual(@as(u64, 0), info.tcp);
+    try std.testing.expectEqual(@as(u64, 5), info.udp);
+}
+
+test "FreeBSD connection counts preserve TCP when UDP fails" {
+    const counter = socketCounter(12, error.UdpCountFailed);
+    const info = try freebsd.collectConnectionsWith(std.testing.allocator, counter);
+    try std.testing.expectEqual(@as(u64, 12), info.tcp);
+    try std.testing.expectEqual(@as(u64, 0), info.udp);
+}
+
+test "FreeBSD connection counts return an error when both protocols fail" {
+    const counter = socketCounter(error.TcpCountFailed, error.UdpCountFailed);
+    try std.testing.expectError(
+        error.TcpCountFailed,
+        freebsd.collectConnectionsWith(std.testing.allocator, counter),
+    );
+}
+
+fn socketCounter(
+    comptime tcp: anyerror!u64,
+    comptime udp: anyerror!u64,
+) *const fn (std.mem.Allocator, []const u8) anyerror!u64 {
+    return struct {
+        fn count(_: std.mem.Allocator, protocol: []const u8) anyerror!u64 {
+            if (std.mem.eql(u8, protocol, "tcp")) return tcp;
+            try std.testing.expectEqualStrings("udp", protocol);
+            return udp;
+        }
+    }.count;
+}

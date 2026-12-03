@@ -288,8 +288,25 @@ fn connectionsInfo(allocator: std.mem.Allocator) !common.ConnectionInfo {
 }
 
 fn collectConnections(allocator: std.mem.Allocator) !common.ConnectionInfo {
-    const tcp = try countSocketRows(allocator, "tcp");
-    const udp = try countSocketRows(allocator, "udp");
+    return collectConnectionsWith(allocator, countSocketRows);
+}
+
+/// Counts TCP and UDP independently, preserving the count when only one succeeds.
+pub fn collectConnectionsWith(
+    allocator: std.mem.Allocator,
+    count_fn: *const fn (std.mem.Allocator, []const u8) anyerror!u64,
+) !common.ConnectionInfo {
+    var tcp_error: ?anyerror = null;
+    const tcp = count_fn(allocator, "tcp") catch |err| blk: {
+        debug.log("FreeBSD TCP connection count failed: {s}", .{@errorName(err)});
+        tcp_error = err;
+        break :blk 0;
+    };
+    const udp = count_fn(allocator, "udp") catch |err| blk: {
+        debug.log("FreeBSD UDP connection count failed: {s}", .{@errorName(err)});
+        if (tcp_error) |first_error| return first_error;
+        break :blk 0;
+    };
     return .{ .tcp = tcp, .udp = udp };
 }
 
