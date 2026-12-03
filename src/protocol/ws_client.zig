@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const debug = @import("debug");
 const http = @import("http.zig");
 const idna = @import("idna");
@@ -52,7 +53,7 @@ pub const Client = struct {
     pub fn shutdown(self: *Client) void {
         if (self.closed.swap(true, .acq_rel)) return;
         if (self.raw) |raw| {
-            if (self.track_write) raw.interrupt() else raw.shutdown();
+            if (builtin.os.tag != .windows or self.track_write) raw.interrupt() else raw.shutdown();
         }
     }
 
