@@ -39,8 +39,21 @@ test "websocket masked writer handles length boundaries and chunked payloads" {
 
     const cases = [_]struct { len: usize, header: []const u8 }{
         .{ .len = 0, .header = "\x82\x80" },
+        .{ .len = 1, .header = "\x82\x81" },
+        .{ .len = 2, .header = "\x82\x82" },
+        .{ .len = 3, .header = "\x82\x83" },
+        .{ .len = 4, .header = "\x82\x84" },
+        .{ .len = 5, .header = "\x82\x85" },
+        .{ .len = 7, .header = "\x82\x87" },
+        .{ .len = 8, .header = "\x82\x88" },
+        .{ .len = 15, .header = "\x82\x8f" },
+        .{ .len = 16, .header = "\x82\x90" },
+        .{ .len = 17, .header = "\x82\x91" },
         .{ .len = 125, .header = "\x82\xfd" },
         .{ .len = 126, .header = "\x82\xfe\x00\x7e" },
+        .{ .len = 512, .header = "\x82\xfe\x02\x00" },
+        .{ .len = 513, .header = "\x82\xfe\x02\x01" },
+        .{ .len = 4097, .header = "\x82\xfe\x10\x01" },
         .{ .len = payload.len, .header = "\x82\xfe\x23\x28" },
     };
     for (cases) |case| {
@@ -54,6 +67,25 @@ test "websocket masked writer handles length boundaries and chunked payloads" {
         const mask = frame[case.header.len..payload_start];
         for (payload[0..case.len], frame[payload_start..], 0..) |plain, masked, index| {
             try std.testing.expectEqual(plain, masked ^ mask[index % mask.len]);
+        }
+    }
+}
+
+test "websocket mask entropy pool refills after every 64 masks" {
+    var pool: ws_client.MaskEntropyPool = .{ .bytes = @splat(0) };
+    for (0..2) |_| {
+        try std.testing.expectEqual(@as(usize, 256), pool.offset);
+        const previous = pool.bytes;
+        const first_mask = pool.take();
+        const first_batch = pool.bytes;
+        try std.testing.expect(!std.mem.eql(u8, &previous, &first_batch));
+        try std.testing.expectEqual(@as(usize, 4), pool.offset);
+        try std.testing.expectEqualSlices(u8, first_batch[0..4], &first_mask);
+        for (1..64) |index| {
+            const mask = pool.take();
+            try std.testing.expectEqualSlices(u8, &first_batch, &pool.bytes);
+            try std.testing.expectEqual(@as(usize, (index + 1) * 4), pool.offset);
+            try std.testing.expectEqualSlices(u8, first_batch[index * 4 ..][0..4], &mask);
         }
     }
 }

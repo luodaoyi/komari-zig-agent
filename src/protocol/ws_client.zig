@@ -391,6 +391,30 @@ pub fn readHandshakeForTest(allocator: std.mem.Allocator, bytes: []const u8, non
     try readHandshake(&reader, nonce, allocator, false);
 }
 
+var mask_entropy_pool: MaskEntropyPool = .{};
+
+/// Supplies one four-byte mask from a batch of secure random bytes.
+pub const MaskEntropyPool = struct {
+    const batch_size = 256;
+
+    mutex: compat.Mutex = .{},
+    bytes: [batch_size]u8 = undefined,
+    offset: usize = batch_size,
+
+    pub fn take(self: *MaskEntropyPool) [4]u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        if (self.offset == self.bytes.len) {
+            fillRandomBytes(&self.bytes);
+            self.offset = 0;
+        }
+        const mask = self.bytes[self.offset..][0..4].*;
+        self.offset += mask.len;
+        return mask;
+    }
+};
+
 fn randomBytes(allocator: std.mem.Allocator, len: usize) ![]u8 {
     const out = try allocator.alloc(u8, len);
     fillRandomBytes(out);
@@ -453,15 +477,14 @@ fn writeMaskedFrame(writer: anytype, opcode: u8, payload: []const u8) !void {
         std.mem.writeInt(u64, header[header_len..][0..8], payload.len, .big);
         header_len += 8;
     }
-    var mask: [4]u8 = undefined;
-    fillRandomBytes(&mask);
+    const mask = mask_entropy_pool.take();
     @memcpy(header[header_len..][0..4], &mask);
     header_len += 4;
 
     if (payload.len <= 512) {
         var small: [14 + 512]u8 = undefined;
         @memcpy(small[0..header_len], header[0..header_len]);
-        for (payload, 0..) |b, i| small[header_len + i] = b ^ mask[i & 3];
+        maskPayload(small[header_len..][0..payload.len], payload, mask);
         try writer.writeAll(small[0 .. header_len + payload.len]);
         return;
     }
@@ -469,14 +492,32 @@ fn writeMaskedFrame(writer: anytype, opcode: u8, payload: []const u8) !void {
     try writer.writeAll(header[0..header_len]);
 
     var masked: [4096]u8 = undefined;
+    comptime std.debug.assert(masked.len % mask.len == 0);
     var offset: usize = 0;
     while (offset < payload.len) {
         const n = @min(masked.len, payload.len - offset);
-        for (payload[offset..][0..n], 0..) |b, i| {
-            masked[i] = b ^ mask[(offset + i) & 3];
-        }
+        maskPayload(masked[0..n], payload[offset..][0..n], mask);
         try writer.writeAll(masked[0..n]);
         offset += n;
+    }
+}
+
+fn maskPayload(dest: []u8, src: []const u8, mask: [4]u8) void {
+    std.debug.assert(dest.len == src.len);
+    const mask_word: u32 = @bitCast(mask);
+    const mask_double_word = (@as(u64, mask_word) << 32) | mask_word;
+    var offset: usize = 0;
+    while (src.len - offset >= 8) : (offset += 8) {
+        const word: u64 = @bitCast(src[offset..][0..8].*);
+        dest[offset..][0..8].* = @bitCast(word ^ mask_double_word);
+    }
+    if (src.len - offset >= 4) {
+        const word: u32 = @bitCast(src[offset..][0..4].*);
+        dest[offset..][0..4].* = @bitCast(word ^ mask_word);
+        offset += 4;
+    }
+    for (src[offset..], dest[offset..], mask[0 .. src.len - offset]) |plain, *masked, byte| {
+        masked.* = plain ^ byte;
     }
 }
 

@@ -354,17 +354,166 @@ test "v2 report and pull keep ACKs after HTTP 200 invalid responses" {
     }
 }
 
-test "v2 ACK append releases the copied ID if the queue allocation fails" {
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
-    const allocator = failing.allocator();
-    var ids: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (ids.items) |id| allocator.free(id);
-        ids.deinit(allocator);
+test "v2 seen ring wraps and evicts oldest IDs without refreshing duplicates" {
+    const allocator = std.testing.failing_allocator;
+    var seen: report_v2.SeenEventRing = .{};
+    defer seen.reset(allocator);
+    var buffer: [32]u8 = undefined;
+    for (0..258) |index| {
+        const id = try std.fmt.bufPrint(&buffer, "ev-{d}", .{index});
+        try std.testing.expect(try seen.insert(allocator, id));
     }
-    try std.testing.expectError(error.OutOfMemory, report_v2.addV2AckEventIDForTest(allocator, &ids, "ack"));
-    try std.testing.expectEqual(0, ids.items.len);
-    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    try std.testing.expect(!try seen.insert(allocator, "ev-2"));
+    try std.testing.expect(!try seen.insert(allocator, "ev-257"));
+    try std.testing.expect(try seen.insert(allocator, "ev-0"));
+    try std.testing.expect(try seen.insert(allocator, "ev-1"));
+    try std.testing.expect(!try seen.insert(allocator, "ev-4"));
+    try std.testing.expect(try seen.insert(allocator, "ev-2"));
+    try std.testing.expect(try seen.insert(allocator, "ev-3"));
+}
+
+test "v2 seen ring forgets and re-marks a wrapped entry in FIFO order" {
+    const allocator = std.testing.failing_allocator;
+    var seen: report_v2.SeenEventRing = .{};
+    defer seen.reset(allocator);
+    var buffer: [32]u8 = undefined;
+    for (0..257) |index| {
+        const id = try std.fmt.bufPrint(&buffer, "ev-{d}", .{index});
+        try std.testing.expect(try seen.insert(allocator, id));
+    }
+    seen.forget(allocator, "ev-2");
+    try std.testing.expect(try seen.insert(allocator, "ev-2"));
+    try std.testing.expect(try seen.insert(allocator, "ev-257"));
+    try std.testing.expect(try seen.insert(allocator, "ev-258"));
+    try std.testing.expect(!try seen.insert(allocator, "ev-256"));
+    try std.testing.expect(!try seen.insert(allocator, "ev-2"));
+    try std.testing.expect(try seen.insert(allocator, "ev-3"));
+}
+
+fn fillV2AckQueue(allocator: std.mem.Allocator) !void {
+    var buffer: [256]u8 = undefined;
+    for (0..512) |index| {
+        const prefix = if (index == 0) "long" ** 17 else "ack";
+        const body = try std.fmt.bufPrint(&buffer, v2EventFormat(
+            "{{\"id\":\"{s}-{d}\",\"method\":\"agent.event\"}}",
+        ), .{ prefix, index });
+        try report_ws.processV2ResponseBodyForTest(allocator, .{}, body);
+    }
+}
+
+test "v2 response accepts the skipped overflow event after ACKs drain" {
+    const allocator = std.testing.allocator;
+    report_ws.resetV2ResponseTrackingForTest();
+    defer report_ws.resetV2ResponseTrackingForTest();
+    try fillV2AckQueue(allocator);
+
+    const overflow_event =
+        \\{"id":"overflow","method":"agent.event"}
+    ;
+    const redelivery = std.fmt.comptimePrint(v2EventFormat("{s}"), .{overflow_event});
+    try report_ws.processV2ResponseBodyForTest(allocator, .{}, redelivery);
+
+    const snapshot = try report_ws.snapshotV2AckEventIDsForTest(allocator);
+    defer {
+        for (snapshot) |id| allocator.free(id);
+        allocator.free(snapshot);
+    }
+    try std.testing.expectEqual(512, snapshot.len);
+    var buffer: [256]u8 = undefined;
+    for (snapshot, 0..) |id, index| {
+        const prefix = if (index == 0) "long" ** 17 else "ack";
+        const expected = try std.fmt.bufPrint(&buffer, "{s}-{d}", .{ prefix, index });
+        try std.testing.expectEqualStrings(expected, id);
+    }
+
+    report_v2.clearV2AckEventIDsForTest(snapshot);
+    try expectV2Acks(&.{});
+
+    // A seen ID would bypass the request-ID allocation and acknowledge the probe.
+    const probe = std.fmt.comptimePrint(v2EventFormat("{s}"), .{
+        \\{"id":"overflow","method":"agent.terminal.request","params":{"request_id":"valid"}}
+        ,
+    });
+    var probe_allocator = try failAfterParsingV2Response(probe);
+    try report_ws.processV2ResponseBodyForTest(probe_allocator.allocator(), .{}, probe);
+    try std.testing.expect(probe_allocator.has_induced_failure);
+    try expectV2Acks(&.{});
+
+    try report_ws.processV2ResponseBodyForTest(allocator, .{}, redelivery);
+    try expectV2Acks(&.{"overflow"});
+}
+
+test "v2 full ACK queue still handles ID-less events and pending ACK redeliveries" {
+    const allocator = std.testing.allocator;
+    report_ws.resetV2ResponseTrackingForTest();
+    defer report_ws.resetV2ResponseTrackingForTest();
+    try fillV2AckQueue(allocator);
+
+    const sent = try report_ws.snapshotV2AckEventIDsForTest(allocator);
+    defer {
+        for (sent) |id| allocator.free(id);
+        allocator.free(sent);
+    }
+    try std.testing.expectEqual(512, sent.len);
+
+    const batch =
+        \\{"jsonrpc":"2.0","id":"test","result":{"events":[
+        \\{"id":"overflow","method":"agent.event"},
+        \\{"method":"agent.ping","params":{
+        \\"ping_task_id":1,"ping_type":"tcp","ping_target":"localhost:80"}},
+        \\{"id":"ack-511","method":"agent.event"}
+        \\]}}
+    ;
+    // The ping's first allocation proves dispatch reached it without starting a worker.
+    var failing = try failAfterParsingV2Response(batch);
+    try report_v2.processV2ResponseBodyWithSentAcksForTest(
+        failing.allocator(),
+        .{},
+        batch,
+        "test",
+        sent,
+    );
+    try std.testing.expect(failing.has_induced_failure);
+
+    report_v2.clearV2AckEventIDsForTest(sent);
+    try expectV2Acks(&.{"ack-511"});
+}
+
+test "v2 tracking frees long IDs on forget, backpressure and reset, including on OOM" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkLongEventIDs, .{});
+}
+
+fn checkLongEventIDs(allocator: std.mem.Allocator) !void {
+    const inline_id = "a" ** 64;
+    const long_id = inline_id ++ "b";
+    var seen: report_v2.SeenEventRing = .{};
+    defer seen.reset(allocator);
+    try std.testing.expect(try seen.insert(std.testing.failing_allocator, inline_id));
+    try std.testing.expect(try seen.insert(allocator, long_id));
+    try std.testing.expect(!try seen.insert(std.testing.failing_allocator, long_id));
+    seen.forget(allocator, long_id);
+    try std.testing.expect(try seen.insert(allocator, long_id));
+    try std.testing.expect(!try seen.insert(std.testing.failing_allocator, inline_id));
+
+    var acks: report_v2.AckEventQueue = .{};
+    defer acks.reset(allocator);
+    try std.testing.expect(try acks.insert(allocator, long_id));
+    try std.testing.expect(!try acks.insert(std.testing.failing_allocator, long_id));
+    var buffer: [32]u8 = undefined;
+    for (0..511) |index| {
+        const id = try std.fmt.bufPrint(&buffer, "ack-{d}", .{index});
+        try std.testing.expect(try acks.insert(std.testing.failing_allocator, id));
+    }
+    try std.testing.expectError(
+        error.AckQueueFull,
+        acks.insert(std.testing.failing_allocator, long_id ++ "c"),
+    );
+    try std.testing.expectEqual(512, acks.len);
+    try std.testing.expect(!try acks.insert(std.testing.failing_allocator, long_id));
+    for (0..511) |index| {
+        const id = try std.fmt.bufPrint(&buffer, "ack-{d}", .{index});
+        try std.testing.expect(!try acks.insert(std.testing.failing_allocator, id));
+    }
 }
 
 test "v2 ACK snapshots own their IDs and release partial copies on OOM" {

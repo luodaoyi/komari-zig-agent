@@ -16,8 +16,106 @@ const thread_stacks = @import("../thread_stacks.zig");
 const ServerMessage = @import("ws_message.zig").ServerMessage;
 
 var v2_ack_mutex: compat.Mutex = .{};
-var v2_ack_event_ids: std.ArrayList([]const u8) = .empty;
-var v2_seen_event_ids: std.ArrayList([]const u8) = .empty;
+var v2_ack_event_ids: AckEventQueue = .{};
+var v2_seen_mutex: compat.Mutex = .{};
+var v2_seen_event_ids: SeenEventRing = .{};
+
+const max_v2_seen_event_ids: usize = 256;
+const max_v2_ack_event_ids: usize = 512;
+
+pub const SeenEventRing = EventIDRing(max_v2_seen_event_ids, true);
+pub const AckEventQueue = EventIDRing(max_v2_ack_event_ids, false);
+
+const EventID = union(enum) {
+    short: struct { bytes: [64]u8, len: u8 },
+    long: []u8,
+
+    fn init(allocator: std.mem.Allocator, id: []const u8) !EventID {
+        var item: EventID = .{ .short = .{ .bytes = undefined, .len = 0 } };
+        if (id.len > item.short.bytes.len) return .{ .long = try allocator.dupe(u8, id) };
+        @memcpy(item.short.bytes[0..id.len], id);
+        item.short.len = @intCast(id.len);
+        return item;
+    }
+
+    fn bytes(item: *const EventID) []const u8 {
+        return switch (item.*) {
+            .short => |*short| short.bytes[0..short.len],
+            .long => |long| long,
+        };
+    }
+
+    fn deinit(item: *EventID, allocator: std.mem.Allocator) void {
+        if (item.* == .long) allocator.free(item.long);
+    }
+};
+
+fn EventIDRing(comptime capacity: usize, comptime evict_oldest: bool) type {
+    return struct {
+        slots: [capacity]EventID = undefined,
+        head: usize = 0,
+        len: usize = 0,
+
+        const Ring = @This();
+
+        fn slotIndex(ring: *const Ring, offset: usize) usize {
+            std.debug.assert(offset < capacity);
+            return (ring.head + offset) % capacity;
+        }
+
+        fn find(ring: *const Ring, id: []const u8) ?usize {
+            for (0..ring.len) |offset| {
+                if (std.mem.eql(u8, ring.slots[ring.slotIndex(offset)].bytes(), id)) {
+                    return offset;
+                }
+            }
+            return null;
+        }
+
+        pub fn contains(ring: *const Ring, id: []const u8) bool {
+            return ring.find(id) != null;
+        }
+
+        pub fn insert(ring: *Ring, allocator: std.mem.Allocator, id: []const u8) !bool {
+            if (id.len == 0) return true;
+            if (ring.contains(id)) return false;
+            if (!evict_oldest and ring.len == capacity) return error.AckQueueFull;
+            const item = try EventID.init(allocator, id);
+            if (evict_oldest and ring.len == capacity) ring.remove(allocator, 0);
+            ring.slots[ring.slotIndex(ring.len)] = item;
+            ring.len += 1;
+            return true;
+        }
+
+        fn remove(ring: *Ring, allocator: std.mem.Allocator, offset: usize) void {
+            std.debug.assert(offset < ring.len);
+            ring.slots[ring.slotIndex(offset)].deinit(allocator);
+            ring.len -= 1;
+            if (offset == 0) {
+                ring.head = (ring.head + 1) % capacity;
+                return;
+            }
+            // Keep later entries in FIFO order when forgetting a middle entry.
+            for (offset..ring.len) |current| {
+                ring.slots[ring.slotIndex(current)] = ring.slots[ring.slotIndex(current + 1)];
+            }
+        }
+
+        pub fn forget(ring: *Ring, allocator: std.mem.Allocator, id: []const u8) void {
+            const offset = ring.find(id) orelse return;
+            ring.remove(allocator, offset);
+        }
+
+        pub fn reset(ring: *Ring, allocator: std.mem.Allocator) void {
+            for (0..ring.len) |offset| ring.slots[ring.slotIndex(offset)].deinit(allocator);
+            ring.head = 0;
+            ring.len = 0;
+        }
+    };
+}
+
+/// Processes a fixture response with the ACKs sent in its request.
+pub const processV2ResponseBodyWithSentAcksForTest = processV2ResponseBody;
 
 /// Parses a fixture response to request ID "test".
 pub fn processV2ResponseBodyForTest(allocator: std.mem.Allocator, cfg: config.Config, body: []const u8) !void {
@@ -39,7 +137,7 @@ pub fn postReportPayload(allocator: std.mem.Allocator, cfg: config.Config, repor
 }
 
 /// The caller frees each ID and the snapshot slice.
-pub fn snapshotV2AckEventIDsForTest(allocator: std.mem.Allocator) ![]const []const u8 {
+pub fn snapshotV2AckEventIDsForTest(allocator: std.mem.Allocator) ![][]const u8 {
     return snapshotV2AckEventIDs(allocator);
 }
 
@@ -277,6 +375,17 @@ fn processV2ResponseBody(
     expected_request_id: []const u8,
     sent: [][]const u8,
 ) !void {
+    return processV2ResponseBodyWith(allocator, cfg, body, expected_request_id, sent, processV2Event);
+}
+
+fn processV2ResponseBodyWith(
+    allocator: std.mem.Allocator,
+    dispatch_context: anytype,
+    body: []const u8,
+    expected_request_id: []const u8,
+    sent: [][]const u8,
+    comptime dispatch: anytype,
+) !void {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidV2Response;
@@ -297,15 +406,30 @@ fn processV2ResponseBody(
             const event_id = if (event.get("id")) |id_value| if (id_value == .string) id_value.string else "" else "";
             const method = if (event.get("method")) |method_value| if (method_value == .string) method_value.string else "" else "";
             const params = event.get("params");
-            if (processV2Event(allocator, null, cfg, method, params, event_id)) {
-                try addV2AckEventID(std.heap.page_allocator, &v2_ack_event_ids, event_id);
-                // Keep an ACK pending if the server redelivered its event.
-                for (sent) |*id| {
-                    if (!std.mem.eql(u8, id.*, event_id)) continue;
-                    allocator.free(id.*);
-                    id.* = "";
-                    break;
-                }
+            if (event_id.len == 0) {
+                _ = dispatch(allocator, null, dispatch_context, method, params, event_id);
+                continue;
+            }
+
+            v2_ack_mutex.lock();
+            defer v2_ack_mutex.unlock();
+            // Keep the reservation private until dispatch succeeds.
+            const reserved = v2_ack_event_ids.insert(std.heap.page_allocator, event_id) catch |err| {
+                // Leave this event for redelivery once pending ACKs drain.
+                if (err == error.AckQueueFull) continue;
+                return err;
+            };
+            if (reserved and !dispatch(allocator, null, dispatch_context, method, params, event_id)) {
+                v2_ack_event_ids.forget(std.heap.page_allocator, event_id);
+                continue;
+            }
+
+            // Keep an ACK pending if the server redelivered its event.
+            for (sent) |*id| {
+                if (!std.mem.eql(u8, id.*, event_id)) continue;
+                allocator.free(id.*);
+                id.* = "";
+                break;
             }
         }
     }
@@ -429,10 +553,13 @@ fn jsonInt(object: std.json.ObjectMap, key: []const u8) u64 {
 fn snapshotV2AckEventIDs(allocator: std.mem.Allocator) ![][]const u8 {
     v2_ack_mutex.lock();
     defer v2_ack_mutex.unlock();
-    const out = try allocator.alloc([]const u8, v2_ack_event_ids.items.len);
+    const out = try allocator.alloc([]const u8, v2_ack_event_ids.len);
     @memset(out, "");
     errdefer freeAckSnapshot(allocator, out);
-    for (out, v2_ack_event_ids.items) |*dest, id| dest.* = try allocator.dupe(u8, id);
+    for (out, 0..) |*dest, offset| {
+        const slot = &v2_ack_event_ids.slots[v2_ack_event_ids.slotIndex(offset)];
+        dest.* = try allocator.dupe(u8, slot.bytes());
+    }
     return out;
 }
 
@@ -441,75 +568,27 @@ fn freeAckSnapshot(allocator: std.mem.Allocator, snapshot: []const []const u8) v
     allocator.free(snapshot);
 }
 
+pub const clearV2AckEventIDsForTest = clearV2AckEventIDs;
+
 fn clearV2AckEventIDs(sent: []const []const u8) void {
     if (sent.len == 0) return;
     v2_ack_mutex.lock();
     defer v2_ack_mutex.unlock();
-    var i: usize = 0;
-    while (i < v2_ack_event_ids.items.len) {
-        const current = v2_ack_event_ids.items[i];
-        var matched = false;
-        for (sent) |value| {
-            if (std.mem.eql(u8, current, value)) {
-                matched = true;
-                break;
-            }
-        }
-        if (matched) {
-            std.heap.page_allocator.free(v2_ack_event_ids.orderedRemove(i));
-            continue;
-        }
-        i += 1;
-    }
+    for (sent) |id| v2_ack_event_ids.forget(std.heap.page_allocator, id);
 }
-
-pub const addV2AckEventIDForTest = addV2AckEventID;
-
-fn addV2AckEventID(
-    allocator: std.mem.Allocator,
-    ids: *std.ArrayList([]const u8),
-    id: []const u8,
-) !void {
-    if (id.len == 0) return;
-    v2_ack_mutex.lock();
-    defer v2_ack_mutex.unlock();
-    for (ids.items) |item| {
-        if (std.mem.eql(u8, item, id)) return;
-    }
-    const owned_id = try allocator.dupe(u8, id);
-    errdefer allocator.free(owned_id);
-    try ids.append(allocator, owned_id);
-}
-
-const max_v2_seen_event_ids: usize = 256;
 
 fn markV2EventSeen(id: []const u8) bool {
     if (id.len == 0) return true;
-    v2_ack_mutex.lock();
-    defer v2_ack_mutex.unlock();
-    for (v2_seen_event_ids.items) |item| {
-        if (std.mem.eql(u8, item, id)) return false;
-    }
-    const dup = std.heap.page_allocator.dupe(u8, id) catch return true;
-    if (v2_seen_event_ids.items.len >= max_v2_seen_event_ids) {
-        std.heap.page_allocator.free(v2_seen_event_ids.orderedRemove(0));
-    }
-    v2_seen_event_ids.append(std.heap.page_allocator, dup) catch {
-        std.heap.page_allocator.free(dup);
-        return true;
-    };
-    return true;
+    v2_seen_mutex.lock();
+    defer v2_seen_mutex.unlock();
+    return v2_seen_event_ids.insert(std.heap.page_allocator, id) catch true;
 }
 
 fn forgetV2EventSeen(id: []const u8) void {
     if (id.len == 0) return;
-    v2_ack_mutex.lock();
-    defer v2_ack_mutex.unlock();
-    for (v2_seen_event_ids.items, 0..) |item, index| {
-        if (!std.mem.eql(u8, item, id)) continue;
-        std.heap.page_allocator.free(v2_seen_event_ids.swapRemove(index));
-        return;
-    }
+    v2_seen_mutex.lock();
+    defer v2_seen_mutex.unlock();
+    v2_seen_event_ids.forget(std.heap.page_allocator, id);
 }
 
 test "unadmitted v2 event can be retried without losing other dedup entries" {
@@ -542,8 +621,56 @@ test "v2 seen event id cache evicts oldest entries past capacity" {
 fn resetV2ResponseTracking() void {
     v2_ack_mutex.lock();
     defer v2_ack_mutex.unlock();
-    for (v2_ack_event_ids.items) |item| std.heap.page_allocator.free(item);
-    v2_ack_event_ids.clearRetainingCapacity();
-    for (v2_seen_event_ids.items) |item| std.heap.page_allocator.free(item);
-    v2_seen_event_ids.clearRetainingCapacity();
+    v2_seen_mutex.lock();
+    defer v2_seen_mutex.unlock();
+    v2_ack_event_ids.reset(std.heap.page_allocator);
+    v2_seen_event_ids.reset(std.heap.page_allocator);
+}
+
+test "v2 redelivery skips dispatch while an evicted seen ID still has a pending ACK" {
+    const allocator = std.testing.allocator;
+    const Counter = struct {
+        first_dispatch_count: usize = 0,
+
+        fn dispatch(
+            event_allocator: std.mem.Allocator,
+            conn: ?*ws_client.Client,
+            counter: *@This(),
+            method: []const u8,
+            params: ?std.json.Value,
+            event_id: []const u8,
+        ) bool {
+            if (std.mem.eql(u8, event_id, "E0")) counter.first_dispatch_count += 1;
+            return processV2Event(event_allocator, conn, .{}, method, params, event_id);
+        }
+    };
+
+    resetV2ResponseTracking();
+    defer resetV2ResponseTracking();
+    var counter: Counter = .{};
+    const event_format =
+        "{{\"jsonrpc\":\"2.0\",\"id\":\"test\",\"result\":{{\"events\":[" ++
+        "{{\"id\":\"E{d}\",\"method\":\"agent.event\"}}]}}}}";
+    const first = std.fmt.comptimePrint(event_format, .{0});
+    try processV2ResponseBodyWith(allocator, &counter, first, "test", &.{}, Counter.dispatch);
+    try std.testing.expectEqual(1, counter.first_dispatch_count);
+    try std.testing.expect(v2_ack_event_ids.contains("E0"));
+    try std.testing.expect(v2_seen_event_ids.contains("E0"));
+
+    var buffer: [128]u8 = undefined;
+    for (1..261) |index| {
+        const body = try std.fmt.bufPrint(&buffer, event_format, .{index});
+        try processV2ResponseBodyWith(allocator, &counter, body, "test", &.{}, Counter.dispatch);
+    }
+    try std.testing.expectEqual(261, v2_ack_event_ids.len);
+    try std.testing.expect(v2_ack_event_ids.contains("E0"));
+    try std.testing.expect(!v2_seen_event_ids.contains("E0"));
+
+    const sent = try snapshotV2AckEventIDs(allocator);
+    defer freeAckSnapshot(allocator, sent);
+    try processV2ResponseBodyWith(allocator, &counter, first, "test", sent, Counter.dispatch);
+    try std.testing.expectEqual(1, counter.first_dispatch_count);
+    clearV2AckEventIDs(sent);
+    try std.testing.expectEqual(1, v2_ack_event_ids.len);
+    try std.testing.expect(v2_ack_event_ids.contains("E0"));
 }

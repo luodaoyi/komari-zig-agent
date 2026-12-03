@@ -3,6 +3,7 @@
 const std = @import("std");
 
 pub const max_response_body_bytes: usize = 64 * 1024 * 1024;
+const max_header_bytes: usize = 64 * 1024;
 
 pub fn collectBoundedResponseForTest(allocator: std.mem.Allocator, limit: usize, chunks: []const []const u8) ![]u8 {
     var response_writer = BoundedResponseWriter.init(allocator, limit);
@@ -66,52 +67,63 @@ pub const FileFetchResult = union(enum) {
 };
 
 pub fn readHttpResponse(allocator: std.mem.Allocator, reader: *std.Io.Reader) !HttpResponse {
-    const header = try readHeader(allocator, reader);
+    const final = try readFinalHeader(allocator, reader);
+    const header = final.header;
     defer allocator.free(header);
-    const status = try parseStatus(header);
+    const status = final.status;
     const location = if (isRedirectStatus(status)) blk: {
         const value = headerValue(header, "Location") orelse break :blk null;
         break :blk try allocator.dupe(u8, value);
     } else null;
     errdefer if (location) |value| allocator.free(value);
-    if (headerValue(header, "Content-Length")) |value| {
-        const len = try std.fmt.parseInt(usize, std.mem.trim(u8, value, " \t"), 10);
-        if (len > max_response_body_bytes) return error.HttpResponseTooLarge;
-        const body = try allocator.alloc(u8, len);
-        errdefer allocator.free(body);
-        try reader.readSliceAll(body);
-        return .{ .status = status, .body = body, .location = location };
+    if (status == 101 or status == 204 or status == 304) {
+        return .{ .status = status, .body = try allocator.dupe(u8, ""), .location = location };
     }
-    if (headerValue(header, "Transfer-Encoding")) |value| {
-        if (std.ascii.indexOfIgnoreCase(value, "chunked") != null) {
-            return .{ .status = status, .body = try readChunked(allocator, reader), .location = location };
-        }
-    }
-    return .{ .status = status, .body = try allocator.dupe(u8, ""), .location = location };
+    const body = switch (try determineBodyFraming(header)) {
+        .chunked => try readChunked(allocator, reader),
+        .content_length => |len| blk: {
+            const body = try allocator.alloc(u8, len);
+            errdefer allocator.free(body);
+            try reader.readSliceAll(body);
+            break :blk body;
+        },
+        .close_delimited => blk: {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(allocator);
+            var buf: [16 * 1024]u8 = undefined;
+            while (true) {
+                const n = try reader.readSliceShort(&buf);
+                if (n == 0) break;
+                if (n > max_response_body_bytes - out.items.len) return error.HttpResponseTooLarge;
+                try out.appendSlice(allocator, buf[0..n]);
+            }
+            break :blk try out.toOwnedSlice(allocator);
+        },
+    };
+    return .{ .status = status, .body = body, .location = location };
+}
+
+pub fn readConnectResponseStatus(allocator: std.mem.Allocator, reader: *std.Io.Reader) !u16 {
+    const final = try readFinalHeader(allocator, reader);
+    allocator.free(final.header);
+    return final.status;
 }
 
 pub fn readHttpBodyToFileSha256OrRedirect(allocator: std.mem.Allocator, file: std.Io.File, reader: *std.Io.Reader) !FileFetchResult {
-    const header = try readHeader(allocator, reader);
+    const final = try readFinalHeader(allocator, reader);
+    const header = final.header;
     defer allocator.free(header);
-    const status = try parseStatus(header);
+    const status = final.status;
     if (isRedirectStatus(status)) {
         const location = headerValue(header, "Location") orelse return error.HttpRedirectMissingLocation;
         return .{ .redirect = try allocator.dupe(u8, location) };
     }
     if (status != 200) return error.HttpStatusNotOk;
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    if (headerValue(header, "Content-Length")) |value| {
-        const len = try std.fmt.parseInt(usize, std.mem.trim(u8, value, " \t"), 10);
-        if (len > max_response_body_bytes) return error.HttpResponseTooLarge;
-        try readFixedToFileSha256(file, reader, len, &hasher);
-    } else if (headerValue(header, "Transfer-Encoding")) |value| {
-        if (std.ascii.indexOfIgnoreCase(value, "chunked") != null) {
-            try readChunkedToFileSha256(file, reader, &hasher);
-        } else {
-            try readUntilEndToFileSha256(file, reader, &hasher);
-        }
-    } else {
-        try readUntilEndToFileSha256(file, reader, &hasher);
+    switch (try determineBodyFraming(header)) {
+        .chunked => try readChunkedToFileSha256(file, reader, &hasher),
+        .content_length => |len| try readFixedToFileSha256(file, reader, len, &hasher),
+        .close_delimited => try readUntilEndToFileSha256(file, reader, &hasher),
     }
     var digest: [32]u8 = undefined;
     hasher.final(&digest);
@@ -143,6 +155,23 @@ fn readUntilEndToFileSha256(file: std.Io.File, reader: *std.Io.Reader, hasher: *
     }
 }
 
+fn readFinalHeader(allocator: std.mem.Allocator, reader: *std.Io.Reader) !struct {
+    header: []u8,
+    status: u16,
+} {
+    for (0..8) |_| {
+        const header = try readHeader(allocator, reader);
+        errdefer allocator.free(header);
+        const status = try parseStatus(header);
+        if (status >= 100 and status < 200 and status != 101) {
+            allocator.free(header);
+            continue;
+        }
+        return .{ .header = header, .status = status };
+    }
+    return error.InvalidHttpResponse;
+}
+
 fn readHeader(allocator: std.mem.Allocator, reader: *std.Io.Reader) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
@@ -150,7 +179,7 @@ fn readHeader(allocator: std.mem.Allocator, reader: *std.Io.Reader) ![]u8 {
         const b = try reader.takeByte();
         try out.append(allocator, b);
         if (std.mem.endsWith(u8, out.items, "\r\n\r\n")) break;
-        if (out.items.len > 64 * 1024) return error.HttpResponseTooLarge;
+        if (out.items.len > max_header_bytes) return error.HttpResponseTooLarge;
     }
     return out.toOwnedSlice(allocator);
 }
@@ -175,46 +204,122 @@ fn headerValue(header: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
-fn readChunked(allocator: std.mem.Allocator, reader: *std.Io.Reader) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(allocator);
-    var line_buf: [128]u8 = undefined;
-    while (true) {
-        const n = try readLine(reader, &line_buf);
-        const size_text = std.mem.sliceTo(line_buf[0..n], ';');
-        const size = try std.fmt.parseInt(usize, std.mem.trim(u8, size_text, " \t"), 16);
-        if (size == 0) {
-            _ = try readLine(reader, &line_buf);
-            break;
+const BodyFraming = union(enum) {
+    chunked,
+    content_length: usize,
+    close_delimited,
+};
+
+fn determineBodyFraming(header: []const u8) !BodyFraming {
+    var lines = std.mem.splitSequence(u8, header, "\r\n");
+    _ = lines.next();
+    var has_transfer_encoding = false;
+    var coding_count: usize = 0;
+    var is_chunked = false;
+    while (lines.next()) |line| {
+        if (line.len == 0) break;
+        const sep = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..sep], " \t");
+        if (!std.ascii.eqlIgnoreCase(name, "Transfer-Encoding")) continue;
+        has_transfer_encoding = true;
+        var codings = std.mem.splitScalar(u8, line[sep + 1 ..], ',');
+        while (codings.next()) |coding| {
+            const token = std.mem.trim(u8, coding, " \t");
+            if (token.len == 0) continue;
+            coding_count += 1;
+            is_chunked = std.ascii.eqlIgnoreCase(token, "chunked");
         }
-        const old = out.items.len;
-        if (size > max_response_body_bytes - old) return error.HttpResponseTooLarge;
-        try out.resize(allocator, old + size);
-        try reader.readSliceAll(out.items[old..]);
-        var crlf: [2]u8 = undefined;
-        try reader.readSliceAll(&crlf);
-        if (!std.mem.eql(u8, &crlf, "\r\n")) return error.InvalidHttpResponse;
     }
-    return out.toOwnedSlice(allocator);
+    // RFC 9112 section 6.3 gives Transfer-Encoding precedence over Content-Length.
+    if (has_transfer_encoding) {
+        if (coding_count == 1 and is_chunked) return .chunked;
+        return error.UnsupportedTransferEncoding;
+    }
+
+    lines.reset();
+    _ = lines.next();
+    var content_length: ?[]const u8 = null;
+    while (lines.next()) |line| {
+        if (line.len == 0) break;
+        const sep = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..sep], " \t");
+        if (!std.ascii.eqlIgnoreCase(name, "Content-Length")) continue;
+        const value = std.mem.trim(u8, line[sep + 1 ..], " \t");
+        if (value.len == 0) return error.InvalidHttpResponse;
+        for (value) |digit| {
+            if (!std.ascii.isDigit(digit)) return error.InvalidHttpResponse;
+        }
+        // Compare decimal values before conversion so even oversized duplicates must agree.
+        const digits = std.mem.trimStart(u8, value, "0");
+        if (content_length) |previous| {
+            if (!std.mem.eql(u8, previous, digits)) return error.InvalidHttpResponse;
+        }
+        content_length = digits;
+    }
+    if (content_length) |digits| {
+        const len = if (digits.len == 0) 0 else std.fmt.parseInt(usize, digits, 10) catch return error.HttpResponseTooLarge;
+        if (len > max_response_body_bytes) return error.HttpResponseTooLarge;
+        return .{ .content_length = len };
+    }
+    return .close_delimited;
 }
 
+fn readChunked(allocator: std.mem.Allocator, reader: *std.Io.Reader) ![]u8 {
+    var sink: BufferedChunkSink = .{ .allocator = allocator };
+    defer sink.body.deinit(allocator);
+    try readChunkedBody(reader, &sink);
+    return sink.body.toOwnedSlice(allocator);
+}
+
+const BufferedChunkSink = struct {
+    allocator: std.mem.Allocator,
+    body: std.ArrayList(u8) = .empty,
+
+    fn consumeChunk(self: *BufferedChunkSink, reader: *std.Io.Reader, size: usize) !void {
+        const offset = self.body.items.len;
+        try self.body.resize(self.allocator, offset + size);
+        try reader.readSliceAll(self.body.items[offset..]);
+    }
+};
+
 fn readChunkedToFileSha256(file: std.Io.File, reader: *std.Io.Reader, hasher: *std.crypto.hash.sha2.Sha256) !void {
+    try readChunkedBody(reader, FileChunkSink{ .file = file, .hasher = hasher });
+}
+
+const FileChunkSink = struct {
+    file: std.Io.File,
+    hasher: *std.crypto.hash.sha2.Sha256,
+
+    fn consumeChunk(self: FileChunkSink, reader: *std.Io.Reader, size: usize) !void {
+        try readFixedToFileSha256(self.file, reader, size, self.hasher);
+    }
+};
+
+fn readChunkedBody(reader: *std.Io.Reader, sink: anytype) !void {
     var total: usize = 0;
     var line_buf: [128]u8 = undefined;
     while (true) {
         const n = try readLine(reader, &line_buf);
         const size_text = std.mem.sliceTo(line_buf[0..n], ';');
         const size = try std.fmt.parseInt(usize, std.mem.trim(u8, size_text, " \t"), 16);
-        if (size == 0) {
-            _ = try readLine(reader, &line_buf);
-            break;
-        }
+        if (size == 0) return drainChunkedTrailers(reader);
         if (size > max_response_body_bytes - total) return error.HttpResponseTooLarge;
-        try readFixedToFileSha256(file, reader, size, hasher);
+        try sink.consumeChunk(reader, size);
         total += size;
         var crlf: [2]u8 = undefined;
         try reader.readSliceAll(&crlf);
         if (!std.mem.eql(u8, &crlf, "\r\n")) return error.InvalidHttpResponse;
+    }
+}
+
+fn drainChunkedTrailers(reader: *std.Io.Reader) !void {
+    var line_buf: [4096]u8 = undefined;
+    var total: usize = 0;
+    while (true) {
+        const len = try readLine(reader, &line_buf);
+        total += len + 2; // Include the CRLF delimiter in the trailer budget.
+        if (total > max_header_bytes) return error.HttpResponseTooLarge;
+        if (len == 0) return;
     }
 }
 

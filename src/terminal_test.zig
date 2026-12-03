@@ -1,5 +1,92 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const compat = @import("compat");
 const terminal = @import("terminal/terminal.zig");
+const ws_client = @import("protocol/ws_client.zig");
+
+const windows = std.os.windows;
+extern "kernel32" fn CreatePipe(
+    read: *windows.HANDLE,
+    write: *windows.HANDLE,
+    attributes: ?*windows.SECURITY_ATTRIBUTES,
+    size: windows.DWORD,
+) callconv(.winapi) windows.BOOL;
+
+test "legacy terminal output stops while the pipe writer stays open" {
+    const pipe = try legacyOutputTestPipe();
+    const io = std.Options.debug_io;
+    defer pipe[0].close(io);
+    var ws: ws_client.Client = .{};
+    var state: terminal.LegacyOutputStateForTest = .{};
+    var worker: ?std.Thread = null;
+    defer {
+        // Release a stuck read on failure before joining the worker.
+        pipe[1].close(io);
+        if (worker) |thread| thread.join();
+    }
+    const thread = try std.Thread.spawn(
+        .{},
+        terminal.legacyPipeShellOutputForTest,
+        .{ pipe[0], &ws, &state },
+    );
+    worker = thread;
+
+    // Give the worker time to reach the empty pipe before signaling stop.
+    compat.sleep(150 * std.time.ns_per_ms);
+    try std.testing.expect(!state.done.load(.acquire));
+    state.stop.store(true, .release);
+    const deadline_ms = compat.monotonicMilliTimestamp() + 1000;
+    while (!state.done.load(.acquire) and compat.monotonicMilliTimestamp() < deadline_ms) {
+        if (builtin.os.tag == .windows) terminal.cancelLegacyOutputReadForTest(thread);
+        compat.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(state.done.load(.acquire));
+    thread.join();
+    worker = null;
+}
+
+fn legacyOutputTestPipe() ![2]std.Io.File {
+    const handles = if (builtin.os.tag == .windows) blk: {
+        var pipe_handles: [2]windows.HANDLE = undefined;
+        if (CreatePipe(&pipe_handles[0], &pipe_handles[1], null, 0) == .FALSE)
+            return error.PipeCreationFailed;
+        break :blk pipe_handles;
+    } else try compat.pipe();
+    return .{
+        .{ .handle = handles[0], .flags = .{ .nonblocking = false } },
+        .{ .handle = handles[1], .flags = .{ .nonblocking = false } },
+    };
+}
+
+test "terminal formats heartbeat replies in the stack buffer" {
+    var buffer: [256]u8 = undefined;
+    const reply = try terminal.formatHeartbeatReply(std.testing.failing_allocator, &buffer, "42");
+    try std.testing.expect(reply.ptr == buffer[0..].ptr);
+    try std.testing.expectEqualStrings("{\"type\":\"heartbeat\",\"id\":\"42\"}", reply);
+}
+
+test "terminal JSON escapes heartbeat ids" {
+    var buffer: [256]u8 = undefined;
+    const reply = try terminal.formatHeartbeatReply(
+        std.testing.failing_allocator,
+        &buffer,
+        "quote\" slash\\ newline\n",
+    );
+    try std.testing.expectEqualStrings(
+        "{\"type\":\"heartbeat\",\"id\":\"quote\\\" slash\\\\ newline\\n\"}",
+        reply,
+    );
+}
+
+test "terminal allocates heartbeat replies that exceed the stack buffer" {
+    const allocator = std.testing.allocator;
+    const id = "x" ** 257;
+    var buffer: [256]u8 = undefined;
+    const reply = try terminal.formatHeartbeatReply(allocator, &buffer, id);
+    defer if (reply.ptr != buffer[0..].ptr) allocator.free(reply);
+    try std.testing.expect(reply.ptr != buffer[0..].ptr);
+    try std.testing.expectEqualStrings("{\"type\":\"heartbeat\",\"id\":\"" ++ id ++ "\"}", reply);
+}
 
 test "terminal parses raw, control and close inputs" {
     const allocator = std.testing.allocator;

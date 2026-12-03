@@ -9,8 +9,8 @@ const compat = @import("compat");
 const debug = @import("debug");
 const dns = @import("dns");
 const url_helpers = @import("http/url.zig");
-const proxy = @import("http/proxy.zig");
-const response_helpers = @import("http/response.zig");
+pub const proxy = @import("http/proxy.zig");
+pub const response_helpers = @import("http/response.zig");
 
 pub const resolveRedirectUrlForTest = url_helpers.resolveRedirectUrlForTest;
 pub const trimEndpoint = url_helpers.trimEndpoint;

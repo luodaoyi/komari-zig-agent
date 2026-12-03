@@ -290,21 +290,115 @@ test "bounded response writer enforces limit while writing" {
     );
 }
 
-test "streaming response writer saves file and returns sha256" {
+test "CONNECT response leaves buffered TLS bytes unread" {
+    const tls_bytes = "\x16\x03\x03\x00\x02\x01\x00";
+    var reader: std.Io.Reader = .fixed(
+        "HTTP/1.1 100 Continue\r\n\r\n" ++
+            "HTTP/1.1 200 Connection Established\r\n\r\n" ++ tls_bytes,
+    );
+
+    const status = try http.response_helpers.readConnectResponseStatus(std.testing.allocator, &reader);
+    try std.testing.expectEqual(@as(u16, 200), status);
+    try std.testing.expectEqualSlices(u8, tls_bytes, reader.buffered());
+}
+
+test "CONNECT writes the proxy authorization header and leaves TLS bytes unread" {
+    const tls_bytes = "\x16\x03\x03\x00\x02\x01\x00";
+    var reader: std.Io.Reader = .fixed(
+        "HTTP/1.1 100 Continue\r\n\r\n" ++
+            "HTTP/1.1 200 Connection Established\r\n\r\n" ++ tls_bytes,
+    );
+    reader.vtable = std.Io.Reader.failing.vtable;
+    var request_buf: [256]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&request_buf);
+
+    try http.proxy.writeConnectRequest(&writer, "example.com", 443, "Basic dXNlcjpwYXNz");
+    try std.testing.expectEqualStrings(
+        "CONNECT example.com:443 HTTP/1.1\r\n" ++
+            "Host: example.com:443\r\n" ++
+            "Proxy-Authorization: Basic dXNlcjpwYXNz\r\n\r\n",
+        writer.buffered(),
+    );
+    try http.proxy.checkConnectResponse(std.testing.allocator, &reader);
+    try std.testing.expectEqualSlices(u8, tls_bytes, reader.buffered());
+}
+
+test "CONNECT rejects a non-200 response without reading its body" {
+    var reader: std.Io.Reader = .fixed(
+        "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 10\r\n\r\n",
+    );
+    reader.vtable = std.Io.Reader.failing.vtable;
+    try std.testing.expectError(
+        error.ProxyConnectFailed,
+        http.proxy.checkConnectResponse(std.testing.allocator, &reader),
+    );
+}
+
+test "101 response returns an empty body without waiting for EOF" {
+    const allocator = std.testing.allocator;
+    var reader: std.Io.Reader = .fixed("HTTP/1.1 101 Switching Protocols\r\n\r\n");
+    reader.vtable = std.Io.Reader.failing.vtable;
+
+    const response = try http.response_helpers.readHttpResponse(allocator, &reader);
+    defer response.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 101), response.status);
+    try std.testing.expectEqual(@as(usize, 0), response.body.len);
+}
+
+const chunked_response_without_trailer_end =
+    "HTTP/1.1 200 OK\r\n" ++
+    "Transfer-Encoding: Chunked\r\n" ++
+    "Content-Length: 0\r\n" ++
+    "\r\n" ++
+    "5\r\nhello\r\n" ++
+    "6\r\n world\r\n" ++
+    "0\r\nX-First: one\r\nX-Second: " ++ ("a" ** 128) ++ "\r\n";
+
+test "http reads chunked bodies before content length and drains all trailers" {
+    const allocator = std.testing.allocator;
+    var server = try local_http.Server.start(allocator, &.{
+        chunked_response_without_trailer_end ++ "\r\n",
+        chunked_response_without_trailer_end,
+    });
+    defer server.join() catch unreachable;
+    const url = try server.url(allocator, "/");
+    defer allocator.free(url);
+    const cfg = config.Config{ .max_retries = 0 };
+
+    const body = http.getReadCfg(allocator, url, cfg);
+    defer if (body) |value| allocator.free(value) else |_| {};
+    const truncated = http.getReadCfg(allocator, url, cfg);
+    defer if (truncated) |value| allocator.free(value) else |_| {};
+
+    try std.testing.expectEqualStrings("hello world", try body);
+    try std.testing.expectError(error.EndOfStream, truncated);
+}
+
+test "http reads close-delimited responses through EOF" {
+    const allocator = std.testing.allocator;
+    const response = "HTTP/1.1 200 OK\r\n\r\nhello world";
+    var server = try local_http.Server.start(allocator, &.{response});
+    defer server.join() catch unreachable;
+    const url = try server.url(allocator, "/");
+    defer allocator.free(url);
+
+    const body = try http.getReadCfg(allocator, url, config.Config{ .max_retries = 0 });
+    defer allocator.free(body);
+    try std.testing.expectEqualStrings("hello world", body);
+}
+
+test "streaming response writer prioritizes chunked framing, drains trailers and returns sha256" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const response =
-        "HTTP/1.1 200 OK\r\n" ++
-        "Transfer-Encoding: chunked\r\n" ++
-        "\r\n" ++
-        "5\r\nhello\r\n" ++
-        "6\r\n world\r\n" ++
-        "0\r\n\r\n";
     const digest = blk: {
         var file = try tmp.dir.createFile(std.testing.io, "body", .{ .read = true });
         defer file.close(std.testing.io);
-        break :blk try http.writeResponseToFileSha256ForTest(std.testing.allocator, response, file);
+        break :blk try http.writeResponseToFileSha256ForTest(
+            std.testing.allocator,
+            chunked_response_without_trailer_end ++ "\r\n",
+            file,
+        );
     };
 
     var expected: [32]u8 = undefined;
@@ -314,6 +408,174 @@ test "streaming response writer saves file and returns sha256" {
     const body = try tmp.dir.readFileAlloc(std.testing.io, "body", std.testing.allocator, .limited(64));
     defer std.testing.allocator.free(body);
     try std.testing.expectEqualStrings("hello world", body);
+
+    var truncated = try tmp.dir.createFile(std.testing.io, "truncated", .{});
+    defer truncated.close(std.testing.io);
+    try std.testing.expectError(error.EndOfStream, http.writeResponseToFileSha256ForTest(
+        std.testing.allocator,
+        chunked_response_without_trailer_end,
+        truncated,
+    ));
+}
+
+test "buffered HTTP responses skip interim headers and retain protocol switches" {
+    const allocator = std.testing.allocator;
+    const ok_response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    const continue_response = "HTTP/1.1 100 Continue\r\n\r\n";
+    const hints_response = "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n";
+    const switching_response = "HTTP/1.1 101 Switching Protocols\r\n\r\n";
+
+    const cases = [_]struct { response: []const u8, expected: anyerror![]const u8 }{
+        .{ .response = continue_response ++ ok_response, .expected = "ok" },
+        .{ .response = hints_response ++ ok_response, .expected = "ok" },
+        .{ .response = switching_response ++ ok_response, .expected = error.HttpStatusNotOk },
+        .{ .response = (continue_response ** 9) ++ ok_response, .expected = error.InvalidHttpResponse },
+        .{ .response = continue_response ++ "invalid\r\n\r\n", .expected = error.InvalidHttpResponse },
+    };
+    for (cases) |case| {
+        var server = try local_http.Server.start(allocator, &.{case.response});
+        defer server.join() catch unreachable;
+        const addr = try net.parseIp("127.0.0.1", server.ctx.listener.socket.address.getPort());
+        const body = http.requestReadViaAddressesForTest(allocator, &.{addr}, "/", "127.0.0.1", 5_000);
+        defer if (body) |value| allocator.free(value) else |_| {};
+
+        if (case.expected) |expected| {
+            try std.testing.expectEqualStrings(expected, try body);
+        } else |err| {
+            try std.testing.expectError(err, body);
+        }
+    }
+}
+
+test "streaming HTTP response skips 100 Continue before writing and hashing the body" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const digest = blk: {
+        const file = try tmp.dir.createFile(std.testing.io, "body", .{});
+        defer file.close(std.testing.io);
+        break :blk try http.writeResponseToFileSha256ForTest(
+            allocator,
+            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+            file,
+        );
+    };
+    var expected_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("ok", &expected_digest, .{});
+    try std.testing.expectEqual(expected_digest, digest);
+
+    const body = try tmp.dir.readFileAlloc(std.testing.io, "body", allocator, .limited(64));
+    defer allocator.free(body);
+    try std.testing.expectEqualStrings("ok", body);
+}
+
+test "buffered and streaming responses use the same body framing" {
+    const cases = [_]struct {
+        fields_and_body: []const u8,
+        expected: anyerror![]const u8,
+    }{
+        .{
+            .fields_and_body = "Transfer-Encoding: chunked\r\n\r\n" ++
+                "2;name=value\r\nok\r\n0;end=true\r\n\r\n",
+            .expected = "ok",
+        },
+        .{
+            .fields_and_body = "Transfer-Encoding: chunked\r\n\r\n2\r\nokXX0\r\n\r\n",
+            .expected = error.InvalidHttpResponse,
+        },
+        .{
+            .fields_and_body = "Content-Length: invalid\r\n" ++
+                "transfer-encoding: \t, ChUnKeD ,\t\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            .expected = "ok",
+        },
+        .{
+            .fields_and_body = "Content-Length: 2\r\ncontent-length:\t02 \r\n\r\nokextra",
+            .expected = "ok",
+        },
+        .{ .fields_and_body = "Content-Length: 0\r\n\r\n", .expected = "" },
+        .{ .fields_and_body = "X-Other: ignored\r\n\r\nok", .expected = "ok" },
+        .{
+            .fields_and_body = "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n",
+            .expected = error.UnsupportedTransferEncoding,
+        },
+        .{
+            .fields_and_body = "Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n",
+            .expected = error.UnsupportedTransferEncoding,
+        },
+        .{
+            .fields_and_body = "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+            .expected = error.UnsupportedTransferEncoding,
+        },
+        .{
+            .fields_and_body = "Transfer-Encoding: gzip\r\nContent-Length: 2\r\n\r\nok",
+            .expected = error.UnsupportedTransferEncoding,
+        },
+        .{
+            .fields_and_body = "Transfer-Encoding:\r\n\r\n",
+            .expected = error.UnsupportedTransferEncoding,
+        },
+        .{
+            .fields_and_body = "Transfer-Encoding: chunked, gzip\r\n\r\n",
+            .expected = error.UnsupportedTransferEncoding,
+        },
+        .{
+            .fields_and_body = "Content-Length: 2\r\nContent-Length: 3\r\n\r\nok",
+            .expected = error.InvalidHttpResponse,
+        },
+        .{
+            .fields_and_body = "Content-Length: 2\r\nContent-Length: +2\r\n\r\nok",
+            .expected = error.InvalidHttpResponse,
+        },
+        .{ .fields_and_body = "Content-Length: \t\r\n\r\n", .expected = error.InvalidHttpResponse },
+        .{
+            .fields_and_body = "Content-Length: 67108865\r\n\r\n",
+            .expected = error.HttpResponseTooLarge,
+        },
+        .{
+            .fields_and_body = "Content-Length: 18446744073709551616\r\n\r\n",
+            .expected = error.HttpResponseTooLarge,
+        },
+        .{
+            .fields_and_body = "Content-Length: 18446744073709551616\r\nContent-Length: 2\r\n\r\n",
+            .expected = error.InvalidHttpResponse,
+        },
+    };
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    for (cases) |case| {
+        const response = try std.mem.concat(allocator, u8, &.{
+            "HTTP/1.1 200 OK\r\n",
+            case.fields_and_body,
+        });
+        defer allocator.free(response);
+        var server = try local_http.Server.start(allocator, &.{response});
+        defer server.join() catch unreachable;
+        const addr = try net.parseIp("127.0.0.1", server.ctx.listener.socket.address.getPort());
+        const buffered = http.requestReadViaAddressesForTest(
+            allocator,
+            &.{addr},
+            "/",
+            "127.0.0.1",
+            5_000,
+        );
+        defer if (buffered) |body| allocator.free(body) else |_| {};
+
+        const file = try tmp.dir.createFile(std.testing.io, "body", .{});
+        defer file.close(std.testing.io);
+        const streamed = http.writeResponseToFileSha256ForTest(allocator, response, file);
+        if (case.expected) |expected_body| {
+            try std.testing.expectEqualStrings(expected_body, try buffered);
+            var expected_digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(expected_body, &expected_digest, .{});
+            try std.testing.expectEqual(expected_digest, try streamed);
+        } else |expected_error| {
+            try std.testing.expectError(expected_error, buffered);
+            try std.testing.expectError(expected_error, streamed);
+        }
+    }
 }
 
 test "redirect locations resolve for release asset downloads" {
