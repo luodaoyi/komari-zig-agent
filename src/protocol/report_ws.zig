@@ -148,35 +148,42 @@ pub fn loop(allocator: std.mem.Allocator, cfg: config.Config, stop_requested: ?*
         };
         defer ws.close(allocator);
         startReader(allocator, ws, cfg);
-        var last_heartbeat = compat.monotonicSeconds();
+        const report_interval_ms = reportIntervalMs(cfg.interval);
+        // Leave time for the Pong before the socket's 30-second read timeout.
+        const heartbeat_interval_ms = 15 * std.time.ms_per_s;
+        var last_heartbeat_ms = compat.monotonicMilliTimestamp();
+        var last_report_ms: ?i64 = null;
 
         while (!isStopRequested(stop_requested)) {
-            const report_start_ms = compat.monotonicMilliTimestamp();
-            const now = compat.monotonicSeconds();
-            if (now - last_heartbeat >= 30) {
+            const now_ms = compat.monotonicMilliTimestamp();
+            if (remainingSleepMs(last_heartbeat_ms, heartbeat_interval_ms, now_ms) == 0) {
                 ws.writePing() catch |err| {
                     if (isStopRequested(stop_requested)) return;
                     try stdout.print("Failed to send heartbeat: {s}\n", .{@errorName(err)});
                     v2_state.resetConnectionProtocolVersion();
                     break;
                 };
-                last_heartbeat = now;
+                last_heartbeat_ms = now_ms;
             }
-            writeReportOnce(allocator, ws, cfg) catch |err| {
-                if (isStopRequested(stop_requested)) return;
-                try stdout.print("WebSocket write failed: {s}\n", .{@errorName(err)});
-                v2_state.resetConnectionProtocolVersion();
-                break;
-            };
-            if (!update_confirmed) {
-                // Pending update state is only confirmed after the replacement
-                // binary survives long enough to send a regular report.
-                update_confirmed = update.confirmPendingUpdate(allocator) catch false;
+            const report_start_ms = compat.monotonicMilliTimestamp();
+            if (last_report_ms == null or remainingSleepMs(last_report_ms.?, report_interval_ms, report_start_ms) == 0) {
+                last_report_ms = report_start_ms;
+                writeReportOnce(allocator, ws, cfg) catch |err| {
+                    if (isStopRequested(stop_requested)) return;
+                    try stdout.print("WebSocket write failed: {s}\n", .{@errorName(err)});
+                    v2_state.resetConnectionProtocolVersion();
+                    break;
+                };
+                if (!update_confirmed) {
+                    // Pending update state is only confirmed after the replacement
+                    // binary survives long enough to send a regular report.
+                    update_confirmed = update.confirmPendingUpdate(allocator) catch false;
+                }
             }
-            const sleep_ms = remainingSleepMs(
-                report_start_ms,
-                reportIntervalMs(cfg.interval),
-                compat.monotonicMilliTimestamp(),
+            const after_work_ms = compat.monotonicMilliTimestamp();
+            const sleep_ms = @min(
+                remainingSleepMs(last_report_ms.?, report_interval_ms, after_work_ms),
+                remainingSleepMs(last_heartbeat_ms, heartbeat_interval_ms, after_work_ms),
             );
             if (sleepOrStopMs(sleep_ms, stop_requested)) return;
         }
