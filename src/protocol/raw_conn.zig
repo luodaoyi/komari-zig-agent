@@ -145,7 +145,7 @@ pub const RawConn = struct {
         try net.setStreamReadTimeout(self.stream, timeout_ms);
         const old_timeout_ms = self.read_timeout_ms;
         self.read_timeout_ms = timeout_ms;
-        if (self.tls_client == null and (old_timeout_ms == 0) != (timeout_ms == 0)) {
+        if ((old_timeout_ms == 0) != (timeout_ms == 0)) {
             // Switch the I/O backend while preserving any buffered input.
             self.stream_reader.io = net.readerWithTimeout(
                 self.stream,
