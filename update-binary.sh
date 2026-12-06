@@ -50,20 +50,73 @@ case "$os_type" in
   *) die "unsupported operating system: $os_type" ;;
 esac
 
+detect_mips_endian() {
+  probe_elf="${KOMARI_ELF_PROBE_FILE:-/proc/self/exe}"
+  [ -r "$probe_elf" ] || probe_elf=/bin/sh
+  [ -r "$probe_elf" ] || probe_elf=/sbin/init
+
+  if [ -r "$probe_elf" ]; then
+    probe_header=""
+    if command -v od >/dev/null 2>&1; then
+      probe_header="$(dd if="$probe_elf" bs=1 count=6 2>/dev/null | od -An -tx1 2>/dev/null | tr -d " \t\r\n")"
+    elif command -v hexdump >/dev/null 2>&1; then
+      probe_header="$(dd if="$probe_elf" bs=1 count=6 2>/dev/null | hexdump -v -e '1/1 "%02x"' 2>/dev/null)"
+    elif [ "$(dd if="$probe_elf" bs=1 count=4 2>/dev/null | tr -d "\000" | tr "\177" "X")" = XELF ]; then
+      case "$(dd if="$probe_elf" bs=1 skip=5 count=1 2>/dev/null | tr -d "\000" | tr "\001\002" "LB")" in
+        L) printf 'le\n'; return ;;
+        B) printf 'be\n'; return ;;
+      esac
+    fi
+    case "$probe_header" in
+      7f454c46??01) printf 'le\n'; return ;;
+      7f454c46??02) printf 'be\n'; return ;;
+    esac
+  fi
+
+  if command -v lscpu >/dev/null 2>&1; then
+    case "$(LC_ALL=C lscpu 2>/dev/null | awk '/^Byte Order:/ { print $NF; exit }')" in
+      Little) printf 'le\n'; return ;;
+      Big) printf 'be\n'; return ;;
+    esac
+  fi
+  if command -v opkg >/dev/null 2>&1; then
+    case "$(opkg print-architecture 2>/dev/null || true)" in
+      *mipsel*|*mips64el*) printf 'le\n'; return ;;
+    esac
+  fi
+  if command -v dpkg >/dev/null 2>&1; then
+    case "$(dpkg --print-architecture 2>/dev/null || true)" in
+      mipsel|mips64el) printf 'le\n'; return ;;
+    esac
+  fi
+  printf 'be\n'
+}
+
 machine="$(uname -m)"
 case "$machine" in
   x86_64|amd64) arch="amd64" ;;
   i386|i486|i586|i686) arch="386" ;;
   aarch64|arm64) arch="arm64" ;;
   armv5*|armv6*|armv7*|arm*) arch="arm" ;;
-  mips) arch="mips" ;;
-  mipsel) arch="mipsel" ;;
-  mips64) arch="mips64" ;;
-  mips64el) arch="mips64el" ;;
+  mips|mipsel|mips64|mips64el) arch="$machine" ;;
   riscv64) arch="riscv64" ;;
   s390x) arch="s390x" ;;
   loongarch64|loong64) arch="loong64" ;;
   *) die "unsupported architecture: $machine" ;;
+esac
+
+case "$arch" in
+  386|arm)
+    case "$os_name" in linux|freebsd) ;; *) die "$machine not supported on $os_name" ;; esac
+    ;;
+  mips|mipsel|mips64|mips64el|riscv64|s390x|loong64)
+    [ "$os_name" = "linux" ] || die "$machine not supported on $os_name"
+    case "$arch" in
+      mips|mips64)
+        if [ "$(detect_mips_endian)" = le ]; then arch="${arch}el"; fi
+        ;;
+    esac
+    ;;
 esac
 
 download() {
@@ -176,10 +229,19 @@ try_download_binary() {
   }
   rm -f "$tdb_sums_out"
   chmod 0755 "$tdb_out"
-  "$tdb_out" --show-warning >/dev/null 2>&1 && return 0
+  if tdb_err="$("$tdb_out" --show-warning 2>&1 >/dev/null)"; then
+    return 0
+  else
+    tdb_rc=$?
+  fi
   rm -f "$tdb_out"
-  log "downloaded file failed binary preflight"
-  return 1
+  tdb_first_line="$(printf '%s\n' "$tdb_err" | head -n 1)"
+  tdb_hint=""
+  case "$tdb_rc:$tdb_err" in
+    126:*|*"Exec format error"*) tdb_hint=" (likely architecture/endianness mismatch for $os_name/$arch)" ;;
+  esac
+  printf 'WARNING: %s\n' "Downloaded file failed binary preflight for $os_name/$arch (exit $tdb_rc)${tdb_first_line:+: $tdb_first_line}$tdb_hint"
+  return 2
 }
 
 sha256_file() {
@@ -210,22 +272,25 @@ download_binary_with_fallback() {
   db_sums_url="$2"
   db_out="$3"
   if [ -n "$github_proxy" ]; then
-    try_download_binary "$(proxy_url "$github_proxy" "$db_base_url")" "$db_sums_url" "$db_out" "$(proxy_url "$github_proxy" "$db_sums_url")"
-    return
+    try_download_binary "$(proxy_url "$github_proxy" "$db_base_url")" "$db_sums_url" "$db_out" "$(proxy_url "$github_proxy" "$db_sums_url")" && return 0
+    return 1
   fi
 
   try_download_binary "$db_base_url" "$db_sums_url" "$db_out" && return 0
+  [ "$?" -ne 2 ] || return 1
   log "direct GitHub download failed, probing GitHub proxy mirrors"
 
   db_fastest_proxy="$(select_fastest_proxy_url "$db_base_url" || true)"
   if [ -n "$db_fastest_proxy" ]; then
     try_download_binary "$(proxy_url "$db_fastest_proxy" "$db_base_url")" "$db_sums_url" "$db_out" "$(proxy_url "$db_fastest_proxy" "$db_sums_url")" && return 0
+    [ "$?" -ne 2 ] || return 1
     log "fastest proxy failed, trying remaining proxy mirrors"
   fi
 
   for proxy in $(github_proxy_items); do
     [ "$proxy" = "$db_fastest_proxy" ] && continue
     try_download_binary "$(proxy_url "$proxy" "$db_base_url")" "$db_sums_url" "$db_out" "$(proxy_url "$proxy" "$db_sums_url")" && return 0
+    [ "$?" -ne 2 ] || return 1
   done
   return 1
 }

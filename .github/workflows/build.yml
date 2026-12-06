@@ -394,6 +394,23 @@ jobs:
             "${{ matrix.runner }}" ./komari-agent --show-warning
             "${{ matrix.runner }}" ./komari-agent socket-timeout-smoke
           fi
+      - name: Verify deployment script asset selection
+        env:
+          RELEASE_ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          case "$RELEASE_ARCH" in
+            amd64) machine=x86_64 ;;
+            386) machine=i686 ;;
+            arm) machine=armv7l ;;
+            arm64) machine=aarch64 ;;
+            mips|mipsel) machine=mips ;;
+            mips64|mips64el) machine=mips64 ;;
+            loong64) machine=loongarch64 ;;
+            *) machine="$RELEASE_ARCH" ;;
+          esac
+          KOMARI_ELF_PROBE_FILE="$PWD/komari-agent" \
+            bash test/script_harness.sh --check-linux-asset "$machine" "komari-agent-linux-$RELEASE_ARCH"
 
   build:
     runs-on: ubuntu-latest
