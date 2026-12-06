@@ -1,6 +1,7 @@
 const std = @import("std");
 const timing = @import("protocol_report_timing");
 const compat = @import("compat");
+const ws_client = @import("protocol_ws_client");
 
 test "wakeup returns false after a monotonic timeout" {
     const wakeup = try compat.Wakeup.init();
@@ -83,4 +84,34 @@ test "remaining report sleep uses elapsed work time" {
     try std.testing.expectEqual(@as(u64, 0), timing.remainingSleepMs(1000, 1000, 2000));
     try std.testing.expectEqual(@as(u64, 0), timing.remainingSleepMs(1000, 1000, 2500));
     try std.testing.expectEqual(@as(u64, 1000), timing.remainingSleepMs(1000, 1000, 900));
+}
+
+test "heartbeat interval leaves time for a pong before the default read timeout" {
+    try std.testing.expect(ws_client.heartbeat_interval_ms < ws_client.default_read_timeout_ms);
+}
+
+test "three-second reports keep their cadence between heartbeats" {
+    const report_ms = timing.reportIntervalMs(3);
+    const heartbeat_ms = ws_client.heartbeat_interval_ms;
+    for (0..5) |report_index| {
+        const last_report_ms: i64 = @intCast(report_index * 3_000);
+        try std.testing.expectEqual(@as(u64, 3_000), @min(
+            timing.remainingSleepMs(last_report_ms, report_ms, last_report_ms),
+            timing.remainingSleepMs(0, heartbeat_ms, last_report_ms),
+        ));
+    }
+    try std.testing.expectEqual(@as(u64, 0), timing.remainingSleepMs(0, heartbeat_ms, 15_000));
+}
+
+test "forty-five-second reports leave time for heartbeats every fifteen seconds" {
+    const report_ms = timing.reportIntervalMs(45);
+    const heartbeat_ms = ws_client.heartbeat_interval_ms;
+    for (0..3) |heartbeat_index| {
+        const last_heartbeat_ms: i64 = @intCast(heartbeat_index * 15_000);
+        try std.testing.expectEqual(@as(u64, 15_000), @min(
+            timing.remainingSleepMs(0, report_ms, last_heartbeat_ms),
+            timing.remainingSleepMs(last_heartbeat_ms, heartbeat_ms, last_heartbeat_ms),
+        ));
+    }
+    try std.testing.expectEqual(@as(u64, 0), timing.remainingSleepMs(0, report_ms, 45_000));
 }

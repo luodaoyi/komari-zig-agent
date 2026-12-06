@@ -119,6 +119,8 @@ fn writeReportMessage(
 
 pub const reportIntervalMs = timing.reportIntervalMs;
 pub const remainingSleepMs = timing.remainingSleepMs;
+// Leave time for the Pong before the default WebSocket read timeout.
+pub const heartbeat_interval_ms: u64 = ws_client.heartbeat_interval_ms;
 
 pub fn reconnectSleepSeconds(value: i32) u64 {
     return if (value <= 0) 5 else @intCast(value);
@@ -149,8 +151,6 @@ pub fn loop(allocator: std.mem.Allocator, cfg: config.Config, stop_requested: ?*
         defer ws.close(allocator);
         startReader(allocator, ws, cfg);
         const report_interval_ms = reportIntervalMs(cfg.interval);
-        // Leave time for the Pong before the socket's 30-second read timeout.
-        const heartbeat_interval_ms = 15 * std.time.ms_per_s;
         var last_heartbeat_ms = compat.monotonicMilliTimestamp();
         var last_report_ms: ?i64 = null;
 

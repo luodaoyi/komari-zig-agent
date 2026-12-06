@@ -15,6 +15,33 @@ fn nonblockingSocketPair() ![2]std.posix.fd_t {
     return fds;
 }
 
+test "updating the POSIX socket read timeout leaves the write timeout alone" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const fds = try nonblockingSocketPair();
+    defer compat.closeFd(fds[1]);
+    const raw = connect: {
+        errdefer compat.closeFd(fds[0]);
+        const stream: net.Stream = .{ .socket = .{
+            .handle = fds[0],
+            .address = net.initIp4(.{ 127, 0, 0, 1 }, 0),
+        } };
+        break :connect try raw_conn.RawConn.fromStream(std.testing.allocator, stream, "", false, false);
+    };
+    defer raw.close();
+
+    try raw.setReadTimeout(5_000);
+    try raw.setReadTimeout(40);
+    try std.testing.expectEqual(@as(u64, 40), raw.read_timeout_ms);
+    try std.testing.expectEqual(@as(u64, 0), raw.write_timeout_ms);
+
+    const start_ms = compat.monotonicMilliTimestamp();
+    try std.testing.expectError(error.ReadFailed, raw.reader().takeByte());
+    try std.testing.expectEqual(error.Timeout, raw.stream_reader.err.?);
+    const elapsed_ms = compat.monotonicMilliTimestamp() - start_ms;
+    try std.testing.expect(elapsed_ms >= 40);
+    try std.testing.expect(elapsed_ms < 2_000);
+}
+
 test "shutdown wakeup interrupts writes with a full POSIX socket send buffer" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const fds = try nonblockingSocketPair();

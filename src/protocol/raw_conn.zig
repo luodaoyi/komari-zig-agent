@@ -42,7 +42,8 @@ pub const TlsBuffers = struct {
 pub const RawConn = struct {
     allocator: std.mem.Allocator,
     stream: net.Stream,
-    timeout_ms: u64,
+    read_timeout_ms: u64,
+    write_timeout_ms: u64,
     stream_reader: net.Stream.Reader,
     stream_writer: net.Stream.Writer,
     tls_client: ?std.crypto.tls.Client = null,
@@ -129,14 +130,29 @@ pub const RawConn = struct {
         raw.* = .{
             .allocator = allocator,
             .stream = stream,
-            .timeout_ms = timeout_ms,
+            .read_timeout_ms = timeout_ms,
+            .write_timeout_ms = timeout_ms,
             .stream_reader = undefined,
             .stream_writer = undefined,
         };
-        raw.stream_reader = net.readerWithTimeout(raw.stream, &raw.socket_read_buf, &raw.timeout_ms);
-        raw.stream_writer = net.writerWithTimeout(raw.stream, raw.socket_write_buf[0..], &raw.timeout_ms);
+        raw.stream_reader = net.readerWithTimeout(raw.stream, &raw.socket_read_buf, &raw.read_timeout_ms);
+        raw.stream_writer = net.writerWithTimeout(raw.stream, &raw.socket_write_buf, &raw.write_timeout_ms);
         if (use_tls) try raw.startTls(tls_host, ignore_unsafe_cert);
         return raw;
+    }
+
+    pub fn setReadTimeout(self: *RawConn, timeout_ms: u64) !void {
+        try net.setStreamReadTimeout(self.stream, timeout_ms);
+        const old_timeout_ms = self.read_timeout_ms;
+        self.read_timeout_ms = timeout_ms;
+        if (self.tls_client == null and (old_timeout_ms == 0) != (timeout_ms == 0)) {
+            // Switch the I/O backend while preserving any buffered input.
+            self.stream_reader.io = net.readerWithTimeout(
+                self.stream,
+                &self.socket_read_buf,
+                &self.read_timeout_ms,
+            ).io;
+        }
     }
 
     pub fn startTls(self: *RawConn, tls_host: []const u8, ignore_unsafe_cert: bool) !void {
