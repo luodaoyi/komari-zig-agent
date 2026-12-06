@@ -47,7 +47,7 @@ setup_case() {
   FIXTURES="$CASE/fixtures"
   LOG="$CASE/calls.log"
   SERVICE="komari-script-test-$1"
-  ASSET="komari-agent-linux-amd64"
+  ASSET="${2:-komari-agent-linux-amd64}"
   mkdir -p "$FAKEBIN" "$INSTALL_DIR" "$FIXTURES"
   : > "$LOG"
   TEST_SERVICES="${TEST_SERVICES:-} $SERVICE"
@@ -71,11 +71,19 @@ write_bad_preflight_asset() {
   file="$1"
   cat > "$file" <<'EOF'
 #!/bin/sh
-if [ "${1:-}" = "--show-warning" ]; then exit 9; fi
+if [ "${1:-}" = "--show-warning" ]; then
+  printf 'preflight stdout\n'
+  printf '%s\n' "${SCRIPT_TEST_PREFLIGHT_ERROR:-preflight stderr}" 'second stderr line' >&2
+  exit "${SCRIPT_TEST_PREFLIGHT_RC:-9}"
+fi
 exit 0
 EOF
   chmod 0755 "$file"
   sha256sum "$file" | awk -v name="$ASSET" '{print $1 "  " name}' > "$FIXTURES/SHA256SUMS"
+}
+
+write_fake_elf_header() {
+  printf '\177ELF%b%b' "\\00$2" "\\00$3" > "$1"
 }
 
 write_bad_checksum() {
@@ -180,8 +188,8 @@ EOF
   cat > "$FAKEBIN/uname" <<'EOF'
 #!/bin/sh
 case "${1:-}" in
-  -s|"") printf 'Linux\n' ;;
-  -m) printf 'x86_64\n' ;;
+  -s|"") printf '%s\n' "${SCRIPT_TEST_UNAME_S:-Linux}" ;;
+  -m) printf '%s\n' "${SCRIPT_TEST_UNAME_M:-x86_64}" ;;
   *) exec /usr/bin/uname "$@" ;;
 esac
 EOF
@@ -214,6 +222,11 @@ run_env() {
     SCRIPT_TEST_LOG="$LOG" \
     SCRIPT_TEST_FIXTURES="$FIXTURES" \
     SCRIPT_TEST_ASSET="$ASSET" \
+    SCRIPT_TEST_UNAME_S="${SCRIPT_TEST_UNAME_S:-Linux}" \
+    SCRIPT_TEST_UNAME_M="${SCRIPT_TEST_UNAME_M:-x86_64}" \
+    KOMARI_ELF_PROBE_FILE="${KOMARI_ELF_PROBE_FILE:-}" \
+    SCRIPT_TEST_PREFLIGHT_ERROR="${SCRIPT_TEST_PREFLIGHT_ERROR:-}" \
+    SCRIPT_TEST_PREFLIGHT_RC="${SCRIPT_TEST_PREFLIGHT_RC:-9}" \
     SCRIPT_TEST_DIRECT_BINARY_FAIL="${SCRIPT_TEST_DIRECT_BINARY_FAIL:-0}" \
     SCRIPT_TEST_DIRECT_SUMS_FAIL="${SCRIPT_TEST_DIRECT_SUMS_FAIL:-0}" \
     SCRIPT_TEST_DIRECT_BINARY_SLOW="${SCRIPT_TEST_DIRECT_BINARY_SLOW:-0}" \
@@ -226,8 +239,129 @@ run_env() {
     HOME="${SCRIPT_TEST_HOME:-${HOME:-/tmp}}" \
     XDG_CONFIG_HOME="${SCRIPT_TEST_XDG_CONFIG_HOME:-}" \
     XDG_DATA_HOME="${SCRIPT_TEST_XDG_DATA_HOME:-}" \
-    PATH="$FAKEBIN:/usr/sbin:/usr/bin:/sbin:/bin" \
+    PATH="$FAKEBIN:${SCRIPT_TEST_SYSTEM_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}" \
     "$@"
+}
+
+run_release_script() {
+  case "$1" in
+    install.sh)
+      run_env sh "$ROOT/$1" --install-dir "$INSTALL_DIR" --install-service-name "$SERVICE" -e http://server -t token
+      ;;
+    replace.sh|update-binary.sh)
+      run_env sh "$ROOT/$1" --binary "$INSTALL_DIR/agent" --service "$SERVICE"
+      ;;
+  esac
+}
+
+check_asset_selection() (
+  SCRIPT_TEST_UNAME_S="$1"
+  SCRIPT_TEST_UNAME_M="$2"
+  expected_asset="$3"
+  shift 3
+  for asset_script do
+    setup_case "asset-$SCRIPT_TEST_UNAME_S-$SCRIPT_TEST_UNAME_M-$expected_asset-${asset_script%.sh}" "$expected_asset"
+    # Stop at preflight so foreign-OS cases never configure services on the host.
+    write_bad_preflight_asset "$FIXTURES/$ASSET"
+    if run_release_script "$asset_script" > "$CASE/output" 2>&1 ||
+      ! grep -Fx "curl https://github.com/luodaoyi/komari-zig-agent/releases/latest/download/$ASSET" "$LOG" >/dev/null ||
+      ! assert_file_contains "$CASE/output" 'exit 9): preflight stderr'; then
+      printf '%s failed to select %s for %s %s\n' "$asset_script" "$ASSET" "$SCRIPT_TEST_UNAME_S" "$SCRIPT_TEST_UNAME_M" >&2
+      cat "$CASE/output" "$LOG" >&2
+      return 1
+    fi
+  done
+)
+
+check_linux_asset() {
+  check_asset_selection Linux "$1" "$2" install.sh replace.sh update-binary.sh
+}
+
+test_mips_asset_selection() {
+  write_fake_elf_header "$BASE/elf32-le" 1 1
+  write_fake_elf_header "$BASE/elf32-be" 1 2
+  write_fake_elf_header "$BASE/elf64-le" 2 1
+  write_fake_elf_header "$BASE/elf64-be" 2 2
+  KOMARI_ELF_PROBE_FILE="$BASE/elf32-le" check_linux_asset mips komari-agent-linux-mipsel &&
+    KOMARI_ELF_PROBE_FILE="$BASE/elf32-be" check_linux_asset mips komari-agent-linux-mips &&
+    KOMARI_ELF_PROBE_FILE="$BASE/elf64-le" check_linux_asset mips64 komari-agent-linux-mips64el &&
+    KOMARI_ELF_PROBE_FILE="$BASE/elf64-be" check_linux_asset mips64 komari-agent-linux-mips64 &&
+    KOMARI_ELF_PROBE_FILE="$BASE/elf32-be" check_linux_asset mipsel komari-agent-linux-mipsel &&
+    KOMARI_ELF_PROBE_FILE="$BASE/elf64-be" check_linux_asset mips64el komari-agent-linux-mips64el
+}
+
+test_mips_probe_fallbacks() (
+  SCRIPT_TEST_SYSTEM_PATH="$BASE/mips-probe-tools"
+  mkdir -p "$SCRIPT_TEST_SYSTEM_PATH"
+  host_sh=$(command -v sh) || return 1
+  for tool in sh awk chmod cp dd dirname grep head mkdir rm sha256sum tr; do
+    tool_path=$(command -v "$tool") || return 1
+    printf '#!%s\nexec "%s" "$@"\n' "$host_sh" "$tool_path" > "$SCRIPT_TEST_SYSTEM_PATH/$tool" || return 1
+    chmod 0755 "$SCRIPT_TEST_SYSTEM_PATH/$tool" || return 1
+  done
+  write_fake_elf_header "$BASE/fallback-le" 2 1
+  write_fake_elf_header "$BASE/fallback-be" 2 2
+  KOMARI_ELF_PROBE_FILE="$BASE/fallback-le" check_linux_asset mips64 komari-agent-linux-mips64el || return 1
+  cat > "$SCRIPT_TEST_SYSTEM_PATH/opkg" <<'EOF'
+#!/bin/sh
+[ "$*" = print-architecture ] || exit 1
+printf 'arch all 1\narch mipsel_24kc 10\n'
+EOF
+  chmod 0755 "$SCRIPT_TEST_SYSTEM_PATH/opkg"
+  printf 'not an ELF file\n' > "$BASE/fallback-opkg"
+  KOMARI_ELF_PROBE_FILE="$BASE/fallback-be" check_linux_asset mips64 komari-agent-linux-mips64 &&
+    KOMARI_ELF_PROBE_FILE="$BASE/fallback-opkg" check_linux_asset mips komari-agent-linux-mipsel
+)
+
+test_linux_asset_matrix() {
+  check_linux_asset i586 komari-agent-linux-386 &&
+    check_linux_asset armv5tel komari-agent-linux-arm &&
+    check_linux_asset armv7l komari-agent-linux-arm &&
+    check_linux_asset aarch64 komari-agent-linux-arm64 &&
+    check_linux_asset riscv64 komari-agent-linux-riscv64 &&
+    check_linux_asset s390x komari-agent-linux-s390x &&
+    check_linux_asset loongarch64 komari-agent-linux-loong64
+}
+
+test_non_linux_asset_matrix() {
+  check_asset_selection FreeBSD x86_64 komari-agent-freebsd-amd64 install.sh update-binary.sh &&
+    check_asset_selection FreeBSD i386 komari-agent-freebsd-386 install.sh update-binary.sh &&
+    check_asset_selection FreeBSD armv7 komari-agent-freebsd-arm install.sh update-binary.sh &&
+    check_asset_selection Darwin arm64 komari-agent-darwin-arm64 install.sh update-binary.sh
+}
+
+check_unsupported_target() (
+  setup_case "unsupported-$1-$2-${3%.sh}"
+  if SCRIPT_TEST_UNAME_S="$1" SCRIPT_TEST_UNAME_M="$2" run_release_script "$3" > "$CASE/output" 2>&1 ||
+    ! assert_file_contains "$CASE/output" "$4" || [ -s "$LOG" ]; then
+    printf '%s accepted unsupported target %s %s or emitted the wrong diagnostic\n' "$3" "$1" "$2" >&2
+    cat "$CASE/output" "$LOG" >&2
+    return 1
+  fi
+)
+
+test_unsupported_os_arch_pairs() {
+  for target_script in install.sh update-binary.sh; do
+    for machine in mips riscv64; do
+      check_unsupported_target FreeBSD "$machine" "$target_script" 'not supported on freebsd' || return 1
+    done
+    for machine in i386 armv7 mips; do
+      check_unsupported_target Darwin "$machine" "$target_script" 'not supported on darwin' || return 1
+    done
+  done
+  check_unsupported_target FreeBSD x86_64 replace.sh 'supports Linux/OpenWrt only' &&
+    check_unsupported_target Darwin arm64 replace.sh 'supports Linux/OpenWrt only'
+}
+
+assert_preflight_diagnostic() {
+  assert_file_contains "$CASE/output" "failed binary preflight for linux/amd64 (exit $1): $2" &&
+    assert_file_not_contains "$CASE/output" 'second stderr line' &&
+    assert_file_not_contains "$CASE/output" 'preflight stdout'
+}
+
+assert_direct_download_only() {
+  release_url="https://github.com/luodaoyi/komari-zig-agent/releases/latest/download"
+  [ "$(grep '^curl ' "$LOG")" = "$(printf 'curl %s/%s\ncurl %s/SHA256SUMS\n' "$release_url" "$ASSET" "$release_url")" ]
 }
 
 test_install_direct_success() {
@@ -299,10 +433,13 @@ test_install_checksum_failure() {
 test_install_preflight_failure() {
   setup_case install_preflight_fail
   write_bad_preflight_asset "$FIXTURES/$ASSET"
-  if run_env sh "$ROOT/install.sh" --install-dir "$INSTALL_DIR" --install-service-name "$SERVICE" -e http://server -t token >/dev/null 2>&1; then
+  if run_release_script install.sh > "$CASE/output" 2>&1; then
     return 1
   fi
-  [ ! -f "$INSTALL_DIR/agent" ]
+  [ ! -f "$INSTALL_DIR/agent" ] &&
+    assert_preflight_diagnostic 9 'preflight stderr' &&
+    assert_file_not_contains "$CASE/output" 'likely architecture/endianness mismatch' &&
+    assert_direct_download_only
 }
 
 test_replace_direct_success() {
@@ -368,11 +505,14 @@ test_replace_preflight_failure_keeps_old() {
   printf 'old-agent\n' > "$target"
   chmod 0755 "$target"
   write_bad_preflight_asset "$FIXTURES/$ASSET"
-  if run_env sh "$ROOT/replace.sh" --binary "$target" --service "$SERVICE" >/dev/null 2>&1; then
+  if SCRIPT_TEST_PREFLIGHT_RC=126 run_release_script replace.sh > "$CASE/output" 2>&1; then
     return 1
   fi
   assert_file_contains "$target" "old-agent" &&
-    assert_file_not_contains "$target" "komari test agent"
+    assert_file_not_contains "$target" "komari test agent" &&
+    assert_preflight_diagnostic 126 'preflight stderr' &&
+    assert_file_contains "$CASE/output" 'likely architecture/endianness mismatch for linux/amd64' &&
+    assert_direct_download_only
 }
 
 test_replace_start_failure_leaves_new_no_backup() {
@@ -494,13 +634,32 @@ test_update_binary_preflight_failure_keeps_old_no_backup() {
   printf 'old-agent\n' > "$target"
   chmod 0755 "$target"
   write_bad_preflight_asset "$FIXTURES/$ASSET"
-  if run_env sh "$ROOT/update-binary.sh" --binary "$target" --service "$SERVICE" >/dev/null 2>&1; then
+  if SCRIPT_TEST_PREFLIGHT_ERROR='Exec format error' run_release_script update-binary.sh > "$CASE/output" 2>&1; then
     return 1
   fi
   assert_file_contains "$target" "old-agent" &&
     assert_file_not_contains "$target" "komari test agent" &&
-    assert_no_backup_files "$INSTALL_DIR"
+    assert_no_backup_files "$INSTALL_DIR" &&
+    assert_preflight_diagnostic 9 'Exec format error' &&
+    assert_file_contains "$CASE/output" 'likely architecture/endianness mismatch for linux/amd64' &&
+    assert_direct_download_only
 }
+
+test_preflight_failure_stops_mirror_fallback() (
+  KOMARI_GITHUB_PROXIES='https://mirror-one.invalid https://mirror-two.invalid'
+  export KOMARI_GITHUB_PROXIES
+  for mirror_script in install.sh replace.sh update-binary.sh; do
+    setup_case "mirror-preflight-${mirror_script%.sh}"
+    write_bad_preflight_asset "$FIXTURES/$ASSET"
+    if SCRIPT_TEST_DIRECT_BINARY_FAIL=1 run_release_script "$mirror_script" > "$CASE/output" 2>&1; then
+      return 1
+    fi
+    assert_preflight_diagnostic 9 'preflight stderr' || return 1
+    if grep -F 'curl-args -fL ' "$LOG" | grep -F 'https://mirror-two.invalid/' >/dev/null; then
+      return 1
+    fi
+  done
+)
 
 test_update_binary_restart_failure_leaves_new_no_backup() {
   setup_case update_binary_restart_fail
@@ -530,6 +689,12 @@ run_test() {
 
 mkdir -p "$BASE"
 
+if [ "${1:-}" = --check-linux-asset ]; then
+  check_linux_asset "$2" "$3"
+  printf 'ok - all deployment scripts selected %s for Linux %s\n' "$3" "$2"
+  exit 0
+fi
+
 run_test test_install_direct_success
 run_test test_install_systemd_user_success
 run_test test_install_proxy_fallback_success
@@ -553,6 +718,12 @@ run_test test_update_binary_systemd_discovery_preserves_service
 run_test test_update_binary_checksum_failure_keeps_old_no_backup
 run_test test_update_binary_preflight_failure_keeps_old_no_backup
 run_test test_update_binary_restart_failure_leaves_new_no_backup
+run_test test_mips_asset_selection
+run_test test_mips_probe_fallbacks
+run_test test_linux_asset_matrix
+run_test test_non_linux_asset_matrix
+run_test test_unsupported_os_arch_pairs
+run_test test_preflight_failure_stops_mirror_fallback
 
 printf 'script tests: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
