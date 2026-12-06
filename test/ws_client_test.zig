@@ -4,6 +4,80 @@ const compat = @import("compat");
 const net = @import("net");
 const ws_client = @import("protocol_ws_client");
 
+test "websocket read timeout has a default independent of the HTTP timeout" {
+    try std.testing.expectEqual(@as(u64, 45_000), ws_client.readTimeoutMsForConfig(.{
+        .timeout_ms = 400,
+    }));
+    try std.testing.expectEqual(@as(u64, 3_000), ws_client.readTimeoutMsForConfig(.{
+        .timeout_ms = 400,
+        .ws_read_timeout_ms = 3_000,
+    }));
+}
+
+test "websocket reads a frame after the HTTP timeout elapses" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const address = net.initIp4(.{ 127, 0, 0, 1 }, 0);
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    const cfg = .{
+        .timeout_ms = 400,
+        .ws_read_timeout_ms = 3_000,
+        .ignore_unsafe_cert = false,
+        .custom_dns = "",
+        .cf_access_client_id = "",
+        .cf_access_client_secret = "",
+    };
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "ws://127.0.0.1:{d}/", .{
+        listener.socket.address.getPort(),
+    });
+    var server = try io.concurrent(sendDelayedFrame, .{ &listener, allocator });
+    errdefer server.cancel(io) catch |err| {
+        if (err != error.Canceled) std.debug.print("WebSocket test peer: {t}\n", .{err});
+    };
+
+    const client = try ws_client.connect(allocator, url, cfg);
+    defer client.close(allocator);
+    try std.testing.expectEqual(@as(u64, cfg.timeout_ms), client.raw.?.write_timeout_ms);
+    const frame = try client.readFrame(allocator);
+    defer frame.deinit(client, allocator);
+    try std.testing.expectEqual(@as(u8, 1), frame.opcode);
+    try std.testing.expectEqualStrings("hello", frame.payload);
+    try server.await(io);
+}
+
+fn sendDelayedFrame(listener: *std.Io.net.Server, allocator: std.mem.Allocator) !void {
+    const io = std.testing.io;
+    const stream = try listener.accept(io);
+    defer stream.close(io);
+    var read_buf: [1024]u8 = undefined;
+    var reader = stream.reader(io, &read_buf);
+    const key_header = "Sec-WebSocket-Key: ";
+    var accept: ?[]u8 = null;
+    defer if (accept) |value| allocator.free(value);
+    while (true) {
+        const line = try reader.interface.takeDelimiterInclusive('\n');
+        if (std.mem.eql(u8, line, "\r\n")) break;
+        if (accept == null and std.mem.startsWith(u8, line, key_header)) {
+            const nonce = std.mem.trimEnd(u8, line[key_header.len..], "\r\n");
+            accept = try ws_client.expectedAcceptForTest(allocator, nonce);
+        }
+    }
+
+    var write_buf: [256]u8 = undefined;
+    var writer = stream.writer(io, &write_buf);
+    try writer.interface.print(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+            "Sec-WebSocket-Accept: {s}\r\n\r\n",
+        .{accept orelse return error.MissingWebSocketKey},
+    );
+    try writer.interface.flush();
+    try io.sleep(.fromMilliseconds(700), .awake);
+    try writer.interface.writeAll("\x81\x05hello");
+    try writer.interface.flush();
+}
+
 test "websocket url parser handles defaults explicit ports and ipv6" {
     const plain = try ws_client.parseUrl("ws://panel.example/api/clients/report?token=tok");
     try std.testing.expectEqualStrings("panel.example", plain.host);

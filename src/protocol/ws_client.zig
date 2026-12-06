@@ -6,6 +6,9 @@ const idna = @import("idna");
 const raw_conn = @import("raw_conn.zig");
 const compat = @import("compat");
 
+pub const default_read_timeout_ms: u64 = 45_000;
+pub const heartbeat_interval_ms: u64 = 15 * std.time.ms_per_s;
+
 /// Websocket client, framing, and buffer-pool management for agent links.
 pub const Target = struct {
     host: []const u8,
@@ -165,6 +168,11 @@ const FrameBufferPool = struct {
     }
 };
 
+pub fn readTimeoutMsForConfig(cfg: anytype) u64 {
+    if (@hasField(@TypeOf(cfg), "ws_read_timeout_ms")) return cfg.ws_read_timeout_ms;
+    return default_read_timeout_ms;
+}
+
 pub fn connect(allocator: std.mem.Allocator, url: []const u8, cfg: anytype) !*Client {
     const ascii_url = try idna.convertUrlToAscii(allocator, url);
     defer allocator.free(ascii_url);
@@ -233,13 +241,13 @@ fn connectRaw(allocator: std.mem.Allocator, url: []const u8, cfg: anytype, deadl
     const scheme = if (target.tls) "wss" else "ws";
     const family = http.dashboardAddressFamily(cfg);
     // Terminal uses cancellable Zig I/O instead of platform socket timeouts.
-    const timeout_ms = if (terminal) 0 else http.timeoutMsForConfig(cfg);
+    const connect_timeout_ms = if (terminal) 0 else http.timeoutMsForConfig(cfg);
     debug.log("websocket transport connect start host={s} port={d} tls={}", .{ target.host, target.port, target.tls });
 
     const proxy_url = try http.processProxyUrl(allocator, scheme, target.host, target.port);
     defer if (proxy_url) |value| allocator.free(value);
     if (proxy_url != null) {
-        const raw_http = try http.connectRawHttp(allocator, scheme, target.host, target.port, target.tls, cfg.ignore_unsafe_cert, cfg.custom_dns, family, timeout_ms);
+        const raw_http = try http.connectRawHttp(allocator, scheme, target.host, target.port, target.tls, cfg.ignore_unsafe_cert, cfg.custom_dns, family, connect_timeout_ms);
         return finishConnectHandshake(allocator, url, target, cfg, raw_http, terminal);
     }
 
@@ -254,7 +262,7 @@ fn connectRaw(allocator: std.mem.Allocator, url: []const u8, cfg: anytype, deadl
         if (!raw_conn.familyMatches(addr, family)) continue;
         var addr_buf: [96]u8 = undefined;
         const addr_text = raw_conn.formatAddress(&addr_buf, addr);
-        const conn = raw_conn.RawConn.connectResolved(allocator, addr, target.host, target.tls, cfg.ignore_unsafe_cert, timeout_ms) catch |err| {
+        const conn = raw_conn.RawConn.connectResolved(allocator, addr, target.host, target.tls, cfg.ignore_unsafe_cert, connect_timeout_ms) catch |err| {
             if (err == error.Canceled) return err;
             last_err = err;
             debug.log("websocket tcp/tls failed via {s}: {s}", .{ addr_text, @errorName(err) });
@@ -300,7 +308,10 @@ fn finishConnectHandshake(allocator: std.mem.Allocator, url: []const u8, target:
     try raw.flush();
     if (!terminal) debug.log("websocket upgrade request sent", .{});
     try readHandshake(raw.reader(), nonce, allocator, terminal);
-    if (!terminal) debug.log("websocket handshake accepted", .{});
+    if (!terminal) {
+        try raw.setReadTimeout(readTimeoutMsForConfig(cfg));
+        debug.log("websocket handshake accepted", .{});
+    }
     const client = try allocator.create(Client);
     client.* = .{ .raw = raw, .track_write = terminal };
     if (raw_http.proxy_authorization) |authorization| allocator.free(authorization);

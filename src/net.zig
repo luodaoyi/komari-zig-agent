@@ -393,34 +393,41 @@ fn checkFcntl(result: c_int) !void {
     if (result < 0) return std.posix.unexpectedErrno(std.posix.errno(result));
 }
 
+const SocketOptions = if (builtin.os.tag == .windows) std.os.windows.ws2_32.SO else std.posix.SO;
+
+pub fn setStreamReadTimeout(stream: Stream, timeout_ms: u64) !void {
+    try setStreamTimeout(stream, timeout_ms, SocketOptions.RCVTIMEO);
+}
+
 fn setStreamTimeouts(stream: Stream, timeout_ms: u64) !void {
-    switch (builtin.os.tag) {
-        .windows => {
-            const ms: std.os.windows.DWORD = @intCast(@min(timeout_ms, std.math.maxInt(u32)));
-            const ws2_32 = std.os.windows.ws2_32;
-            for ([_]c_int{ ws2_32.SO.RCVTIMEO, ws2_32.SO.SNDTIMEO }) |option| {
-                if (Winsock.setsockopt(
-                    stream.socket.handle,
-                    ws2_32.SOL.SOCKET,
-                    option,
-                    std.mem.asBytes(&ms),
-                    @sizeOf(@TypeOf(ms)),
-                ) != 0) return Winsock.unexpected(Winsock.WSAGetLastError());
-            }
-        },
-        .linux => {
-            // SO_{RCV,SND}TIMEO use the kernel's legacy long/long ABI on
-            // 32-bit Linux. Zig 0.16's std.posix.timeval is time64 there and
-            // is rejected with EDOM (TimeoutTooBig), notably on MIPS/OpenWrt.
-            const tv = timeoutToLinuxSocketTimeval(timeout_ms);
-            try std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv));
-            try std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv));
-        },
-        else => {
-            const tv = timeoutToTimeval(timeout_ms);
-            try std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv));
-            try std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv));
-        },
+    try setStreamReadTimeout(stream, timeout_ms);
+    try setStreamTimeout(stream, timeout_ms, SocketOptions.SNDTIMEO);
+}
+
+fn setStreamTimeout(stream: Stream, timeout_ms: u64, comptime option: comptime_int) !void {
+    if (builtin.os.tag == .windows) {
+        const ms: std.os.windows.DWORD = @intCast(@min(timeout_ms, std.math.maxInt(u32)));
+        if (Winsock.setsockopt(
+            stream.socket.handle,
+            std.os.windows.ws2_32.SOL.SOCKET,
+            option,
+            std.mem.asBytes(&ms),
+            @sizeOf(@TypeOf(ms)),
+        ) != 0) return Winsock.unexpected(Winsock.WSAGetLastError());
+    } else {
+        // SO_{RCV,SND}TIMEO use the kernel's legacy long/long ABI on
+        // 32-bit Linux. Zig 0.16's std.posix.timeval is time64 there and
+        // is rejected with EDOM (TimeoutTooBig), notably on MIPS/OpenWrt.
+        const tv = if (builtin.os.tag == .linux)
+            timeoutToLinuxSocketTimeval(timeout_ms)
+        else
+            timeoutToTimeval(timeout_ms);
+        try std.posix.setsockopt(
+            stream.socket.handle,
+            std.posix.SOL.SOCKET,
+            option,
+            std.mem.asBytes(&tv),
+        );
     }
 }
 
