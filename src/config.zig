@@ -14,6 +14,7 @@ pub const Config = struct {
     auto_discovery_key: []const u8 = "",
     disable_auto_update: bool = false,
     disable_web_ssh: bool = false,
+    disable_smokeping: bool = false,
     memory_mode_available: bool = false,
     token: []const u8 = "",
     endpoint: []const u8 = "",
@@ -54,6 +55,7 @@ pub const Config = struct {
         const object = parsed.value.object;
         try setStringJson(allocator, object, "auto_discovery_key", &self.auto_discovery_key);
         try setBoolJson(object, "disable_auto_update", &self.disable_auto_update);
+        try setBoolJson(object, "disable_smokeping", &self.disable_smokeping);
         applyFailClosedWebSshPair(
             failClosedWebSshJson(object, "enable_web_ssh", true),
             failClosedWebSshJson(object, "disable_web_ssh", false),
@@ -98,6 +100,7 @@ pub const Config = struct {
     pub fn loadEnv(self: *Config, allocator: std.mem.Allocator) !void {
         try setStringEnv(allocator, "AGENT_AUTO_DISCOVERY_KEY", &self.auto_discovery_key);
         setBoolEnv("AGENT_DISABLE_AUTO_UPDATE", &self.disable_auto_update);
+        setBoolEnv("AGENT_DISABLE_SMOKEPING", &self.disable_smokeping);
         applyFailClosedWebSshPair(
             failClosedWebSshEnv("AGENT_ENABLE_WEB_SSH", true),
             failClosedWebSshEnv("AGENT_DISABLE_WEB_SSH", false),
@@ -202,6 +205,8 @@ pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !Config
             cfg.config_file = try allocator.dupe(u8, v);
         } else if (boolOptionValue(arg, "--disable-auto-update")) |v| {
             cfg.disable_auto_update = v;
+        } else if (boolOptionValue(arg, "--disable-smokeping")) |v| {
+            cfg.disable_smokeping = v;
         } else if (optionValue(arg, "--enable-web-ssh")) |v| {
             cfg.disable_web_ssh = parseFailClosedWebSsh(v, true);
         } else if (optionValue(arg, "--disable-web-ssh")) |v| {
@@ -230,6 +235,8 @@ pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !Config
             if (nextValue(args, &i)) |v| cfg.auto_discovery_key = try allocator.dupe(u8, v);
         } else if (std.mem.eql(u8, arg, "--disable-auto-update")) {
             cfg.disable_auto_update = true;
+        } else if (std.mem.eql(u8, arg, "--disable-smokeping")) {
+            cfg.disable_smokeping = true;
         } else if (std.mem.eql(u8, arg, "--enable-web-ssh")) {
             cfg.disable_web_ssh = false;
         } else if (std.mem.eql(u8, arg, "--disable-web-ssh")) {

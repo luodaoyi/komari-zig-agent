@@ -10,6 +10,7 @@ const ip = @import("protocol/ip.zig");
 const netstatic = @import("report_netstatic");
 const net = @import("net");
 const ping = @import("protocol/ping.zig");
+const smokeping = @import("protocol/smokeping.zig");
 const report_ws = @import("protocol/report_ws.zig");
 const v2_state = @import("protocol/v2_state.zig");
 const update = @import("update.zig");
@@ -55,6 +56,7 @@ fn runAgent(init: std.process.Init.Minimal) !void {
     const args = try args_list.toOwnedSlice(config_allocator);
 
     if (try runPingDiagnostic(allocator, args)) return;
+    if (try smokeping.runCliDiagnostic(allocator, args)) return;
 
     var cfg = try config.parseArgs(config_allocator, args);
     try cfg.loadEnv(config_allocator);
@@ -164,6 +166,7 @@ fn runAgent(init: std.process.Init.Minimal) !void {
     if (shutdown_requested.load(.acquire)) return;
     config_shared_with_workers = true;
     startBasicInfoLoop(allocator, cfg, basic_info_flow.shouldStartBackgroundLoopImmediately(startup_outcome));
+    smokeping.startBackground(allocator, cfg);
 
     if (shutdown_requested.load(.acquire)) return;
 
