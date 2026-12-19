@@ -3,7 +3,8 @@ const builtin = @import("builtin");
 const compat = @import("compat");
 const debug = @import("debug");
 const http = @import("http.zig");
-const ping = @import("ping.zig");
+const http_url = @import("http/url.zig");
+const ping_burst = @import("ping_burst.zig");
 
 const worker_stack_size: usize = if (builtin.mode == .Debug) 4 * 1024 * 1024 else 1024 * 1024;
 
@@ -74,7 +75,7 @@ pub fn allocIngestJson(
     allocator: std.mem.Allocator,
     target_id: []const u8,
     ts: i64,
-    burst: ping.BurstResult,
+    burst: ping_burst.BurstResult,
 ) ![]u8 {
     var out = std.Io.Writer.Allocating.init(allocator);
     defer out.deinit();
@@ -107,7 +108,7 @@ pub fn runCliDiagnostic(allocator: std.mem.Allocator, args: []const []const u8) 
     const host = args[3];
     const pings_count: u32 = if (args.len >= 5) std.fmt.parseInt(u32, args[4], 10) catch 20 else 20;
     const custom_dns = if (args.len >= 6) args[5] else "";
-    const burst = try ping.measureBurstMs(allocator, proto, host, 0, pings_count, 100, 2000, custom_dns);
+    const burst = try ping_burst.measureBurstMs(allocator, proto, host, 0, pings_count, 100, 2000, custom_dns);
     defer burst.deinit(allocator);
     const json = try allocIngestJson(allocator, "cli-test", alignedBucketTs(compat.unixTimestamp(), 60), burst);
     defer allocator.free(json);
@@ -157,7 +158,7 @@ fn runLoop(allocator: std.mem.Allocator, cfg: anytype) void {
             // Mark bucket before probing so a transient ingest error does not tight-loop.
             recordLastBucket(allocator, &last_buckets, t.id, bucket_ts) catch {};
 
-            const burst = ping.measureBurstMs(
+            const burst = ping_burst.measureBurstMs(
                 allocator,
                 t.probe_type,
                 t.host,
@@ -201,7 +202,7 @@ fn fetchTargets(allocator: std.mem.Allocator, cfg: anytype) ![]Target {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const url = try http.smokepingTargetsUrl(scratch, cfg.endpoint, cfg.token);
+    const url = try http_url.smokepingTargetsUrl(scratch, cfg.endpoint, cfg.token);
     const body = try http.getReadCfg(scratch, url, cfg);
     return parseTargetsJson(allocator, body);
 }
@@ -211,12 +212,12 @@ fn postBurstResult(
     cfg: anytype,
     target_id: []const u8,
     ts: i64,
-    burst: ping.BurstResult,
+    burst: ping_burst.BurstResult,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const url = try http.smokepingIngestUrl(scratch, cfg.endpoint, cfg.token);
+    const url = try http_url.smokepingIngestUrl(scratch, cfg.endpoint, cfg.token);
     const payload = try allocIngestJson(scratch, target_id, ts, burst);
     const resp = try http.postJsonRead(scratch, url, payload, cfg);
     debug.log("smokeping ingested {s} ts={d} loss={d}/{d} resp_bytes={d}", .{

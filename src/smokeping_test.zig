@@ -1,7 +1,9 @@
 const std = @import("std");
+const net = @import("net");
 const smokeping = @import("protocol/smokeping.zig");
 const ping = @import("protocol/ping.zig");
-const http = @import("protocol/http.zig");
+const ping_burst = @import("protocol/ping_burst.zig");
+const http_url = @import("protocol/http/url.zig");
 
 test "alignedBucketTs snaps timestamps to step boundaries" {
     try std.testing.expectEqual(@as(i64, 1700000100), smokeping.alignedBucketTs(1700000159, 60));
@@ -35,11 +37,11 @@ test "allocIngestJson serializes sub-ms rtts and loss" {
 }
 
 test "smokeping plugin urls match plugin routes" {
-    const t_url = try http.smokepingTargetsUrl(std.testing.allocator, "https://nz2.011f.com/", "tok123");
+    const t_url = try http_url.smokepingTargetsUrl(std.testing.allocator, "https://nz2.011f.com/", "tok123");
     defer std.testing.allocator.free(t_url);
     try std.testing.expectEqualStrings("https://nz2.011f.com/api/plugin/smokeping/targets?token=tok123", t_url);
 
-    const i_url = try http.smokepingIngestUrl(std.testing.allocator, "https://nz2.011f.com", "tok123");
+    const i_url = try http_url.smokepingIngestUrl(std.testing.allocator, "https://nz2.011f.com", "tok123");
     defer std.testing.allocator.free(i_url);
     try std.testing.expectEqualStrings("https://nz2.011f.com/api/plugin/smokeping/ingest?token=tok123", i_url);
 }
@@ -47,4 +49,49 @@ test "smokeping plugin urls match plugin routes" {
 test "normalizePingType supports icmp6" {
     try std.testing.expectEqualStrings("icmp6", ping.normalizePingTypeForTest("icmp6").?);
     try std.testing.expectEqualStrings("icmp6", ping.normalizePingTypeForTest("icmpv6").?);
+}
+
+test "measureBurstMs counts invalid tcp port as full loss" {
+    const res = try ping_burst.measureBurstMs(std.testing.allocator, "tcp", "127.0.0.1:notaport", 0, 2, 0, 500, "");
+    defer res.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u32, 2), res.pings);
+    try std.testing.expectEqual(@as(u32, 2), res.loss);
+    try std.testing.expectEqual(@as(usize, 0), res.rtts.len);
+}
+
+fn serveInvalidHttpReplies(io: std.Io, listener: *std.Io.net.Server, served: *std.Io.Event) !void {
+    var peers: [2]std.Io.net.Stream = undefined;
+    var accepted: usize = 0;
+    defer for (peers[0..accepted]) |peer| peer.close(io);
+    for (&peers) |*peer| {
+        peer.* = try listener.accept(io);
+        accepted += 1;
+        var buffer: [64]u8 = undefined;
+        var output = peer.writer(io, &buffer);
+        try output.interface.writeAll("NOT_HTTP_STATUS\r\n\r\n");
+        try output.interface.flush();
+    }
+    served.set(io);
+    var done: std.Io.Event = .unset;
+    try done.wait(io);
+}
+
+test "measureBurstMs treats invalid HTTP status line (-1 sentinel) as loss" {
+    const io = std.testing.io;
+    const addr = net.initIp4(.{ 127, 0, 0, 1 }, 0);
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+
+    var served: std.Io.Event = .unset;
+    var server = try io.concurrent(serveInvalidHttpReplies, .{ io, &listener, &served });
+    defer server.cancel(io) catch {};
+
+    const port = listener.socket.address.getPort();
+    const res = try ping_burst.measureBurstMs(std.testing.allocator, "http", "127.0.0.1", port, 2, 0, 1000, "");
+    defer res.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u32, 2), res.pings);
+    try std.testing.expectEqual(@as(u32, 2), res.loss);
+    try std.testing.expectEqual(@as(usize, 0), res.rtts.len);
+
+    try served.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
 }

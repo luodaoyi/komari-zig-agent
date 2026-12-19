@@ -16,24 +16,14 @@ pub const TcpTarget = struct {
     port: []const u8,
 };
 
-const PingKind = enum {
+pub const PingKind = enum {
     tcp,
     http,
     icmp,
     icmp6,
 };
 
-pub const BurstResult = struct {
-    pings: u32,
-    loss: u32,
-    rtts: []f64,
-
-    pub fn deinit(self: BurstResult, allocator: std.mem.Allocator) void {
-        allocator.free(self.rtts);
-    }
-};
-
-const IcmpMode = enum {
+pub const IcmpMode = enum {
     auto,
     raw,
     datagram,
@@ -119,122 +109,6 @@ fn measureWithIcmpMode(allocator: std.mem.Allocator, ping_type: []const u8, targ
     return selectLatencyFromSamples(kind, &samples);
 }
 
-pub fn measureBurstMs(
-    allocator: std.mem.Allocator,
-    probe_type: []const u8,
-    host_raw: []const u8,
-    port_override: u16,
-    pings_count: u32,
-    ping_interval_ms: u64,
-    timeout_ms: u64,
-    custom_dns: []const u8,
-) error{ ShutdownRequested, OutOfMemory }!BurstResult {
-    if (compat.isShutdownRequested()) return error.ShutdownRequested;
-    const kind = normalizePingType(probe_type) orelse .icmp;
-    const total_pings: u32 = @max(1, @min(60, pings_count));
-    const effective_timeout: u64 = @max(200, @min(15_000, timeout_ms));
-    const interval: u64 = @min(5_000, ping_interval_ms);
-
-    const http_target = if (kind == .http)
-        parseHttpPingTarget(allocator, host_raw) catch return .{ .pings = total_pings, .loss = total_pings, .rtts = try allocator.alloc(f64, 0) }
-    else
-        null;
-    defer if (http_target) |parsed| parsed.deinit(allocator);
-
-    const host, const port: u16 = switch (kind) {
-        .tcp => blk: {
-            if (port_override != 0) {
-                break :blk .{ parseHostOnly(host_raw), port_override };
-            }
-            const parsed = parseTcpTarget(host_raw) catch return .{ .pings = total_pings, .loss = total_pings, .rtts = try allocator.alloc(f64, 0) };
-            break :blk .{ parsed.host, std.fmt.parseInt(u16, parsed.port, 10) catch 80 };
-        },
-        .http => .{ http_target.?.host, if (port_override != 0) port_override else http_target.?.port },
-        .icmp, .icmp6 => .{ parseHostOnly(host_raw), 0 },
-    };
-
-    const resolved = dns.resolveHostWithTimeout(allocator, host, port, custom_dns, effective_timeout) catch |err| {
-        if (@as(anyerror, err) == error.ShutdownRequested) return error.ShutdownRequested;
-        return .{ .pings = total_pings, .loss = total_pings, .rtts = try allocator.alloc(f64, 0) };
-    };
-    defer allocator.free(resolved);
-
-    const filtered = try filterAddrsForProbeKind(allocator, resolved, kind);
-    defer allocator.free(filtered);
-    if (filtered.len == 0) {
-        return .{ .pings = total_pings, .loss = total_pings, .rtts = try allocator.alloc(f64, 0) };
-    }
-
-    var rtts = std.ArrayList(f64).empty;
-    errdefer rtts.deinit(allocator);
-    var loss: u32 = 0;
-
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-
-    var idx: u32 = 0;
-    while (idx < total_pings) : (idx += 1) {
-        if (compat.isShutdownRequested()) return error.ShutdownRequested;
-        const deadline_ms = compat.monotonicMilliTimestamp() + @as(i64, @intCast(effective_timeout));
-        const ns_opt: ?i64 = switch (kind) {
-            .tcp => tcpPingNs(filtered, effective_timeout) catch |err| blk: {
-                if (err == error.ShutdownRequested) return error.ShutdownRequested;
-                break :blk null;
-            },
-            .http => httpPingNs(arena.allocator(), filtered, http_target.?, effective_timeout) catch |err| blk: {
-                if (err == error.ShutdownRequested) return error.ShutdownRequested;
-                break :blk null;
-            },
-            .icmp, .icmp6 => blk: {
-                const v = icmpPingAddressesNs(filtered, deadline_ms, .auto, icmpPingAddressNs) catch |err| {
-                    if (err == error.ShutdownRequested) return error.ShutdownRequested;
-                    break :blk null;
-                };
-                break :blk if (v >= 0) v else null;
-            },
-        };
-        _ = arena.reset(.{ .retain_with_limit = 16 * 1024 });
-
-        if (ns_opt) |ns| {
-            const clamped_ns = @max(@as(i64, 0), ns);
-            const hundredths = @divFloor(clamped_ns, 10_000);
-            const ms_rounded = @as(f64, @floatFromInt(hundredths)) / 100.0;
-            try rtts.append(allocator, ms_rounded);
-        } else {
-            loss += 1;
-        }
-
-        if (idx + 1 < total_pings and interval > 0) {
-            if (compat.waitShutdownMs(interval)) return error.ShutdownRequested;
-        }
-    }
-
-    return .{
-        .pings = total_pings,
-        .loss = loss,
-        .rtts = try rtts.toOwnedSlice(allocator),
-    };
-}
-
-fn filterAddrsForProbeKind(allocator: std.mem.Allocator, addrs: []const net.Address, kind: PingKind) ![]net.Address {
-    var list = std.ArrayList(net.Address).empty;
-    errdefer list.deinit(allocator);
-    if (kind == .icmp6) {
-        for (addrs) |a| {
-            if (net.isIpv6(a)) try list.append(allocator, a);
-        }
-        return list.toOwnedSlice(allocator);
-    }
-    if (kind == .icmp) {
-        for (addrs) |a| {
-            if (!net.isIpv6(a)) try list.append(allocator, a);
-        }
-        if (list.items.len > 0) return list.toOwnedSlice(allocator);
-    }
-    for (addrs) |a| try list.append(allocator, a);
-    return list.toOwnedSlice(allocator);
-}
-
 pub fn bestLatencyFromSamplesForTest(samples: []const i64) i64 {
     var best: ?i64 = null;
     for (samples) |value| {
@@ -275,7 +149,7 @@ fn parseIcmpMode(value: []const u8) ?IcmpMode {
     return null;
 }
 
-fn normalizePingType(ping_type: []const u8) ?PingKind {
+pub fn normalizePingType(ping_type: []const u8) ?PingKind {
     if (std.ascii.eqlIgnoreCase(ping_type, "tcp") or
         std.ascii.eqlIgnoreCase(ping_type, "tcp_ping") or
         std.ascii.eqlIgnoreCase(ping_type, "tcping"))
@@ -348,25 +222,7 @@ fn icmpPing(addrs: []const net.Address, icmp_mode: IcmpMode) !i64 {
 
 pub const icmpPingAddressesForTest = icmpPingAddresses;
 
-fn icmpPingAddresses(
-    addrs: []const net.Address,
-    deadline_ms: i64,
-    context: anytype,
-    comptime probe: anytype,
-) !i64 {
-    for (addrs) |addr| {
-        if (compat.isShutdownRequested()) return error.ShutdownRequested;
-        if (compat.monotonicMilliTimestamp() >= deadline_ms) return error.Timeout;
-        const latency: anyerror!i64 = probe(addr, context, deadline_ms);
-        return latency catch |err| switch (err) {
-            error.ShutdownRequested => return error.ShutdownRequested,
-            else => continue,
-        };
-    }
-    return -1;
-}
-
-fn icmpPingAddressesNs(
+pub fn icmpPingAddresses(
     addrs: []const net.Address,
     deadline_ms: i64,
     context: anytype,
@@ -540,7 +396,7 @@ fn icmpPingAddress(addr: net.Address, icmp_mode: IcmpMode, deadline_ms: i64) !i6
     return @divFloor(ns, std.time.ns_per_ms);
 }
 
-fn icmpPingAddressNs(addr: net.Address, icmp_mode: IcmpMode, deadline_ms: i64) !i64 {
+pub fn icmpPingAddressNs(addr: net.Address, icmp_mode: IcmpMode, deadline_ms: i64) !i64 {
     if (builtin.os.tag == .windows) return (try icmpPingWindows(addr, deadline_ms)) * std.time.ns_per_ms;
     if (net.isIpv6(addr)) return icmp6PingAddressNs(addr, icmp_mode, deadline_ms);
     const opened = try openIcmp4Socket(icmp_mode);
@@ -724,7 +580,7 @@ fn tcpPing(addrs: []const net.Address) !i64 {
     return @divFloor(ns, std.time.ns_per_ms);
 }
 
-fn tcpPingNs(addrs: []const net.Address, timeout_ms: u64) !i64 {
+pub fn tcpPingNs(addrs: []const net.Address, timeout_ms: u64) !i64 {
     const start_ns = compat.monotonicNanoTimestamp();
     var last_err: ?anyerror = null;
     for (addrs) |addr| {
@@ -738,7 +594,7 @@ fn tcpPingNs(addrs: []const net.Address, timeout_ms: u64) !i64 {
     return last_err orelse error.ConnectFailed;
 }
 
-fn parseHostOnly(target: []const u8) []const u8 {
+pub fn parseHostOnly(target: []const u8) []const u8 {
     if (std.mem.startsWith(u8, target, "[")) {
         if (std.mem.indexOfScalar(u8, target, ']')) |idx| return target[1..idx];
     }
@@ -748,14 +604,14 @@ fn parseHostOnly(target: []const u8) []const u8 {
     return target;
 }
 
-const ParsedHttpPing = struct {
+pub const ParsedHttpPing = struct {
     host: []const u8,
     host_header: []const u8,
     path: []const u8,
     port: u16,
     use_tls: bool,
 
-    fn deinit(self: ParsedHttpPing, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: ParsedHttpPing, allocator: std.mem.Allocator) void {
         allocator.free(self.host);
         allocator.free(self.host_header);
         allocator.free(self.path);
@@ -770,7 +626,7 @@ fn isSafeHttpHeaderValue(value: []const u8) bool {
     return true;
 }
 
-fn parseHttpPingTarget(allocator: std.mem.Allocator, target: []const u8) !ParsedHttpPing {
+pub fn parseHttpPingTarget(allocator: std.mem.Allocator, target: []const u8) !ParsedHttpPing {
     const url = try normalizeHttpTarget(allocator, target);
     defer allocator.free(url);
     const uri = try std.Uri.parse(url);
@@ -819,7 +675,7 @@ fn httpPing(allocator: std.mem.Allocator, addrs: []const net.Address, parsed: Pa
     return @divFloor(ns, std.time.ns_per_ms);
 }
 
-fn httpPingNs(allocator: std.mem.Allocator, addrs: []const net.Address, parsed: ParsedHttpPing, timeout_ms: u64) !i64 {
+pub fn httpPingNs(allocator: std.mem.Allocator, addrs: []const net.Address, parsed: ParsedHttpPing, timeout_ms: u64) !i64 {
     const start_ns = compat.monotonicNanoTimestamp();
     for (addrs) |addr| {
         var conn = raw_conn.RawConn.connectResolved(allocator, addr, parsed.host, parsed.use_tls, false, timeout_ms) catch continue;
