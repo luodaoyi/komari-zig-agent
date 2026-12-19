@@ -41,6 +41,18 @@ pub fn taskResultUrl(allocator: std.mem.Allocator, endpoint: []const u8, token: 
     return idna.convertUrlToAscii(allocator, raw);
 }
 
+pub fn smokepingTargetsUrl(allocator: std.mem.Allocator, endpoint: []const u8, token: []const u8) ![]const u8 {
+    const raw = try std.fmt.allocPrint(allocator, "{s}/api/plugin/smokeping/targets?token={s}", .{ trimEndpoint(endpoint), token });
+    defer allocator.free(raw);
+    return idna.convertUrlToAscii(allocator, raw);
+}
+
+pub fn smokepingIngestUrl(allocator: std.mem.Allocator, endpoint: []const u8, token: []const u8) ![]const u8 {
+    const raw = try std.fmt.allocPrint(allocator, "{s}/api/plugin/smokeping/ingest?token={s}", .{ trimEndpoint(endpoint), token });
+    defer allocator.free(raw);
+    return idna.convertUrlToAscii(allocator, raw);
+}
+
 pub fn registerUrl(allocator: std.mem.Allocator, endpoint: []const u8, hostname: []const u8) ![]const u8 {
     const escaped = try percentEncode(allocator, hostname);
     defer allocator.free(escaped);

@@ -106,6 +106,7 @@ pub const unixTimestamp = time.unixTimestamp;
 pub const milliTimestamp = time.milliTimestamp;
 pub const nanoTimestamp = time.nanoTimestamp;
 pub const monotonicMilliTimestamp = time.monotonicMilliTimestamp;
+pub const monotonicNanoTimestamp = time.monotonicNanoTimestamp;
 pub const monotonicSeconds = time.monotonicSeconds;
 pub const Wakeup = wakeup.Wakeup;
 pub const initShutdownSignal = wakeup.initShutdownSignal;

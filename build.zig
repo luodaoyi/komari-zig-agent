@@ -120,6 +120,7 @@ pub fn build(b: *std.Build) void {
     }
     addStandaloneV2Test(b, test_step, "basic_info_v2_test.zig", target, optimize, opts, compat_module, net_module, debug_module, zigpty_module);
     addStandaloneV2Test(b, test_step, "report_ws_v2_test.zig", target, optimize, opts, compat_module, net_module, debug_module, zigpty_module);
+    addStandaloneV2Test(b, test_step, "src/smokeping_test.zig", target, optimize, opts, compat_module, net_module, debug_module, zigpty_module);
 }
 
 const CrashTraceOptions = struct {

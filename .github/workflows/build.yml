@@ -47,6 +47,7 @@ jobs:
         run: |
           set -eu
           "./$AGENT" socket-timeout-smoke
+          "$PYTHON" -X utf8 scripts/mock_smokeping_e2e.py "$AGENT"
           "$PYTHON" scripts/mock_komari_v2_e2e.py ws "$AGENT" --no-exec
           "$PYTHON" scripts/mock_komari_v2_e2e.py post-fallback "$AGENT" --no-exec
           "$PYTHON" scripts/mock_komari_business_e2e.py panel "$AGENT" --netstatic --no-exec

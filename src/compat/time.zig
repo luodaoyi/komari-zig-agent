@@ -22,6 +22,11 @@ pub fn monotonicMilliTimestamp() i64 {
     return std.Io.Timestamp.now(std.Options.debug_io, .awake).toMilliseconds();
 }
 
+/// Monotonic nanoseconds for sub-millisecond probe measurements.
+pub fn monotonicNanoTimestamp() i128 {
+    return std.Io.Timestamp.now(std.Options.debug_io, .awake).toNanoseconds();
+}
+
 /// Monotonic seconds for elapsed-time measurements.
 pub fn monotonicSeconds() i64 {
     return std.Io.Timestamp.now(std.Options.debug_io, .awake).toSeconds();
