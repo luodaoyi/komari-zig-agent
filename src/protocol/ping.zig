@@ -1,20 +1,21 @@
 const std = @import("std");
 const types = @import("types.zig");
-const http_url = @import("http/url.zig");
-const http_response = @import("http/response.zig");
 const builtin = @import("builtin");
 const dns = @import("dns");
-const raw_conn = @import("raw_conn.zig");
 const net = @import("net");
 const compat = @import("compat");
+const ping_net = @import("ping_net.zig");
 
 /// Ping task implementations for ICMP, TCP, and HTTP probes.
-const ping_connect_timeout_ms: u64 = 10_000;
-
-pub const TcpTarget = struct {
-    host: []const u8,
-    port: []const u8,
-};
+pub const TcpTarget = ping_net.TcpTarget;
+pub const ParsedHttpPing = ping_net.ParsedHttpPing;
+pub const parseTcpTarget = ping_net.parseTcpTarget;
+pub const normalizeHttpTarget = ping_net.normalizeHttpTarget;
+pub const parseHostOnly = ping_net.parseHostOnly;
+pub const parseHttpPingTarget = ping_net.parseHttpPingTarget;
+pub const validateHttpPingTargetForTest = ping_net.validateHttpPingTargetForTest;
+pub const tcpPingNs = ping_net.tcpPingNs;
+pub const httpPingNs = ping_net.httpPingNs;
 
 pub const PingKind = enum {
     tcp,
@@ -88,6 +89,9 @@ fn measureWithIcmpMode(allocator: std.mem.Allocator, ping_type: []const u8, targ
         return -1;
     };
     defer allocator.free(addrs);
+    const filtered = filterAddrsForProbeKind(allocator, addrs, kind) catch return -1;
+    defer allocator.free(filtered);
+    if (filtered.len == 0) return -1;
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -95,9 +99,9 @@ fn measureWithIcmpMode(allocator: std.mem.Allocator, ping_type: []const u8, targ
     for (&samples) |*sample| {
         if (compat.isShutdownRequested()) return error.ShutdownRequested;
         sample.* = (switch (kind) {
-            .tcp => tcpPing(addrs),
-            .http => httpPing(arena.allocator(), addrs, http_target.?),
-            .icmp, .icmp6 => icmpPing(addrs, icmp_mode),
+            .tcp => ping_net.tcpPing(filtered),
+            .http => ping_net.httpPing(arena.allocator(), filtered, http_target.?),
+            .icmp, .icmp6 => icmpPing(filtered, icmp_mode),
         }) catch |err| switch (err) {
             error.ShutdownRequested => return error.ShutdownRequested,
             else => -1,
@@ -107,6 +111,25 @@ fn measureWithIcmpMode(allocator: std.mem.Allocator, ping_type: []const u8, targ
     }
 
     return selectLatencyFromSamples(kind, &samples);
+}
+
+pub fn filterAddrsForProbeKind(allocator: std.mem.Allocator, addrs: []const net.Address, kind: PingKind) ![]net.Address {
+    var list = std.ArrayList(net.Address).empty;
+    errdefer list.deinit(allocator);
+    if (kind == .icmp6) {
+        for (addrs) |a| {
+            if (net.isIpv6(a)) try list.append(allocator, a);
+        }
+        return list.toOwnedSlice(allocator);
+    }
+    if (kind == .icmp) {
+        for (addrs) |a| {
+            if (!net.isIpv6(a)) try list.append(allocator, a);
+        }
+        if (list.items.len > 0) return list.toOwnedSlice(allocator);
+    }
+    for (addrs) |a| try list.append(allocator, a);
+    return list.toOwnedSlice(allocator);
 }
 
 pub fn bestLatencyFromSamplesForTest(samples: []const i64) i64 {
@@ -555,144 +578,4 @@ pub fn isIcmpEchoReplyForTest(bytes: []const u8, ident: u16, seq: u16, payload: 
 
 pub fn isIcmp6EchoReplyForTest(bytes: []const u8, ident: u16, seq: u16, payload: []const u8, privileged: bool) bool {
     return isEchoReply6(bytes, ident, seq, payload, privileged);
-}
-
-pub fn parseTcpTarget(target: []const u8) !TcpTarget {
-    if (std.mem.lastIndexOfScalar(u8, target, ':')) |idx| {
-        if (idx != 0 and idx + 1 < target.len and std.mem.indexOfScalar(u8, target[0..idx], ':') == null) {
-            return .{ .host = target[0..idx], .port = target[idx + 1 ..] };
-        }
-    }
-    return .{ .host = target, .port = "80" };
-}
-
-pub fn normalizeHttpTarget(allocator: std.mem.Allocator, target: []const u8) ![]const u8 {
-    if (!isSafeHttpHeaderValue(target)) return error.InvalidUrl;
-    if (std.mem.startsWith(u8, target, "http://") or std.mem.startsWith(u8, target, "https://")) {
-        return allocator.dupe(u8, target);
-    }
-    if (std.mem.indexOf(u8, target, "://") != null) return error.InvalidUrl;
-    return std.fmt.allocPrint(allocator, "http://{s}", .{target});
-}
-
-fn tcpPing(addrs: []const net.Address) !i64 {
-    const ns = try tcpPingNs(addrs, ping_connect_timeout_ms);
-    return @divFloor(ns, std.time.ns_per_ms);
-}
-
-pub fn tcpPingNs(addrs: []const net.Address, timeout_ms: u64) !i64 {
-    const start_ns = compat.monotonicNanoTimestamp();
-    var last_err: ?anyerror = null;
-    for (addrs) |addr| {
-        const stream = net.connectWithTimeout(addr, timeout_ms) catch |err| {
-            last_err = err;
-            continue;
-        };
-        net.close(stream);
-        return @intCast(@max(@as(i128, 0), compat.monotonicNanoTimestamp() - start_ns));
-    }
-    return last_err orelse error.ConnectFailed;
-}
-
-pub fn parseHostOnly(target: []const u8) []const u8 {
-    if (std.mem.startsWith(u8, target, "[")) {
-        if (std.mem.indexOfScalar(u8, target, ']')) |idx| return target[1..idx];
-    }
-    if (std.mem.lastIndexOfScalar(u8, target, ':')) |idx| {
-        if (std.mem.indexOfScalar(u8, target[0..idx], ':') == null) return target[0..idx];
-    }
-    return target;
-}
-
-pub const ParsedHttpPing = struct {
-    host: []const u8,
-    host_header: []const u8,
-    path: []const u8,
-    port: u16,
-    use_tls: bool,
-
-    pub fn deinit(self: ParsedHttpPing, allocator: std.mem.Allocator) void {
-        allocator.free(self.host);
-        allocator.free(self.host_header);
-        allocator.free(self.path);
-    }
-};
-
-fn isSafeHttpHeaderValue(value: []const u8) bool {
-    if (value.len == 0) return false;
-    for (value) |b| {
-        if (b < 0x21 or b >= 0x7f) return false;
-    }
-    return true;
-}
-
-pub fn parseHttpPingTarget(allocator: std.mem.Allocator, target: []const u8) !ParsedHttpPing {
-    const url = try normalizeHttpTarget(allocator, target);
-    defer allocator.free(url);
-    const uri = try std.Uri.parse(url);
-    if (!std.mem.eql(u8, uri.scheme, "http") and !std.mem.eql(u8, uri.scheme, "https")) {
-        return error.InvalidUrl;
-    }
-    const host_component = uri.host orelse return error.InvalidUrl;
-    const host_raw = switch (host_component) {
-        .raw => |raw| raw,
-        .percent_encoded => |raw| raw,
-    };
-    const host = std.mem.trim(u8, host_raw, "[]");
-    if (!isSafeHttpHeaderValue(host)) return error.InvalidUrl;
-    const use_tls = std.mem.eql(u8, uri.scheme, "https");
-    const default_port: u16 = if (use_tls) 443 else 80;
-    const port: u16 = uri.port orelse default_port;
-    const path = try http_url.uriPathQuery(allocator, uri);
-    errdefer allocator.free(path);
-    if (!isSafeHttpHeaderValue(path)) return error.InvalidUrl;
-
-    const host_copy = try allocator.dupe(u8, host);
-    errdefer allocator.free(host_copy);
-    const is_ipv6 = std.mem.indexOfScalar(u8, host, ':') != null;
-    const host_header = if (port == default_port) blk: {
-        break :blk if (is_ipv6) try std.fmt.allocPrint(allocator, "[{s}]", .{host}) else try allocator.dupe(u8, host);
-    } else blk: {
-        break :blk if (is_ipv6) try std.fmt.allocPrint(allocator, "[{s}]:{d}", .{ host, port }) else try std.fmt.allocPrint(allocator, "{s}:{d}", .{ host, port });
-    };
-    return .{
-        .host = host_copy,
-        .host_header = host_header,
-        .path = path,
-        .port = port,
-        .use_tls = use_tls,
-    };
-}
-
-pub fn validateHttpPingTargetForTest(allocator: std.mem.Allocator, target: []const u8) !void {
-    const parsed = try parseHttpPingTarget(allocator, target);
-    parsed.deinit(allocator);
-}
-
-fn httpPing(allocator: std.mem.Allocator, addrs: []const net.Address, parsed: ParsedHttpPing) !i64 {
-    const ns = try httpPingNs(allocator, addrs, parsed, ping_connect_timeout_ms);
-    if (ns < 0) return -1;
-    return @divFloor(ns, std.time.ns_per_ms);
-}
-
-pub fn httpPingNs(allocator: std.mem.Allocator, addrs: []const net.Address, parsed: ParsedHttpPing, timeout_ms: u64) !i64 {
-    const start_ns = compat.monotonicNanoTimestamp();
-    for (addrs) |addr| {
-        var conn = raw_conn.RawConn.connectResolved(allocator, addr, parsed.host, parsed.use_tls, false, timeout_ms) catch continue;
-        defer conn.close();
-        const request = try std.fmt.allocPrint(allocator, "GET {s} HTTP/1.1\r\nHost: {s}\r\nUser-Agent: komari-zig-agent\r\nConnection: close\r\n\r\n", .{ parsed.path, parsed.host_header });
-        defer allocator.free(request);
-        try conn.writer().writeAll(request);
-        try conn.flush();
-        var buf: [8192]u8 = undefined;
-        const len = try http_response.readLine(conn.reader(), &buf);
-        const line = buf[0..len];
-        if (len < 12 or !std.mem.startsWith(u8, line, "HTTP/1.")) return -1;
-        if (!std.ascii.isDigit(line[7]) or line[8] != ' ') return -1;
-        if (line[9] < '1' or line[9] > '5') return -1;
-        if (!std.ascii.isDigit(line[10]) or !std.ascii.isDigit(line[11])) return -1;
-        if (len > 12 and line[12] != ' ') return -1;
-        return @intCast(@max(@as(i128, 0), compat.monotonicNanoTimestamp() - start_ns));
-    }
-    return error.ConnectFailed;
 }

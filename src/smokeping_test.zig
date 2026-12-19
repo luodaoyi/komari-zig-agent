@@ -95,3 +95,43 @@ test "measureBurstMs treats invalid HTTP status line (-1 sentinel) as loss" {
 
     try served.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
 }
+
+test "measure and filterAddrsForProbeKind enforce ipv6-only for icmp6" {
+    const v4 = try net.parseIp("127.0.0.1", 0);
+    const v6 = try net.parseIp("::1", 0);
+    const both = [_]net.Address{ v4, v6 };
+    const only_v4 = [_]net.Address{v4};
+
+    const filtered_both = try ping.filterAddrsForProbeKind(std.testing.allocator, &both, .icmp6);
+    defer std.testing.allocator.free(filtered_both);
+    try std.testing.expectEqual(@as(usize, 1), filtered_both.len);
+    try std.testing.expect(net.isIpv6(filtered_both[0]));
+
+    const filtered_v4 = try ping.filterAddrsForProbeKind(std.testing.allocator, &only_v4, .icmp6);
+    defer std.testing.allocator.free(filtered_v4);
+    try std.testing.expectEqual(@as(usize, 0), filtered_v4.len);
+
+    // Normal ping path must fail (-1) when icmp6 target only resolves to IPv4.
+    try std.testing.expectEqual(@as(i64, -1), ping.measure(std.testing.allocator, "icmp6", "127.0.0.1", ""));
+}
+
+test "pruneLastBuckets frees removed target IDs and preserves active timestamps" {
+    var map = std.StringHashMap(i64).init(std.testing.allocator);
+    defer {
+        var it = map.keyIterator();
+        while (it.next()) |k| std.testing.allocator.free(k.*);
+        map.deinit();
+    }
+
+    try map.put(try std.testing.allocator.dupe(u8, "keep_1"), 1700000100);
+    try map.put(try std.testing.allocator.dupe(u8, "drop_2"), 1700000200);
+
+    const active = [_]smokeping.Target{
+        .{ .id = "keep_1", .host = "1.1.1.1" },
+    };
+    smokeping.pruneLastBuckets(std.testing.allocator, &map, &active);
+
+    try std.testing.expectEqual(@as(usize, 1), map.count());
+    try std.testing.expectEqual(@as(?i64, 1700000100), map.get("keep_1"));
+    try std.testing.expectEqual(@as(?i64, null), map.get("drop_2"));
+}

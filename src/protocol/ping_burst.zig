@@ -63,7 +63,7 @@ pub fn measureBurstMs(
     };
     defer allocator.free(resolved);
 
-    const filtered = try filterAddrsForProbeKind(allocator, resolved, kind);
+    const filtered = try ping.filterAddrsForProbeKind(allocator, resolved, kind);
     defer allocator.free(filtered);
     if (filtered.len == 0) {
         return allLossResult(allocator, total_pings);
@@ -121,23 +121,4 @@ pub fn measureBurstMs(
         .loss = loss,
         .rtts = try rtts.toOwnedSlice(allocator),
     };
-}
-
-pub fn filterAddrsForProbeKind(allocator: std.mem.Allocator, addrs: []const net.Address, kind: ping.PingKind) ![]net.Address {
-    var list = std.ArrayList(net.Address).empty;
-    errdefer list.deinit(allocator);
-    if (kind == .icmp6) {
-        for (addrs) |a| {
-            if (net.isIpv6(a)) try list.append(allocator, a);
-        }
-        return list.toOwnedSlice(allocator);
-    }
-    if (kind == .icmp) {
-        for (addrs) |a| {
-            if (!net.isIpv6(a)) try list.append(allocator, a);
-        }
-        if (list.items.len > 0) return list.toOwnedSlice(allocator);
-    }
-    for (addrs) |a| try list.append(allocator, a);
-    return list.toOwnedSlice(allocator);
 }

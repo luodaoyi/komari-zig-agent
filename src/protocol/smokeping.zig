@@ -139,6 +139,7 @@ fn runLoop(allocator: std.mem.Allocator, cfg: anytype) void {
             if (fetchTargets(allocator, cfg)) |fresh| {
                 freeTargets(allocator, targets);
                 targets = fresh;
+                pruneLastBuckets(allocator, &last_buckets, targets);
                 next_sync_sec = now_sec + 60;
                 debug.log("smokeping synced {d} target(s)", .{targets.len});
             } else |err| {
@@ -180,6 +181,31 @@ fn runLoop(allocator: std.mem.Allocator, cfg: anytype) void {
         }
 
         if (compat.waitShutdownMs(1000)) return;
+    }
+}
+
+pub fn pruneLastBuckets(
+    allocator: std.mem.Allocator,
+    map: *std.StringHashMap(i64),
+    active_targets: []const Target,
+) void {
+    var stale = std.ArrayList([]const u8).empty;
+    defer stale.deinit(allocator);
+    var it = map.keyIterator();
+    while (it.next()) |k| {
+        var found = false;
+        for (active_targets) |t| {
+            if (std.mem.eql(u8, t.id, k.*)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) stale.append(allocator, k.*) catch {};
+    }
+    for (stale.items) |k| {
+        if (map.fetchRemove(k)) |removed| {
+            allocator.free(removed.key);
+        }
     }
 }
 
