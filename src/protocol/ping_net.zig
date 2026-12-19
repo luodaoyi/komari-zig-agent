@@ -49,15 +49,25 @@ pub fn tcpPing(addrs: []const net.Address) !i64 {
     return @divFloor(ns, std.time.ns_per_ms);
 }
 
+/// All addresses in a sample share one connection budget.
+fn remainingMs(deadline_ms: i64) !u64 {
+    const left = deadline_ms - compat.monotonicMilliTimestamp();
+    if (left <= 0) return error.Timeout;
+    return @intCast(left);
+}
+
 pub fn tcpPingNs(addrs: []const net.Address, timeout_ms: u64) !i64 {
     const start_ns = compat.monotonicNanoTimestamp();
+    const deadline_ms = compat.monotonicMilliTimestamp() + @as(i64, @intCast(timeout_ms));
     var last_err: ?anyerror = null;
     for (addrs) |addr| {
-        const stream = net.connectWithTimeout(addr, timeout_ms) catch |err| {
+        const stream = net.connectWithTimeout(addr, try remainingMs(deadline_ms)) catch |err| {
+            if (err == error.ShutdownRequested) return err;
             last_err = err;
             continue;
         };
         net.close(stream);
+        _ = try remainingMs(deadline_ms);
         return @intCast(@max(@as(i128, 0), compat.monotonicNanoTimestamp() - start_ns));
     }
     return last_err orelse error.ConnectFailed;
@@ -82,6 +92,11 @@ fn isSafeHttpHeaderValue(value: []const u8) bool {
 }
 
 pub fn parseHttpPingTarget(allocator: std.mem.Allocator, target: []const u8) !ParsedHttpPing {
+    return parseHttpPingTargetWithPort(allocator, target, 0);
+}
+
+/// Derive the connection port and HTTP authority from the same effective URL.
+pub fn parseHttpPingTargetWithPort(allocator: std.mem.Allocator, target: []const u8, port_override: u16) !ParsedHttpPing {
     const url = try normalizeHttpTarget(allocator, target);
     defer allocator.free(url);
     const uri = try std.Uri.parse(url);
@@ -97,7 +112,7 @@ pub fn parseHttpPingTarget(allocator: std.mem.Allocator, target: []const u8) !Pa
     if (!isSafeHttpHeaderValue(host)) return error.InvalidUrl;
     const use_tls = std.mem.eql(u8, uri.scheme, "https");
     const default_port: u16 = if (use_tls) 443 else 80;
-    const port: u16 = uri.port orelse default_port;
+    const port = if (port_override != 0) port_override else uri.port orelse default_port;
     const path = try http_url.uriPathQuery(allocator, uri);
     errdefer allocator.free(path);
     if (!isSafeHttpHeaderValue(path)) return error.InvalidUrl;
@@ -132,15 +147,28 @@ pub fn httpPing(allocator: std.mem.Allocator, addrs: []const net.Address, parsed
 
 pub fn httpPingNs(allocator: std.mem.Allocator, addrs: []const net.Address, parsed: ParsedHttpPing, timeout_ms: u64) !i64 {
     const start_ns = compat.monotonicNanoTimestamp();
+    const deadline_ms = compat.monotonicMilliTimestamp() + @as(i64, @intCast(timeout_ms));
     for (addrs) |addr| {
-        var conn = raw_conn.RawConn.connectResolved(allocator, addr, parsed.host, parsed.use_tls, false, timeout_ms) catch continue;
+        var conn = raw_conn.RawConn.connectResolved(allocator, addr, parsed.host, false, false, try remainingMs(deadline_ms)) catch |err| {
+            if (err == error.ShutdownRequested) return err;
+            continue;
+        };
         defer conn.close();
+        if (parsed.use_tls) {
+            try conn.setReadTimeout(try remainingMs(deadline_ms));
+            conn.startTls(parsed.host, false) catch |err| {
+                if (err == error.ShutdownRequested) return err;
+                continue;
+            };
+        }
         const request = try std.fmt.allocPrint(allocator, "GET {s} HTTP/1.1\r\nHost: {s}\r\nUser-Agent: komari-zig-agent\r\nConnection: close\r\n\r\n", .{ parsed.path, parsed.host_header });
         defer allocator.free(request);
         try conn.writer().writeAll(request);
         try conn.flush();
+        try conn.setReadTimeout(try remainingMs(deadline_ms));
         var buf: [8192]u8 = undefined;
         const len = try http_response.readLine(conn.reader(), &buf);
+        _ = try remainingMs(deadline_ms);
         const line = buf[0..len];
         if (len < 12 or !std.mem.startsWith(u8, line, "HTTP/1.")) return -1;
         if (!std.ascii.isDigit(line[7]) or line[8] != ' ') return -1;

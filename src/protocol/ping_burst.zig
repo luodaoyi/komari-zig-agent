@@ -22,6 +22,11 @@ fn allLossResult(allocator: std.mem.Allocator, total_pings: u32) error{OutOfMemo
     };
 }
 
+/// A slow sample consumes the interval. Never add another full delay after it.
+pub fn sampleDelayMs(interval: u64, elapsed_ms: i64) u64 {
+    return interval -| @as(u64, @intCast(@max(0, elapsed_ms)));
+}
+
 pub fn measureBurstMs(
     allocator: std.mem.Allocator,
     probe_type: []const u8,
@@ -31,15 +36,19 @@ pub fn measureBurstMs(
     ping_interval_ms: u64,
     timeout_ms: u64,
     custom_dns: []const u8,
-) error{ ShutdownRequested, OutOfMemory }!BurstResult {
+    cancelled: ?*const std.atomic.Value(bool),
+) error{ ShutdownRequested, OutOfMemory, InvalidProbeType }!BurstResult {
     if (compat.isShutdownRequested()) return error.ShutdownRequested;
-    const kind = ping.normalizePingType(probe_type) orelse .icmp;
+    const kind = ping.normalizePingType(probe_type) orelse return error.InvalidProbeType;
     const total_pings: u32 = @max(1, @min(60, pings_count));
     const effective_timeout: u64 = @max(200, @min(15_000, timeout_ms));
     const interval: u64 = @min(5_000, ping_interval_ms);
 
     const http_target = if (kind == .http)
-        ping.parseHttpPingTarget(allocator, host_raw) catch return allLossResult(allocator, total_pings)
+        ping.parseHttpPingTargetWithPort(allocator, host_raw, port_override) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return allLossResult(allocator, total_pings),
+        }
     else
         null;
     defer if (http_target) |parsed| parsed.deinit(allocator);
@@ -53,7 +62,7 @@ pub fn measureBurstMs(
             const parsed_port = std.fmt.parseInt(u16, parsed.port, 10) catch return allLossResult(allocator, total_pings);
             break :blk .{ parsed.host, parsed_port };
         },
-        .http => .{ http_target.?.host, if (port_override != 0) port_override else http_target.?.port },
+        .http => .{ http_target.?.host, http_target.?.port },
         .icmp, .icmp6 => .{ ping.parseHostOnly(host_raw), 0 },
     };
 
@@ -63,14 +72,14 @@ pub fn measureBurstMs(
     };
     defer allocator.free(resolved);
 
-    const filtered = try ping.filterAddrsForProbeKind(allocator, resolved, kind);
-    defer allocator.free(filtered);
+    const filtered = ping.filterAddrsForProbeKind(resolved, kind);
     if (filtered.len == 0) {
         return allLossResult(allocator, total_pings);
     }
 
     var rtts = std.ArrayList(f64).empty;
     errdefer rtts.deinit(allocator);
+    try rtts.ensureTotalCapacityPrecise(allocator, total_pings);
     var loss: u32 = 0;
 
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -79,7 +88,9 @@ pub fn measureBurstMs(
     var idx: u32 = 0;
     while (idx < total_pings) : (idx += 1) {
         if (compat.isShutdownRequested()) return error.ShutdownRequested;
-        const deadline_ms = compat.monotonicMilliTimestamp() + @as(i64, @intCast(effective_timeout));
+        if (cancelled) |flag| if (flag.load(.acquire)) return error.ShutdownRequested;
+        const started_ms = compat.monotonicMilliTimestamp();
+        const deadline_ms = started_ms + @as(i64, @intCast(effective_timeout));
         const ns_opt: ?i64 = switch (kind) {
             .tcp => ping.tcpPingNs(filtered, effective_timeout) catch |err| blk: {
                 if (err == error.ShutdownRequested) return error.ShutdownRequested;
@@ -106,13 +117,14 @@ pub fn measureBurstMs(
             const clamped_ns = @max(@as(i64, 0), ns);
             const hundredths = @divFloor(clamped_ns, 10_000);
             const ms_rounded = @as(f64, @floatFromInt(hundredths)) / 100.0;
-            try rtts.append(allocator, ms_rounded);
+            rtts.appendAssumeCapacity(ms_rounded);
         } else {
             loss += 1;
         }
 
         if (idx + 1 < total_pings and interval > 0) {
-            if (compat.waitShutdownMs(interval)) return error.ShutdownRequested;
+            const delay = sampleDelayMs(interval, compat.monotonicMilliTimestamp() - started_ms);
+            if (delay > 0 and compat.waitShutdownMs(delay)) return error.ShutdownRequested;
         }
     }
 

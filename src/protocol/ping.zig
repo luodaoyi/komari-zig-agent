@@ -12,6 +12,7 @@ pub const ParsedHttpPing = ping_net.ParsedHttpPing;
 pub const parseTcpTarget = ping_net.parseTcpTarget;
 pub const normalizeHttpTarget = ping_net.normalizeHttpTarget;
 pub const parseHostOnly = ping_net.parseHostOnly;
+pub const parseHttpPingTargetWithPort = ping_net.parseHttpPingTargetWithPort;
 pub const parseHttpPingTarget = ping_net.parseHttpPingTarget;
 pub const validateHttpPingTargetForTest = ping_net.validateHttpPingTargetForTest;
 pub const tcpPingNs = ping_net.tcpPingNs;
@@ -89,8 +90,7 @@ fn measureWithIcmpMode(allocator: std.mem.Allocator, ping_type: []const u8, targ
         return -1;
     };
     defer allocator.free(addrs);
-    const filtered = filterAddrsForProbeKind(allocator, addrs, kind) catch return -1;
-    defer allocator.free(filtered);
+    const filtered = filterAddrsForProbeKind(addrs, kind);
     if (filtered.len == 0) return -1;
 
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -113,23 +113,16 @@ fn measureWithIcmpMode(allocator: std.mem.Allocator, ping_type: []const u8, targ
     return selectLatencyFromSamples(kind, &samples);
 }
 
-pub fn filterAddrsForProbeKind(allocator: std.mem.Allocator, addrs: []const net.Address, kind: PingKind) ![]net.Address {
-    var list = std.ArrayList(net.Address).empty;
-    errdefer list.deinit(allocator);
-    if (kind == .icmp6) {
-        for (addrs) |a| {
-            if (net.isIpv6(a)) try list.append(allocator, a);
-        }
-        return list.toOwnedSlice(allocator);
+/// Keep resolver order and fallback for ordinary probes. Compact IPv6 in place.
+pub fn filterAddrsForProbeKind(addrs: []net.Address, kind: PingKind) []net.Address {
+    if (kind != .icmp6) return addrs;
+    var count: usize = 0;
+    for (addrs) |addr| {
+        if (!net.isIpv6(addr)) continue;
+        addrs[count] = addr;
+        count += 1;
     }
-    if (kind == .icmp) {
-        for (addrs) |a| {
-            if (!net.isIpv6(a)) try list.append(allocator, a);
-        }
-        if (list.items.len > 0) return list.toOwnedSlice(allocator);
-    }
-    for (addrs) |a| try list.append(allocator, a);
-    return list.toOwnedSlice(allocator);
+    return addrs[0..count];
 }
 
 pub fn bestLatencyFromSamplesForTest(samples: []const i64) i64 {
@@ -373,6 +366,7 @@ fn icmpPingWindows(addr: net.Address, deadline_ms: i64) !i64 {
     switch (addr) {
         .ip4 => |ip| {
             var reply: [@sizeOf(ICMP_ECHO_REPLY) + request.len + 8]u8 align(@alignOf(ICMP_ECHO_REPLY)) = undefined;
+            const start_ns = compat.monotonicNanoTimestamp();
             const count = IcmpSendEcho(
                 handle,
                 @bitCast(ip.bytes),
@@ -383,7 +377,8 @@ fn icmpPingWindows(addr: net.Address, deadline_ms: i64) !i64 {
                 reply.len,
                 timeout_ms,
             );
-            return parseWindowsIcmp4Reply(count, &reply);
+            _ = try parseWindowsIcmp4Reply(count, &reply);
+            return @intCast(compat.monotonicNanoTimestamp() - start_ns);
         },
         .ip6 => {
             const source: std.posix.sockaddr.in6 = .{
@@ -395,6 +390,7 @@ fn icmpPingWindows(addr: net.Address, deadline_ms: i64) !i64 {
             const socket_address = net.sockAddr(addr);
             const destination: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(socket_address.ptr()));
             var reply: [windowsIcmp6ReplyBufferSize(request.len)]u8 align(@alignOf(usize)) = undefined;
+            const start_ns = compat.monotonicNanoTimestamp();
             const count = Icmp6SendEcho2(
                 handle,
                 null,
@@ -409,7 +405,8 @@ fn icmpPingWindows(addr: net.Address, deadline_ms: i64) !i64 {
                 reply.len,
                 timeout_ms,
             );
-            return parseWindowsIcmp6Reply(count, &reply);
+            _ = try parseWindowsIcmp6Reply(count, &reply);
+            return @intCast(compat.monotonicNanoTimestamp() - start_ns);
         },
     }
 }
@@ -420,7 +417,7 @@ fn icmpPingAddress(addr: net.Address, icmp_mode: IcmpMode, deadline_ms: i64) !i6
 }
 
 pub fn icmpPingAddressNs(addr: net.Address, icmp_mode: IcmpMode, deadline_ms: i64) !i64 {
-    if (builtin.os.tag == .windows) return (try icmpPingWindows(addr, deadline_ms)) * std.time.ns_per_ms;
+    if (builtin.os.tag == .windows) return icmpPingWindows(addr, deadline_ms);
     if (net.isIpv6(addr)) return icmp6PingAddressNs(addr, icmp_mode, deadline_ms);
     const opened = try openIcmp4Socket(icmp_mode);
     const sock = opened.fd;

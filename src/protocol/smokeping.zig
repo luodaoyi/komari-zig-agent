@@ -1,12 +1,12 @@
 const std = @import("std");
-const builtin = @import("builtin");
+const ping = @import("ping.zig");
 const compat = @import("compat");
 const debug = @import("debug");
 const http = @import("http.zig");
 const http_url = @import("http/url.zig");
 const ping_burst = @import("ping_burst.zig");
 
-const worker_stack_size: usize = if (builtin.mode == .Debug) 4 * 1024 * 1024 else 1024 * 1024;
+const worker_stack_size = @import("../thread_stacks.zig").http_worker_stack_size;
 
 /// SmokePing-style 20-ping burst prober & reporter for komari-plugin-smokeping.
 pub const Target = struct {
@@ -30,46 +30,68 @@ pub fn alignedBucketTs(now_sec: i64, step_sec_raw: i64) i64 {
     return @divFloor(now_sec, step_sec) * step_sec;
 }
 
-pub fn parseTargetsJson(allocator: std.mem.Allocator, body: []const u8) ![]Target {
-    var parsed = try std.json.parseFromSlice(TargetsResponse, allocator, body, .{
-        .ignore_unknown_fields = true,
-    });
-    defer parsed.deinit();
-    if (!parsed.value.ok) return error.SmokePingNotOk;
+const Entry = struct {
+    target: Target,
+    last_bucket: ?i64 = null,
+};
 
-    var out = std.ArrayList(Target).empty;
-    errdefer {
-        for (out.items) |t| {
-            allocator.free(t.id);
-            allocator.free(t.host);
-            allocator.free(t.probe_type);
-        }
-        out.deinit(allocator);
+/// One arena owns all strings and the ID index for a single successful sync.
+pub const Schedule = struct {
+    arena: std.heap.ArenaAllocator,
+    entries: std.StringArrayHashMapUnmanaged(Entry) = .empty,
+    cursor: usize = 0,
+
+    pub fn deinit(self: *Schedule) void {
+        self.arena.deinit();
     }
-    for (parsed.value.targets) |t| {
-        if (t.id.len == 0 or t.host.len == 0) continue;
-        try out.append(allocator, .{
-            .id = try allocator.dupe(u8, t.id),
-            .host = try allocator.dupe(u8, t.host),
-            .probe_type = try allocator.dupe(u8, if (t.probe_type.len == 0) "icmp" else t.probe_type),
-            .port = t.port,
-            .step_sec = if (t.step_sec <= 0) 60 else t.step_sec,
-            .pings = if (t.pings == 0) 20 else @min(60, t.pings),
-            .ping_interval_ms = if (t.ping_interval_ms == 0) 100 else @min(5000, t.ping_interval_ms),
-            .timeout_ms = if (t.timeout_ms == 0) 2000 else @min(15000, t.timeout_ms),
+
+    pub fn parse(allocator: std.mem.Allocator, body: []const u8) !Schedule {
+        var self = Schedule{ .arena = .init(allocator) };
+        errdefer self.deinit();
+        const mem = self.arena.allocator();
+        const parsed = try std.json.parseFromSliceLeaky(TargetsResponse, mem, body, .{
+            .ignore_unknown_fields = true,
+            .allocate = .alloc_always,
         });
+        if (!parsed.ok) return error.SmokePingNotOk;
+        try self.entries.ensureTotalCapacity(mem, parsed.targets.len);
+        for (parsed.targets) |t| {
+            if (t.id.len == 0 or t.host.len == 0) continue;
+            var target = t;
+            if (target.probe_type.len == 0) target.probe_type = "icmp";
+            if (ping.normalizePingType(target.probe_type) == null) {
+                debug.log("smokeping invalid probe type for {s}", .{t.id});
+                continue;
+            }
+            if (t.pings == 0) target.pings = 20;
+            if (t.ping_interval_ms == 0) target.ping_interval_ms = 100;
+            if (t.timeout_ms == 0) target.timeout_ms = 2000;
+            self.entries.putAssumeCapacity(t.id, .{ .target = target });
+        }
+        return self;
     }
-    return out.toOwnedSlice(allocator);
-}
 
-pub fn freeTargets(allocator: std.mem.Allocator, targets: []Target) void {
-    for (targets) |t| {
-        allocator.free(t.id);
-        allocator.free(t.host);
-        allocator.free(t.probe_type);
+    /// Carry over only live IDs, preserving round-robin order under overload.
+    pub fn inherit(self: *Schedule, old: *const Schedule) void {
+        for (self.entries.values()) |*entry| {
+            if (old.entries.get(entry.target.id)) |prev| entry.last_bucket = prev.last_bucket;
+        }
+        if (self.entries.count() != 0) self.cursor = old.cursor % self.entries.count();
     }
-    allocator.free(targets);
-}
+
+    pub fn nextDue(self: *Schedule, now: i64, slots: []const Slot) ?*Entry {
+        for (0..self.entries.count()) |_| {
+            const entry = &self.entries.values()[self.cursor];
+            self.cursor = (self.cursor + 1) % self.entries.count();
+            const bucket = alignedBucketTs(now, entry.target.step_sec);
+            if (entry.last_bucket) |prev| if (bucket <= prev) continue;
+            for (slots) |*slot| {
+                if (slot.target) |busy| if (std.mem.eql(u8, busy.id, entry.target.id)) break;
+            } else return entry;
+        }
+        return null;
+    }
+};
 
 pub fn allocIngestJson(
     allocator: std.mem.Allocator,
@@ -108,7 +130,7 @@ pub fn runCliDiagnostic(allocator: std.mem.Allocator, args: []const []const u8) 
     const host = args[3];
     const pings_count: u32 = if (args.len >= 5) std.fmt.parseInt(u32, args[4], 10) catch 20 else 20;
     const custom_dns = if (args.len >= 6) args[5] else "";
-    const burst = try ping_burst.measureBurstMs(allocator, proto, host, 0, pings_count, 100, 2000, custom_dns);
+    const burst = try ping_burst.measureBurstMs(allocator, proto, host, 0, pings_count, 100, 2000, custom_dns, null);
     defer burst.deinit(allocator);
     const json = try allocIngestJson(allocator, "cli-test", alignedBucketTs(compat.unixTimestamp(), 60), burst);
     defer allocator.free(json);
@@ -119,118 +141,136 @@ pub fn runCliDiagnostic(allocator: std.mem.Allocator, args: []const []const u8) 
     return true;
 }
 
-fn runLoop(allocator: std.mem.Allocator, cfg: anytype) void {
-    var targets: []Target = &.{};
-    defer freeTargets(allocator, targets);
+/// Workers borrow no memory from the replaceable schedule. Only the coordinator
+/// modifies the slot or frees its strings, after joining the worker.
+pub const Slot = struct {
+    strings: std.heap.ArenaAllocator = undefined,
+    target: ?Target = null,
+    thread: ?std.Thread = null,
+    cancelled: std.atomic.Value(bool) = .init(false),
+    done: std.atomic.Value(bool) = .init(false),
 
-    var last_buckets = std.StringHashMap(i64).init(allocator);
-    defer {
-        var it = last_buckets.keyIterator();
-        while (it.next()) |k| allocator.free(k.*);
-        last_buckets.deinit();
+    fn start(self: *Slot, allocator: std.mem.Allocator, cfg: anytype, entry: *Entry, now: i64) !void {
+        self.strings = .init(allocator);
+        errdefer self.strings.deinit();
+        const mem = self.strings.allocator();
+        var target = entry.target;
+        target.id = try mem.dupe(u8, target.id);
+        target.host = try mem.dupe(u8, target.host);
+        target.probe_type = try mem.dupe(u8, target.probe_type);
+        const bucket = alignedBucketTs(now, target.step_sec);
+        self.thread = try std.Thread.spawn(.{ .stack_size = worker_stack_size }, probe, .{ self, allocator, cfg, target, bucket });
+        self.target = target;
+        entry.last_bucket = bucket;
     }
 
-    var next_sync_sec: i64 = 0;
+    fn join(self: *Slot) void {
+        const thread = self.thread orelse return;
+        thread.join();
+        self.strings.deinit();
+        self.* = .{};
+    }
 
+    pub fn reconcile(self: *Slot, schedule: *const Schedule) void {
+        const target = self.target orelse return;
+        if (schedule.entries.get(target.id)) |entry| {
+            const fresh = entry.target;
+            if (std.mem.eql(u8, target.host, fresh.host) and target.port == fresh.port and
+                std.mem.eql(u8, target.probe_type, fresh.probe_type)) return;
+        }
+        self.cancelled.store(true, .release);
+    }
+
+    fn probe(self: *Slot, allocator: std.mem.Allocator, cfg: anytype, t: Target, bucket: i64) void {
+        defer self.done.store(true, .release);
+        const burst = ping_burst.measureBurstMs(
+            allocator,
+            t.probe_type,
+            t.host,
+            t.port,
+            t.pings,
+            t.ping_interval_ms,
+            t.timeout_ms,
+            cfg.custom_dns,
+            &self.cancelled,
+        ) catch |err| {
+            if (err != error.ShutdownRequested) debug.log("smokeping probe failed for {s}: {s}", .{ t.id, @errorName(err) });
+            return;
+        };
+        defer burst.deinit(allocator);
+        if (self.cancelled.load(.acquire) or compat.isShutdownRequested()) return;
+        postBurstResult(allocator, cfg, t.id, bucket, burst) catch |err| {
+            debug.log("smokeping ingest failed for {s}: {s}", .{ t.id, @errorName(err) });
+        };
+    }
+};
+
+fn runLoop(allocator: std.mem.Allocator, cfg: anytype) void {
+    var schedule = Schedule{ .arena = .init(allocator) };
+    defer schedule.deinit();
+    var slots = [_]Slot{ .{}, .{} };
+    defer for (&slots) |*slot| slot.join();
+    var next_sync: i64 = 0;
     while (!compat.isShutdownRequested()) {
-        const now_sec = compat.unixTimestamp();
-
-        if (now_sec >= next_sync_sec) {
+        for (&slots) |*slot| {
+            if (slot.done.load(.acquire)) slot.join();
+        }
+        if (compat.monotonicSeconds() >= next_sync) {
             if (fetchTargets(allocator, cfg)) |fresh| {
-                freeTargets(allocator, targets);
-                targets = fresh;
-                pruneLastBuckets(allocator, &last_buckets, targets);
-                next_sync_sec = now_sec + 60;
-                debug.log("smokeping synced {d} target(s)", .{targets.len});
+                var updated = fresh;
+                updated.inherit(&schedule);
+                schedule.deinit();
+                schedule = updated;
+                next_sync = compat.monotonicSeconds() + 60;
             } else |err| {
                 if (compat.isShutdownRequested()) return;
-                debug.log("smokeping target sync failed ({s}); backing off 300s", .{@errorName(err)});
-                next_sync_sec = now_sec + 300;
+                debug.log("smokeping sync failed ({s}); pausing probes for 300s", .{@errorName(err)});
+                schedule.deinit();
+                schedule = .{ .arena = .init(allocator) };
+                next_sync = compat.monotonicSeconds() + 300;
             }
+            for (&slots) |*slot| slot.reconcile(&schedule);
         }
 
-        for (targets) |t| {
-            if (compat.isShutdownRequested()) return;
-            const cur_now = compat.unixTimestamp();
-            const bucket_ts = alignedBucketTs(cur_now, t.step_sec);
-            const prev_ts = last_buckets.get(t.id);
-            if (prev_ts != null and bucket_ts <= prev_ts.?) continue;
-
-            // Mark bucket before probing so a transient ingest error does not tight-loop.
-            recordLastBucket(allocator, &last_buckets, t.id, bucket_ts) catch {};
-
-            const burst = ping_burst.measureBurstMs(
-                allocator,
-                t.probe_type,
-                t.host,
-                t.port,
-                t.pings,
-                t.ping_interval_ms,
-                t.timeout_ms,
-                cfg.custom_dns,
-            ) catch |err| switch (err) {
-                error.ShutdownRequested => return,
-                else => continue,
-            };
-            defer burst.deinit(allocator);
-
-            postBurstResult(allocator, cfg, t.id, bucket_ts, burst) catch |err| {
-                if (compat.isShutdownRequested()) return;
-                debug.log("smokeping ingest failed for {s}: {s}", .{ t.id, @errorName(err) });
-            };
-        }
-
-        if (compat.waitShutdownMs(1000)) return;
-    }
-}
-
-pub fn pruneLastBuckets(
-    allocator: std.mem.Allocator,
-    map: *std.StringHashMap(i64),
-    active_targets: []const Target,
-) void {
-    var stale = std.ArrayList([]const u8).empty;
-    defer stale.deinit(allocator);
-    var it = map.keyIterator();
-    while (it.next()) |k| {
-        var found = false;
-        for (active_targets) |t| {
-            if (std.mem.eql(u8, t.id, k.*)) {
-                found = true;
+        const now = compat.unixTimestamp();
+        for (&slots) |*slot| {
+            if (slot.thread != null) continue;
+            const entry = schedule.nextDue(now, &slots) orelse break;
+            slot.start(allocator, cfg, entry, now) catch |err| {
+                debug.log("smokeping worker start failed: {s}", .{@errorName(err)});
                 break;
-            }
+            };
         }
-        if (!found) stale.append(allocator, k.*) catch {};
-    }
-    for (stale.items) |k| {
-        if (map.fetchRemove(k)) |removed| {
-            allocator.free(removed.key);
-        }
+        // Poll for capacity only when both slots are occupied. An empty
+        // schedule sleeps until the next sync, with shutdown as a wakeup.
+        var busy: usize = 0;
+        for (&slots) |*slot| busy += @intFromBool(slot.thread != null);
+        const delay: u64 = if (busy == slots.len) 100 else if (schedule.entries.count() == 0 and busy == 0)
+            @intCast(@max(0, next_sync - compat.monotonicSeconds()) * 1000)
+        else
+            1000;
+        if (compat.waitShutdownMs(delay)) return;
     }
 }
 
-fn recordLastBucket(
-    allocator: std.mem.Allocator,
-    map: *std.StringHashMap(i64),
-    id: []const u8,
-    ts: i64,
-) !void {
-    if (map.getPtr(id)) |ptr| {
-        ptr.* = ts;
-        return;
-    }
-    const key = try allocator.dupe(u8, id);
-    errdefer allocator.free(key);
-    try map.put(key, ts);
-}
-
-fn fetchTargets(allocator: std.mem.Allocator, cfg: anytype) ![]Target {
+fn fetchTargets(allocator: std.mem.Allocator, cfg: anytype) !Schedule {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
     const url = try http_url.smokepingTargetsUrl(scratch, cfg.endpoint, cfg.token);
     const body = try http.getReadCfg(scratch, url, cfg);
-    return parseTargetsJson(allocator, body);
+    return Schedule.parse(allocator, body);
+}
+
+/// HTTP 200 also covers disabled, removed or unassigned targets.
+pub fn validateIngest(allocator: std.mem.Allocator, body: []const u8, id: []const u8) !void {
+    const Reply = struct { ok: bool, accepted: []const []const u8 };
+    const parsed = try std.json.parseFromSlice(Reply, allocator, body, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    if (parsed.value.ok) {
+        for (parsed.value.accepted) |accepted| if (std.mem.eql(u8, accepted, id)) return;
+    }
+    return error.SmokePingRejected;
 }
 
 fn postBurstResult(
@@ -246,6 +286,7 @@ fn postBurstResult(
     const url = try http_url.smokepingIngestUrl(scratch, cfg.endpoint, cfg.token);
     const payload = try allocIngestJson(scratch, target_id, ts, burst);
     const resp = try http.postJsonRead(scratch, url, payload, cfg);
+    try validateIngest(scratch, resp, target_id);
     debug.log("smokeping ingested {s} ts={d} loss={d}/{d} resp_bytes={d}", .{
         target_id,
         ts,
