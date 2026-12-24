@@ -1,6 +1,6 @@
 {
   "repository": "luodaoyi/komari-zig-agent",
-  "updated": "2026-12-23",
+  "updated": "2026-12-24",
   "points": [
     {
       "date": "2026-05-02",
@@ -693,6 +693,10 @@
     {
       "date": "2026-12-23",
       "stars": 92
+    },
+    {
+      "date": "2026-12-24",
+      "stars": 93
     }
   ]
 }
