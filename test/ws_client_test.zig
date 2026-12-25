@@ -341,3 +341,95 @@ test "WebSocket handshake handles CRLF and rejects truncated or oversized lines"
         nonce,
     ));
 }
+
+fn serveWsStatus(listener: *std.Io.net.Server, allocator: std.mem.Allocator, status_line: []const u8, send_frame: bool) !void {
+    const io = std.testing.io;
+    const stream = try listener.accept(io);
+    defer stream.close(io);
+    var read_buf: [1024]u8 = undefined;
+    var reader = stream.reader(io, &read_buf);
+    const key_header = "Sec-WebSocket-Key: ";
+    var accept: ?[]u8 = null;
+    defer if (accept) |value| allocator.free(value);
+    while (true) {
+        const line = try reader.interface.takeDelimiterInclusive('\n');
+        if (std.mem.eql(u8, line, "\r\n")) break;
+        if (accept == null and std.mem.startsWith(u8, line, key_header)) {
+            const nonce = std.mem.trimEnd(u8, line[key_header.len..], "\r\n");
+            accept = try ws_client.expectedAcceptForTest(allocator, nonce);
+        }
+    }
+    var write_buf: [256]u8 = undefined;
+    var writer = stream.writer(io, &write_buf);
+    if (send_frame) {
+        try writer.interface.print(
+            "{s}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n\x81\x02ok",
+            .{ status_line, accept orelse return error.MissingWebSocketKey },
+        );
+    } else {
+        try writer.interface.print("{s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{status_line});
+    }
+    try writer.interface.flush();
+}
+
+test "websocket failover skips 502 upgrade and completes on second address" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var bad = try net.initIp4(.{ 127, 0, 0, 1 }, 0).listen(io, .{});
+    defer bad.deinit(io);
+    var good = try net.initIp4(.{ 127, 0, 0, 1 }, 0).listen(io, .{});
+    defer good.deinit(io);
+    var bad_task = try io.concurrent(serveWsStatus, .{ &bad, allocator, "HTTP/1.1 502 Bad Gateway", false });
+    defer bad_task.await(io) catch {};
+    var good_task = try io.concurrent(serveWsStatus, .{ &good, allocator, "HTTP/1.1 101 Switching Protocols", true });
+    defer good_task.await(io) catch {};
+
+    const addrs = [_]net.Address{
+        try net.parseIp("127.0.0.1", bad.socket.address.getPort()),
+        try net.parseIp("127.0.0.1", good.socket.address.getPort()),
+    };
+    const cfg = .{
+        .timeout_ms = 3_000,
+        .ws_read_timeout_ms = 3_000,
+        .ignore_unsafe_cert = false,
+        .custom_dns = "",
+        .cf_access_client_id = "id",
+        .cf_access_client_secret = "secret",
+        .prefer_ip_version = "",
+    };
+    const client = try ws_client.connectOverAddressesForTest(allocator, "ws://127.0.0.1/api/clients/v2/rpc", cfg, null, &addrs);
+    defer client.close(allocator);
+    const frame = try client.readFrame(allocator);
+    defer frame.deinit(client, allocator);
+    try std.testing.expectEqualStrings("ok", frame.payload);
+}
+
+test "terminal websocket stops immediately on 404 without dialing second address" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var first = try net.initIp4(.{ 127, 0, 0, 1 }, 0).listen(io, .{});
+    defer first.deinit(io);
+    var closed = try net.initIp4(.{ 127, 0, 0, 1 }, 0).listen(io, .{});
+    const closed_port = closed.socket.address.getPort();
+    closed.deinit(io);
+    var first_task = try io.concurrent(serveWsStatus, .{ &first, allocator, "HTTP/1.1 404 Not Found", false });
+    defer first_task.await(io) catch {};
+
+    const addrs = [_]net.Address{
+        try net.parseIp("127.0.0.1", first.socket.address.getPort()),
+        try net.parseIp("127.0.0.1", closed_port),
+    };
+    const cfg = .{
+        .timeout_ms = 3_000,
+        .ignore_unsafe_cert = false,
+        .custom_dns = "",
+        .cf_access_client_id = "",
+        .cf_access_client_secret = "",
+        .prefer_ip_version = "",
+    };
+    const deadline_ms = compat.monotonicMilliTimestamp() + 3_000;
+    try std.testing.expectError(
+        error.TerminalUpgradeRejected,
+        ws_client.connectOverAddressesForTest(allocator, "ws://127.0.0.1/api/clients/terminal?id=abc", cfg, deadline_ms, &addrs),
+    );
+}
