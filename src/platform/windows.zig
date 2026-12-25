@@ -3,6 +3,7 @@ const std = @import("std");
 const windows = std.os.windows;
 const common = @import("common.zig");
 const gpu = @import("gpu.zig");
+const gpu_idd = @import("windows_gpu_idd.zig");
 const compat = @import("compat");
 const net = @import("net");
 const report_netstatic = @import("report_netstatic");
@@ -20,6 +21,10 @@ pub const windows_testing = if (builtin.is_test) struct {
     pub const virtualizationFromBios = collector.virtualizationFromBios;
     pub const cpuPhysicalCoreCount = collector.cpuPhysicalCoreCount;
     pub const gpuName = collector.gpuName;
+    /// Injectable DXGI discovery and registry fallback for tests.
+    pub const gpu_idd = collector.gpu_idd;
+    /// Legacy name discovery used when DXGI is unavailable.
+    pub const registryGpuName = collector.registryGpuName;
     pub const nvidiaSmiPath = collector.nvidiaSmiPath;
     pub const virtualization = collector.virtualization;
 } else struct {};
@@ -862,6 +867,10 @@ fn uptime() u64 {
 }
 
 fn gpuName(allocator: std.mem.Allocator) ![]const u8 {
+    return gpu_idd.gpuName(allocator, registryGpuName);
+}
+
+fn registryGpuName(allocator: std.mem.Allocator) ![]const u8 {
     const path = std.unicode.utf8ToUtf16LeStringLiteral(display_class_key);
     var class_key: windows.HKEY = undefined;
     if (RegOpenKeyExW(windows.HKEY_LOCAL_MACHINE, path, 0, KEY_ENUMERATE_SUB_KEYS, &class_key) != 0) {
