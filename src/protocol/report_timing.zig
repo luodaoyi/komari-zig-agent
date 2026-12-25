@@ -1,4 +1,10 @@
+//! Safe interval conversions for periodic reports.
 const std = @import("std");
+
+/// Uses the default cadence when basic information reporting has no positive interval.
+pub fn basicInfoIntervalMinutes(minutes: i32) u64 {
+    return if (minutes <= 0) 5 else @intCast(minutes);
+}
 
 /// Interval helpers for pacing periodic reports.
 pub fn reportIntervalMs(interval: f64) u64 {

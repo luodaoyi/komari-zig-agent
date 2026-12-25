@@ -2,6 +2,14 @@ const std = @import("std");
 const ip = @import("protocol_ip");
 const timing = @import("protocol_report_timing");
 
+test "coverage basic info interval defaults and positive overrides" {
+    for ([_]i32{ 0, -1, -30 }) |minutes| {
+        try std.testing.expectEqual(@as(u64, 5), timing.basicInfoIntervalMinutes(minutes));
+    }
+    try std.testing.expectEqual(@as(u64, 1), timing.basicInfoIntervalMinutes(1));
+    try std.testing.expectEqual(@as(u64, 15), timing.basicInfoIntervalMinutes(15));
+}
+
 test "coverage converts valid report intervals and clamps unsafe ones" {
     try std.testing.expectEqual(@as(u64, 1000), timing.reportIntervalMs(std.math.nan(f64)));
     try std.testing.expectEqual(@as(u64, 1000), timing.reportIntervalMs(std.math.inf(f64)));

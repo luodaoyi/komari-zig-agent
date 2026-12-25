@@ -393,7 +393,11 @@ fn setBoolJson(object: std.json.ObjectMap, key: []const u8, out: *bool) !void {
 fn setIntJson(object: std.json.ObjectMap, key: []const u8, out: *i32) !void {
     if (object.get(key)) |value| {
         switch (value) {
-            .integer => |v| out.* = @intCast(v),
+            .integer => |v| out.* = std.math.cast(i32, v) orelse return error.Overflow,
+            .float => |v| {
+                if (!std.math.isFinite(v) or v < std.math.minInt(i32) or v > std.math.maxInt(i32)) return error.Overflow;
+            },
+            .number_string => return error.Overflow,
             else => {},
         }
     }

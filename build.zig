@@ -122,6 +122,7 @@ pub fn build(b: *std.Build) void {
         "test/thread_stack_test.zig",
         "test/report_interval_test.zig",
         "test/netstatic_test.zig",
+        "test/netstatic_concurrency_test.zig",
         "test/update_test.zig",
     };
     for (test_paths) |test_path| {
