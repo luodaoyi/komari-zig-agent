@@ -184,6 +184,7 @@ pub fn resolve(allocator: std.mem.Allocator, sysfs_root: []const u8, mount: Moun
     var dir = compat.openDir(sysfs_root, .{ .iterate = true }) catch return null;
     defer dir.close(std.Options.debug_io);
     var iterator = dir.iterate();
+    var fs_count: usize = 0;
     var all_count: usize = 0;
     var matching_count: usize = 0;
     var had_error_candidate = false;
@@ -194,6 +195,7 @@ pub fn resolve(allocator: std.mem.Allocator, sysfs_root: []const u8, mount: Moun
     while (iterator.next(std.Options.debug_io) catch return null) |entry| {
         if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "features")) continue;
         if (entry.kind != .directory and entry.kind != .sym_link and entry.kind != .unknown) continue;
+        fs_count += 1;
         var fs_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const fs_dir = std.fmt.bufPrint(&fs_buf, "{s}/{s}", .{ sysfs_root, entry.name }) catch return null;
         var group_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -215,7 +217,7 @@ pub fn resolve(allocator: std.mem.Allocator, sysfs_root: []const u8, mount: Moun
         }
     }
     if (matching_count > 1 or matching_error) return null;
-    if (matching_count == 0 and (had_error_candidate or matched_without_qgroup or all_count != 1)) return null;
+    if (matching_count == 0 and (had_error_candidate or matched_without_qgroup or fs_count != 1 or all_count != 1)) return null;
     var group_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const group = std.fmt.bufPrint(&group_buf, "{s}/{s}/qgroups/0_{d}", .{ sysfs_root, selected, id }) catch return null;
     const flags = readUint(group, "limit_flags");

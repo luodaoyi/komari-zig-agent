@@ -312,6 +312,10 @@ test "error candidates and a matched filesystem without the qgroup block global 
     try f.tmp.dir.deleteFile(std.testing.io, "sysfs/fs-b/qgroups/0_256/limit_flags");
     try f.put("sysfs/fs-b/devices/sda1", "");
     try expectUsage(f.env(), "", pool.total, pool.used);
+    // Multiple sysfs filesystems require positive device evidence even when only one has 0_256.
+    try f.tmp.dir.deleteFile(std.testing.io, "sysfs/fs-b/devices/sda1");
+    try f.tmp.dir.createDirPath(std.testing.io, "sysfs/fs-b/qgroups");
+    try expectUsage(f.env(), "", pool.total, pool.used);
 }
 
 test "real aggregation uses topmost overmounts and skips malformed or disappeared mounts" {
