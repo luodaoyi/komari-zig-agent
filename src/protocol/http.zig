@@ -403,13 +403,12 @@ fn requestReadOverAddresses(
     request_sent: *bool,
     comptime handshake: anytype,
 ) !response_helpers.HttpResponse {
-    if (addrs.len == 0) return error.ConnectFailed;
     const excluded = try allocator.alloc(bool, addrs.len);
     defer allocator.free(excluded);
     @memset(excluded, false);
-    const options = he.Options{ .deadline_ms = he.deadlineAfter(timeout_ms), .io_timeout_ms = timeout_ms };
     var last_err: ?anyerror = null;
     while (std.mem.indexOfScalar(bool, excluded, false) != null) {
+        const options = he.Options{ .deadline_ms = he.deadlineAfter(timeout_ms), .io_timeout_ms = timeout_ms };
         const won = he.connectDashboardTcp(allocator, addrs, excluded, family, host, net.getPort(addrs[0]), options) catch |err| {
             if (err == error.ConnectFailed) return last_err orelse err;
             return err;

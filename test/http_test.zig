@@ -826,6 +826,19 @@ fn failFirstRawTls(_: anytype, _: []const u8, _: bool) !void {
 }
 
 test "HTTP rotates past TLS handshake failure and sends business request once" {
+    try expectHttpTlsFailover(5_000, failFirstRawTls);
+}
+
+test "HTTP failover refreshes the TCP deadline after a slow TLS failure" {
+    try expectHttpTlsFailover(40, struct {
+        fn handshake(stream: anytype, host: []const u8, insecure: bool) !void {
+            if (tls_fail_once_calls == 0) try std.testing.io.sleep(.fromMilliseconds(60), .awake);
+            try failFirstRawTls(stream, host, insecure);
+        }
+    }.handshake);
+}
+
+fn expectHttpTlsFailover(timeout_ms: u64, comptime handshake: anytype) !void {
     const allocator = std.testing.allocator;
     tls_fail_once_calls = 0;
     const ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
@@ -839,7 +852,7 @@ test "HTTP rotates past TLS handshake failure and sends business request once" {
         try net.parseIp("127.0.0.1", server_a.ctx.listener.socket.address.getPort()),
         addr,
     };
-    const body = try http.requestViaAddressesForTest(allocator, &addrs_two, "/report", "127.0.0.1", 5_000, "POST", .{ .prefer_ip_version = "" }, failFirstRawTls);
+    const body = try http.requestViaAddressesForTest(allocator, &addrs_two, "/report", "127.0.0.1", timeout_ms, "POST", .{ .prefer_ip_version = "" }, handshake);
     defer allocator.free(body);
     try std.testing.expectEqualStrings("ok", body);
     try std.testing.expectEqual(@as(usize, 2), tls_fail_once_calls);

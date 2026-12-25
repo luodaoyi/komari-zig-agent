@@ -342,7 +342,7 @@ test "WebSocket handshake handles CRLF and rejects truncated or oversized lines"
     ));
 }
 
-fn serveWsStatus(listener: *std.Io.net.Server, allocator: std.mem.Allocator, status_line: []const u8, send_frame: bool) !void {
+fn serveWsStatus(listener: *std.Io.net.Server, allocator: std.mem.Allocator, status_line: []const u8, send_frame: bool, delay_ms: i64) !void {
     const io = std.testing.io;
     const stream = try listener.accept(io);
     defer stream.close(io);
@@ -361,6 +361,7 @@ fn serveWsStatus(listener: *std.Io.net.Server, allocator: std.mem.Allocator, sta
     }
     var write_buf: [256]u8 = undefined;
     var writer = stream.writer(io, &write_buf);
+    if (delay_ms > 0) try io.sleep(.fromMilliseconds(delay_ms), .awake);
     if (send_frame) {
         try writer.interface.print(
             "{s}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n\x81\x02ok",
@@ -373,23 +374,31 @@ fn serveWsStatus(listener: *std.Io.net.Server, allocator: std.mem.Allocator, sta
 }
 
 test "websocket failover skips 502 upgrade and completes on second address" {
+    try expectWsFailover(3_000, 0);
+}
+
+test "websocket failover refreshes the TCP deadline after a slow 502 upgrade" {
+    try expectWsFailover(50, 80);
+}
+
+fn expectWsFailover(timeout_ms: u64, delay_ms: i64) !void {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var bad = try net.initIp4(.{ 127, 0, 0, 1 }, 0).listen(io, .{});
     defer bad.deinit(io);
     var good = try net.initIp4(.{ 127, 0, 0, 1 }, 0).listen(io, .{});
     defer good.deinit(io);
-    var bad_task = try io.concurrent(serveWsStatus, .{ &bad, allocator, "HTTP/1.1 502 Bad Gateway", false });
+    var bad_task = try io.concurrent(serveWsStatus, .{ &bad, allocator, "HTTP/1.1 502 Bad Gateway", false, delay_ms });
     defer bad_task.await(io) catch {};
-    var good_task = try io.concurrent(serveWsStatus, .{ &good, allocator, "HTTP/1.1 101 Switching Protocols", true });
-    defer good_task.await(io) catch {};
+    var good_task = try io.concurrent(serveWsStatus, .{ &good, allocator, "HTTP/1.1 101 Switching Protocols", true, 0 });
+    defer good_task.cancel(io) catch {};
 
     const addrs = [_]net.Address{
         try net.parseIp("127.0.0.1", bad.socket.address.getPort()),
         try net.parseIp("127.0.0.1", good.socket.address.getPort()),
     };
     const cfg = .{
-        .timeout_ms = 3_000,
+        .timeout_ms = timeout_ms,
         .ws_read_timeout_ms = 3_000,
         .ignore_unsafe_cert = false,
         .custom_dns = "",
@@ -412,7 +421,7 @@ test "terminal websocket stops immediately on 404 without dialing second address
     var closed = try net.initIp4(.{ 127, 0, 0, 1 }, 0).listen(io, .{});
     const closed_port = closed.socket.address.getPort();
     closed.deinit(io);
-    var first_task = try io.concurrent(serveWsStatus, .{ &first, allocator, "HTTP/1.1 404 Not Found", false });
+    var first_task = try io.concurrent(serveWsStatus, .{ &first, allocator, "HTTP/1.1 404 Not Found", false, 0 });
     defer first_task.await(io) catch {};
 
     const addrs = [_]net.Address{

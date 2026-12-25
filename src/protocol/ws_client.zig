@@ -269,18 +269,17 @@ pub fn connectOverAddressesForTest(allocator: std.mem.Allocator, url: []const u8
 fn connectOverAddresses(allocator: std.mem.Allocator, url: []const u8, target: Target, cfg: anytype, deadline_ms: ?i64, addrs: []const net.Address) !*Client {
     const terminal = deadline_ms != null;
     const connect_timeout_ms = if (terminal) 0 else http.timeoutMsForConfig(cfg);
-    const overall_deadline_ms = deadline_ms orelse he.deadlineAfter(connect_timeout_ms);
-    const options = he.Options{
-        .deadline_ms = overall_deadline_ms,
-        .timeout_err = if (terminal) error.TerminalConnectDeadline else error.Timeout,
-        .cancellable_io = terminal,
-        .io_timeout_ms = connect_timeout_ms,
-    };
     const excluded = try allocator.alloc(bool, addrs.len);
     defer allocator.free(excluded);
     @memset(excluded, false);
     var last_err: ?anyerror = null;
     while (std.mem.indexOfScalar(bool, excluded, false) != null) {
+        const options = he.Options{
+            .deadline_ms = deadline_ms orelse he.deadlineAfter(connect_timeout_ms),
+            .timeout_err = if (terminal) error.TerminalConnectDeadline else error.Timeout,
+            .cancellable_io = terminal,
+            .io_timeout_ms = connect_timeout_ms,
+        };
         try checkConnectDeadline(deadline_ms);
         const won = he.connectDashboardTcp(allocator, addrs, excluded, http.dashboardAddressFamily(cfg), target.host, target.port, options) catch |err| {
             if (err == error.ConnectFailed) return last_err orelse err;
