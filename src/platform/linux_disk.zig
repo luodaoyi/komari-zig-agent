@@ -147,9 +147,8 @@ fn selectMounts(allocator: std.mem.Allocator, mounts: []const MountEntry, includ
             .btrfs_device = if (is_btrfs and mount.device.len != 0) diskDeviceKey(mount.device, mount.fstype) else null,
             .btrfs_major_minor = if (is_btrfs and mount.major_minor.len != 0 and !std.mem.eql(u8, mount.major_minor, "0:0")) mount.major_minor else null,
         };
-        // Quota discovery is best-effort and uses a separate allocator so optional qgroup
-        // lookup never leaves partial state inside the collector arena.
-        if (btrfs_quota.resolve(std.heap.page_allocator, env.btrfs_sysfs_root, mount, usage)) |quota| {
+        // Propagate allocator OOM from resolve() while keeping missing/invalid quotas optional.
+        if (try btrfs_quota.resolve(std.heap.page_allocator, env.btrfs_sysfs_root, mount, usage)) |quota| {
             defer std.heap.page_allocator.free(quota.fsid);
             item.usage = quota.usage;
             item.key = try std.fmt.allocPrint(allocator, "btrfs-qgroup:{s}:{d}", .{ quota.fsid, quota.subvolid });
@@ -171,8 +170,7 @@ fn selectMounts(allocator: std.mem.Allocator, mounts: []const MountEntry, includ
                 if (other.is_qgroup or !std.ascii.eqlIgnoreCase(other.mount.fstype, "btrfs")) continue;
                 const same_dev = item.btrfs_device != null and other.btrfs_device != null and std.mem.eql(u8, item.btrfs_device.?, other.btrfs_device.?);
                 const same_mm = item.btrfs_major_minor != null and other.btrfs_major_minor != null and std.mem.eql(u8, item.btrfs_major_minor.?, other.btrfs_major_minor.?);
-                const unknown_legacy_pair = item.btrfs_major_minor == null or other.btrfs_major_minor == null;
-                if (same_dev or same_mm or unknown_legacy_pair) {
+                if (same_dev or same_mm) {
                     shadowed = true;
                     break;
                 }

@@ -232,6 +232,16 @@ test "mixed qgroup and statfs subvolumes on the same Btrfs device do not double-
     );
     try expectUsage(f.env(), "", pool.total, pool.used);
     try expectUsage(f.env(), "/;/data", pool.total, pool.used);
+    // In legacy /proc/mounts fallback (no major:minor), distinct Btrfs devices keep both entries.
+    try f.put("mounts",
+        \\/dev/sda1 / btrfs rw,subvolid=257 0 0
+        \\/dev/sdb1 /backup btrfs rw 0 0
+        \\
+    );
+    const mounts_path = try std.fs.path.join(std.testing.allocator, &.{ f.root, "mounts" });
+    defer std.testing.allocator.free(mounts_path);
+    const legacy_env: disk.DiskEnv = .{ .mountinfo_path = null, .mounts_path = mounts_path, .btrfs_sysfs_root = f.sysfs_root, .statfs_fn = fixtureStatfs };
+    try expectUsage(legacy_env, "", 60 * GiB, 15 * GiB);
 }
 
 test "missing preferred fields fall back as a whole pair without splicing exclusive or statfs used" {
@@ -451,7 +461,7 @@ test "resolver returns an owned fsid and accepts hexadecimal pairs within the 12
         .device = "/dev/sda1",
         .btrfs_subvolid = 256,
     };
-    const resolved = quota.resolve(std.testing.allocator, f.sysfs_root, mount, pool) orelse return error.TestUnexpectedResult;
+    const resolved = (try quota.resolve(std.testing.allocator, f.sysfs_root, mount, pool)) orelse return error.TestUnexpectedResult;
     defer std.testing.allocator.free(resolved.fsid);
     try std.testing.expectEqualStrings("fs-a", resolved.fsid);
     try std.testing.expectEqual(@as(u64, 256), resolved.subvolid);

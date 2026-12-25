@@ -178,7 +178,7 @@ fn matchesMountFs(fs_dir: []const u8, device: []const u8, major_minor: []const u
 
 /// Resolves an unambiguous, complete qgroup pair smaller than the statfs pool.
 /// All discovery is read-only; missing, invalid, inaccessible or ambiguous data falls back.
-pub fn resolve(allocator: std.mem.Allocator, sysfs_root: []const u8, mount: MountEntry, statfs_usage: common.DiskInfo) ?ResolvedQuota {
+pub fn resolve(allocator: std.mem.Allocator, sysfs_root: []const u8, mount: MountEntry, statfs_usage: common.DiskInfo) error{OutOfMemory}!?ResolvedQuota {
     if (!std.ascii.eqlIgnoreCase(mount.fstype, "btrfs")) return null;
     const id = mount.btrfs_subvolid orelse return null;
     var dir = compat.openDir(sysfs_root, .{ .iterate = true }) catch return null;
@@ -192,7 +192,10 @@ pub fn resolve(allocator: std.mem.Allocator, sysfs_root: []const u8, mount: Moun
     var matched_without_qgroup = false;
     var selected_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var selected: []const u8 = "";
-    while (iterator.next(std.Options.debug_io) catch return null) |entry| {
+    while (iterator.next(std.Options.debug_io) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return null;
+    }) |entry| {
         if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "features")) continue;
         if (entry.kind != .directory and entry.kind != .sym_link and entry.kind != .unknown) continue;
         fs_count += 1;
@@ -228,5 +231,5 @@ pub fn resolve(allocator: std.mem.Allocator, sysfs_root: []const u8, mount: Moun
     const used = readUint(group, if (referenced) "referenced" else "exclusive");
     if (limit != .ok or used != .ok) return null;
     if (limit.ok == 0 or limit.ok >= statfs_usage.total) return null;
-    return .{ .fsid = allocator.dupe(u8, selected) catch return null, .subvolid = id, .usage = .{ .total = limit.ok, .used = @min(used.ok, limit.ok) } };
+    return .{ .fsid = try allocator.dupe(u8, selected), .subvolid = id, .usage = .{ .total = limit.ok, .used = @min(used.ok, limit.ok) } };
 }
