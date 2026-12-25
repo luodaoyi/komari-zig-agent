@@ -1,3 +1,4 @@
+//! macOS system, disk, network, and process collectors.
 const common = @import("common.zig");
 const bsd_common = @import("bsd_common.zig");
 const gpu = @import("gpu.zig");
@@ -6,17 +7,25 @@ const netstatic = @import("report_netstatic");
 const compat = @import("compat");
 const debug = @import("debug");
 
+/// APFS-aware filesystem discovery and aggregation.
+pub const darwin_disk = @import("darwin_disk.zig");
+
+/// Releases owned network samples.
 pub const freeNicSamples = bsd_common.freeNicSamples;
+/// Parses BSD netstat byte counters.
 pub const parseNetstatNicSamples = bsd_common.parseNetstatNicSamples;
+/// Removes netstat interface-name suffixes.
 pub const normalizeNetstatIfaceName = bsd_common.normalizeNetstatIfaceName;
+/// Extracts interface names from netstat output.
 pub const parseNetstatInterfaceNames = bsd_common.parseNetstatInterfaceNames;
+/// Extracts a local address from ifconfig output.
 pub const parseIfconfigLocalIp = bsd_common.parseIfconfigLocalIp;
 
 var sample_mutex: compat.Mutex = .{};
 var network_tracker: compat.net_counter.SpeedTracker = .{};
 var previous_cpu: ?[4]u32 = null;
-var disk_cache: bsd_common.DiskCache = .{};
 const connection_cache_ttl_ms = 5_000;
+/// Caches complete connection counts for five seconds.
 pub const ConnectionCache = bsd_common.TimedCache(common.ConnectionInfo, connection_cache_ttl_ms);
 var connection_cache: ConnectionCache = .{};
 var process_cache: bsd_common.TimedCache(u64, 5_000) = .{};
@@ -70,7 +79,12 @@ comptime {
 
 /// macOS collectors for system info, disks, and interfaces.
 pub fn basicInfo(allocator: std.mem.Allocator) !common.BasicInfo {
-    var info = common.BasicInfo{
+    return basicInfoWithOptions(allocator, .{});
+}
+
+/// Collects basic information using the configured disk selection.
+pub fn basicInfoWithOptions(allocator: std.mem.Allocator, options: common.SnapshotOptions) !common.BasicInfo {
+    var info: common.BasicInfo = .{
         .cpu = .{
             .name = bsd_common.sysctlStringNative(allocator, "machdep.cpu.brand_string") catch |err| switch (err) {
                 error.OutOfMemory => return err,
@@ -85,7 +99,10 @@ pub fn basicInfo(allocator: std.mem.Allocator) !common.BasicInfo {
         .kernel_version = try bsd_common.commandFirstLine(allocator, &.{ "uname", "-r" }, ""),
         .mem_total = bsd_common.sysctlIntNative("hw.memsize") catch 0,
         .swap_total = (swapInfo() catch common.MemInfo{}).total,
-        .disk_total = (diskInfo(allocator) catch common.DiskInfo{}).total,
+        .disk_total = (diskInfoWithMountpoints(allocator, options.include_mountpoints) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => common.DiskInfo{},
+        }).total,
         .gpu_name = try gpuName(allocator),
         .virtualization = try virtualization(allocator),
     };
@@ -95,6 +112,7 @@ pub fn basicInfo(allocator: std.mem.Allocator) !common.BasicInfo {
     return info;
 }
 
+/// Collects a monitoring sample with the configured disk and network filters.
 pub fn snapshot(options: common.SnapshotOptions) !common.Snapshot {
     return .{
         .cpu = .{ .architecture = common.normalizeArch(@tagName(@import("builtin").cpu.arch)), .cores = @intCast(std.Thread.getCpuCount() catch 1), .usage = cpuUsage() catch 0.001 },
@@ -109,71 +127,14 @@ pub fn snapshot(options: common.SnapshotOptions) !common.Snapshot {
     };
 }
 
+/// Returns physical disks with real paths and filesystem types.
 pub fn diskList(allocator: std.mem.Allocator) ![]common.DiskMount {
-    const out = bsd_common.commandOutput(allocator, &.{ "df", "-k", "-P" }) catch |err| {
-        if (err == error.OutOfMemory) return err;
-        return allocator.alloc(common.DiskMount, 0);
-    };
-    defer allocator.free(out);
-    var list: std.ArrayList(common.DiskMount) = .empty;
-    errdefer {
-        for (list.items) |disk| {
-            allocator.free(disk.mountpoint);
-            allocator.free(disk.fstype);
-        }
-        list.deinit(allocator);
-    }
-    var lines = std.mem.splitScalar(u8, out, '\n');
-    _ = lines.next();
-    while (lines.next()) |line| {
-        var fields = std.mem.tokenizeAny(u8, line, " \t");
-        const fs = fields.next() orelse continue;
-        if (!std.mem.startsWith(u8, fs, "/dev/")) continue;
-        _ = fields.next();
-        _ = fields.next();
-        _ = fields.next();
-        _ = fields.next();
-        const mountpoint = fields.next() orelse continue;
-        try list.ensureUnusedCapacity(allocator, 1);
-        const owned_mountpoint = try allocator.dupe(u8, mountpoint);
-        errdefer allocator.free(owned_mountpoint);
-        list.appendAssumeCapacity(.{
-            .mountpoint = owned_mountpoint,
-            .fstype = try allocator.dupe(u8, "apfs"),
-        });
-    }
-    return list.toOwnedSlice(allocator);
+    return darwin_disk.diskListWithEnv(allocator, darwin_disk.productionEnv());
 }
 
+/// Returns the configured monitoring disk labels.
 pub fn monitoringDiskList(allocator: std.mem.Allocator, include_mountpoints: []const u8) ![]const []const u8 {
-    var out: std.ArrayList([]const u8) = .empty;
-    errdefer {
-        for (out.items) |item| allocator.free(item);
-        out.deinit(allocator);
-    }
-    if (include_mountpoints.len != 0) {
-        var mounts = std.mem.splitScalar(u8, include_mountpoints, ';');
-        while (mounts.next()) |raw| {
-            const mountpoint = std.mem.trim(u8, raw, " \t\r\n");
-            if (mountpoint.len == 0) continue;
-            try out.ensureUnusedCapacity(allocator, 1);
-            out.appendAssumeCapacity(try allocator.dupe(u8, mountpoint));
-        }
-        return out.toOwnedSlice(allocator);
-    }
-    const disks = try diskList(allocator);
-    defer {
-        for (disks) |disk| {
-            allocator.free(disk.mountpoint);
-            allocator.free(disk.fstype);
-        }
-        allocator.free(disks);
-    }
-    for (disks) |disk| {
-        try out.ensureUnusedCapacity(allocator, 1);
-        out.appendAssumeCapacity(try std.fmt.allocPrint(allocator, "{s} ({s})", .{ disk.mountpoint, disk.fstype }));
-    }
-    return out.toOwnedSlice(allocator);
+    return darwin_disk.monitoringDiskListWithEnv(allocator, include_mountpoints, darwin_disk.productionEnv());
 }
 
 /// Collects physical memory and its current use from Mach.
@@ -203,40 +164,14 @@ fn swapInfo() !common.MemInfo {
     return .{ .total = usage.total, .used = usage.used };
 }
 
-fn diskInfo(allocator: std.mem.Allocator) !common.DiskInfo {
+/// Returns cached default-mode physical disk totals.
+pub fn diskInfo(allocator: std.mem.Allocator) !common.DiskInfo {
     return diskInfoWithMountpoints(allocator, "");
 }
 
-fn diskInfoWithMountpoints(allocator: std.mem.Allocator, include_mountpoints: []const u8) !common.DiskInfo {
-    return disk_cache.get(allocator, include_mountpoints, collectDiskInfo);
-}
-
-fn collectDiskInfo(allocator: std.mem.Allocator, include_mountpoints: []const u8) !common.DiskInfo {
-    if (include_mountpoints.len != 0) {
-        var total = common.DiskInfo{};
-        var mounts = std.mem.splitScalar(u8, include_mountpoints, ';');
-        while (mounts.next()) |raw_mount| {
-            const mountpoint = std.mem.trim(u8, raw_mount, " \t\r\n");
-            if (mountpoint.len == 0) continue;
-            const usage = bsd_common.mountedDiskUsage(allocator, mountpoint) catch continue;
-            total.total += usage.total;
-            total.used += usage.used;
-        }
-        return total;
-    }
-    const out = try bsd_common.commandOutput(allocator, &.{ "df", "-k", "-P" });
-    defer allocator.free(out);
-    var total = common.DiskInfo{};
-    var lines = std.mem.splitScalar(u8, out, '\n');
-    _ = lines.next();
-    while (lines.next()) |line| {
-        var fields = std.mem.tokenizeAny(u8, line, " \t");
-        const fs = fields.next() orelse continue;
-        if (!std.mem.startsWith(u8, fs, "/dev/")) continue;
-        total.total += (std.fmt.parseInt(u64, fields.next() orelse "0", 10) catch 0) * 1024;
-        total.used += (std.fmt.parseInt(u64, fields.next() orelse "0", 10) catch 0) * 1024;
-    }
-    return total;
+/// Returns cached physical totals for the requested mountpoints.
+pub fn diskInfoWithMountpoints(allocator: std.mem.Allocator, include_mountpoints: []const u8) !common.DiskInfo {
+    return darwin_disk.cachedDiskInfo(allocator, include_mountpoints);
 }
 
 fn networkInfoWithOptions(allocator: std.mem.Allocator, options: common.SnapshotOptions) !common.NetworkInfo {
@@ -253,7 +188,7 @@ fn networkInfoWithOptions(allocator: std.mem.Allocator, options: common.Snapshot
     sample_mutex.lock();
     defer sample_mutex.unlock();
     const rates = try network_tracker.update(std.heap.page_allocator, samples, compat.monotonicMilliTimestamp(), compat.milliTimestamp(), options.host_proc);
-    var current = common.NetworkInfo{ .up = rates.up, .down = rates.down, .totalUp = rates.total_up, .totalDown = rates.total_down };
+    var current: common.NetworkInfo = .{ .up = rates.up, .down = rates.down, .totalUp = rates.total_up, .totalDown = rates.total_down };
 
     if (options.month_rotate != 0) {
         const totals = netstatic.applyMonthlyTotalsFiltered(std.heap.page_allocator, options.month_rotate, options.include_nics, options.exclude_nics);
@@ -267,7 +202,7 @@ fn networkInfoWithOptions(allocator: std.mem.Allocator, options: common.Snapshot
 pub fn networkTotalsNative(allocator: std.mem.Allocator, options: common.SnapshotOptions) !common.NetworkInfo {
     const samples = try networkSamplesNative(allocator, options);
     defer bsd_common.freeNicSamples(allocator, samples);
-    var totals = common.NetworkInfo{};
+    var totals: common.NetworkInfo = .{};
     for (samples) |sample| {
         totals.totalUp +|= sample.counters.tx;
         totals.totalDown +|= sample.counters.rx;
@@ -330,10 +265,12 @@ pub fn parseInterfaceMessageSamples(allocator: std.mem.Allocator, bytes: []const
     return samples.toOwnedSlice(allocator);
 }
 
+/// Lists interfaces matching the configured filters.
 pub fn interfaceList(allocator: std.mem.Allocator, include_nics: []const u8, exclude_nics: []const u8) ![]const []const u8 {
     return bsd_common.interfaceListNative(allocator, include_nics, exclude_nics);
 }
 
+/// Finds local addresses on interfaces matching the configured filters.
 pub fn localIpFromInterfaces(allocator: std.mem.Allocator, include_nics: []const u8, exclude_nics: []const u8) !common.LocalIpInfo {
     return bsd_common.localIpNative(allocator, include_nics, exclude_nics);
 }

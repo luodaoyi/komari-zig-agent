@@ -1,5 +1,7 @@
+//! Build configuration and unit-test registration.
 const std = @import("std");
 
+/// Configures the executable and platform test suites.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -94,6 +96,7 @@ pub fn build(b: *std.Build) void {
         "test/linux_basic_info_test.zig",
         "test/freebsd_basic_info_test.zig",
         "test/darwin_basic_info_test.zig",
+        "test/darwin_disk_test.zig",
         "src/platform/gpu.zig",
         "test/windows_provider_test.zig",
         "test/disk_filter_test.zig",
