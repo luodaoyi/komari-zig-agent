@@ -564,3 +564,33 @@ test "production reader accepts exact file bound and zero usage without child fa
     // rather than silently changing accounting sources to v1 or a child.
     try std.testing.expectEqual(null, cgroup.readContainerSample(fixture.root(), null, 8));
 }
+
+test "direct v1 combined root with v1 cpu.stat is not misclassified as v2" {
+    var fixture = try CpuFixture.init();
+    defer fixture.deinit();
+    try fixture.write("cpu.stat", "nr_periods 10\nnr_throttled 1\nthrottled_time 500\n");
+    try fixture.write("cpuacct.usage", "1000000000\n");
+    try fixture.write("cpu.cfs_quota_us", "200000\n");
+    try fixture.write("cpu.cfs_period_us", "100000\n");
+    const sample = cgroup.readContainerSample(fixture.root(), null, 8).?;
+    try std.testing.expectEqual(@as(u64, second), sample.usage_ns);
+    try expectPercent(2, sample.cores);
+    // A cpu.stat containing usage_usec must stay fail-closed as v2.
+    try fixture.write("cpu.stat", "nr_periods 10\nusage_usec bad\n");
+    try std.testing.expectEqual(null, cgroup.readContainerSample(fixture.root(), null, 8));
+}
+
+test "v1 cpuset prefers effective_cpus and fails closed when effective is empty" {
+    var fixture = try CpuFixture.init();
+    defer fixture.deinit();
+    try fixture.write("cpuacct/cpuacct.usage", "1000000000\n");
+    try fixture.write("cpuset/cpuset.cpus", "0-7\n");
+    // Without effective_cpus, fall back to requested cpuset.cpus.
+    try expectPercent(8, cgroup.readContainerSample(fixture.root(), null, 16).?.cores);
+    // When effective_cpus is present, prefer it over requested cpuset.cpus.
+    try fixture.write("cpuset/cpuset.effective_cpus", "0-3\n");
+    try expectPercent(4, cgroup.readContainerSample(fixture.root(), null, 16).?.cores);
+    // Empty effective_cpus must fail closed instead of falling back to requested.
+    try fixture.write("cpuset/cpuset.effective_cpus", "\n");
+    try std.testing.expectEqual(null, cgroup.readContainerSample(fixture.root(), null, 16));
+}

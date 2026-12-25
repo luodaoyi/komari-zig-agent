@@ -139,15 +139,27 @@ fn readV1(root: []const u8, usage: []const u8, cpu_dir: ?[]const u8, cpuset_dir:
         break;
     }
     var cpuset: ?u32 = null;
-    for ([_][]const u8{ "cpuset/cpuset.cpus", "cpuset.cpus" }) |name| {
-        const value = if (cpuset_dir) |dir| readAt(dir, "cpuset.cpus", &qbuf) else readAt(root, name, &qbuf);
-        switch (value) {
-            .err => return null,
-            .missing => if (cpuset_dir != null) break,
-            .ok => |s| {
-                cpuset = parseCpusetCount(s) orelse return null;
-                break;
-            },
+    if (cpuset_dir) |dir| {
+        for ([_][]const u8{ "cpuset.effective_cpus", "cpuset.cpus" }) |name| {
+            switch (readAt(dir, name, &qbuf)) {
+                .err => return null,
+                .missing => {},
+                .ok => |s| {
+                    cpuset = parseCpusetCount(s) orelse return null;
+                    break;
+                },
+            }
+        }
+    } else {
+        for ([_][]const u8{ "cpuset/cpuset.effective_cpus", "cpuset.effective_cpus", "cpuset/cpuset.cpus", "cpuset.cpus" }) |name| {
+            switch (readAt(root, name, &qbuf)) {
+                .err => return null,
+                .missing => {},
+                .ok => |s| {
+                    cpuset = parseCpusetCount(s) orelse return null;
+                    break;
+                },
+            }
         }
     }
     return .{ .usage_ns = ns, .cores = capacity(visible, quota, cpuset) orelse return null };
@@ -217,12 +229,26 @@ fn readMounts(path: []const u8, visible: u32) ?Sample {
     };
 }
 
+fn isV1CpuStat(stat: []const u8) bool {
+    var has_v1_marker = false;
+    var lines = std.mem.splitScalar(u8, stat, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeAny(u8, line, " \t\r");
+        const key = fields.next() orelse continue;
+        if (std.mem.eql(u8, key, "usage_usec")) return false;
+        if (std.mem.eql(u8, key, "nr_periods") or
+            std.mem.eql(u8, key, "nr_throttled") or
+            std.mem.eql(u8, key, "throttled_time")) has_v1_marker = true;
+    }
+    return has_v1_marker;
+}
+
 /// Reads only the mounted container root, never a process leaf or child sum.
 pub fn readContainerSample(cgroup_root: []const u8, mountinfo_path: ?[]const u8, visible_cores: u32) ?Sample {
     if (visible_cores == 0) return null;
     var buf: [max_cgroup_file_bytes + 1]u8 = undefined;
     switch (readAt(cgroup_root, "cpu.stat", &buf)) {
-        .ok => |s| return readV2(cgroup_root, s, visible_cores),
+        .ok => |s| if (!isV1CpuStat(s)) return readV2(cgroup_root, s, visible_cores),
         .err => return null,
         .missing => {},
     }
