@@ -206,6 +206,12 @@ fn addTest(
         .optimize = optimize,
     });
     addCompatImports(report_netstatic, compat_module, net_module);
+    const platform_windows_gpu_idd = b.createModule(.{
+        .root_source_file = b.path("src/platform/windows_gpu_idd.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    tests.root_module.addImport("platform_windows_gpu_idd", platform_windows_gpu_idd);
     if (target.result.os.tag == .windows) {
         tests.root_module.linkSystemLibrary("advapi32", .{});
         tests.root_module.linkSystemLibrary("iphlpapi", .{});
@@ -217,6 +223,7 @@ fn addTest(
         addCompatImports(platform_windows, compat_module, net_module);
         platform_windows.addImport("debug", debug_module);
         platform_windows.addImport("report_netstatic", report_netstatic);
+        platform_windows.addImport("windows_gpu_idd.zig", platform_windows_gpu_idd);
         tests.root_module.addImport("platform_windows", platform_windows);
 
         const platform_provider = b.createModule(.{
@@ -240,6 +247,7 @@ fn addTest(
             shared.addImport("compat", compat_module);
             platform_windows.addImport(file, shared);
             platform_provider.addImport(file, shared);
+            if (std.mem.eql(u8, file, "gpu.zig")) platform_windows_gpu_idd.addImport(file, shared);
         }
     }
     tests.root_module.addImport("version", version_module);
