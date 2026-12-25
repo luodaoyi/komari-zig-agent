@@ -150,7 +150,7 @@ pub fn snapshot(options: common.SnapshotOptions) !common.Snapshot {
         .swap = mem_swap.swap,
         .load = try loadInfo(options.host_proc),
         .disk = try cachedDiskInfoWithMountpoints(options.include_mountpoints),
-        .network = try networkInfo(options),
+        .network = networkInfo(options) catch .{},
         .connections = try cachedConnectionsInfo(options.host_proc),
         .uptime = try uptime(options.host_proc),
         .process = try cachedProcessCount(options.host_proc),
