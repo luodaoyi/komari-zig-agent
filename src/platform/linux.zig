@@ -1,3 +1,4 @@
+//! Linux monitoring collectors and option forwarding.
 const std = @import("std");
 const common = @import("common.zig");
 const gpu = @import("gpu.zig");
@@ -15,6 +16,8 @@ pub const linux_disk = @import("linux_disk.zig");
 pub const btrfs_quota = @import("linux_btrfs_quota.zig");
 pub const diskList = linux_disk.diskList;
 pub const monitoringDiskList = linux_disk.monitoringDiskList;
+/// Lists monitored mounts and selected ZFS pools.
+pub const monitoringDiskListWithOptions = linux_disk.monitoringDiskListWithOptions;
 pub const monitoringDiskListFromMountsForTest = linux_disk.monitoringDiskListFromMountsForTest;
 pub const diskDeviceKey = linux_disk.diskDeviceKey;
 pub const isPhysicalMount = linux_disk.isPhysicalMount;
@@ -125,7 +128,7 @@ pub fn basicInfoWithOptions(allocator: std.mem.Allocator, options: common.Snapsh
         .kernel_version = try readFirstLine(allocator, "/proc/sys/kernel/osrelease"),
         .mem_total = (try memInfo()).total,
         .swap_total = (try swapInfo()).total,
-        .disk_total = (try linux_disk.cachedDiskInfo(options.include_mountpoints)).total,
+        .disk_total = (try linux_disk.cachedDiskInfoWithOptions(options)).total,
         .gpu_name = try gpuName(allocator),
         .virtualization = try virtualization(allocator),
     };
@@ -143,7 +146,7 @@ pub fn snapshot(options: common.SnapshotOptions) !common.Snapshot {
         .ram = mem_swap.ram,
         .swap = mem_swap.swap,
         .load = try loadInfo(options.host_proc),
-        .disk = try linux_disk.cachedDiskInfo(options.include_mountpoints),
+        .disk = try linux_disk.cachedDiskInfoWithOptions(options),
         .network = networkInfo(options) catch .{},
         .connections = try cachedConnectionsInfo(options.host_proc),
         .uptime = try uptime(options.host_proc),

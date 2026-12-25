@@ -1,5 +1,90 @@
+//! FreeBSD collector and pool capacity tests.
 const std = @import("std");
 const freebsd = @import("platform_freebsd");
+const zfs_tests = @import("zfs_test.zig");
+const DiskInfo = @typeInfo(@FieldType(freebsd.ZfsDiskCache, "value")).optional.child;
+const Options = @typeInfo(@TypeOf(freebsd.diskInfoWithOptions)).@"fn".params[1].type.?;
+
+fn poolMounts(a: std.mem.Allocator) ![]u8 {
+    return a.dupe(u8, "tank /tank zfs rw 0 0\ntank/data /tank/data zfs rw 0 0\n/dev/ada0 /boot ufs rw 0 0\n");
+}
+fn poolMountUsage(_: std.mem.Allocator, path: []const u8) !DiskInfo {
+    return if (std.mem.eql(u8, path, "/boot")) .{ .total = 20, .used = 5 } else .{ .total = 90, .used = 30 };
+}
+fn poolDf(a: std.mem.Allocator) ![]u8 {
+    return a.dupe(u8, "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/ada0 90 30 60 33% /boot\n");
+}
+fn poolEnv(f: *zfs_tests.Fixture) freebsd.FreebsdDiskEnv {
+    return .{ .mount_p_fn = poolMounts, .mount_usage_fn = poolMountUsage, .df_fn = poolDf, .zfs_env = f.env(freebsd.zfs) };
+}
+fn expectPool(a: std.mem.Allocator, options: Options, env: freebsd.FreebsdDiskEnv, total: u64, used: u64) !void {
+    const usage = try freebsd.diskInfoWithZfsEnv(a, options, env);
+    try std.testing.expectEqual(total, usage.total);
+    try std.testing.expectEqual(used, usage.used);
+}
+test "FreeBSD ZFS exact wildcard partial and dataset dedup matrix" {
+    var f: zfs_tests.Fixture = try .init();
+    defer f.deinit();
+    const env: freebsd.FreebsdDiskEnv = poolEnv(&f);
+    const mixed: Options = .{ .include_mountpoints = "/tank;/tank/data;/tank/data/child;/boot", .zfs_pools = "tank" };
+    try expectPool(std.testing.allocator, mixed, env, 120, 45);
+    const labels = try freebsd.monitoringDiskListWithZfsEnv(std.testing.allocator, mixed, env);
+    defer {
+        for (labels) |label| std.testing.allocator.free(label);
+        std.testing.allocator.free(labels);
+    }
+    try std.testing.expectEqual(@as(usize, 2), labels.len);
+    try std.testing.expectEqualStrings("/boot", labels[0]);
+    try std.testing.expectEqualStrings("tank (zfs pool)", labels[1]);
+    try expectPool(std.testing.allocator, .{ .zfs_pools = "*" }, env, 150, 60);
+    try expectPool(std.testing.allocator, .{ .zfs_pools = "tank,missing" }, env, 100, 40);
+    try std.testing.expectEqual(@as(usize, 1), f.warnings);
+    try expectPool(std.testing.allocator, .{ .include_mountpoints = "/tank" }, env, 90, 30);
+    try std.testing.expectEqual(@as(usize, 4), f.calls);
+    f.failure = error.OutOfMemory;
+    try std.testing.expectError(error.OutOfMemory, freebsd.diskInfoWithZfsEnv(std.testing.allocator, mixed, env));
+}
+test "FreeBSD ZFS command failures stay uncached and recover immediately" {
+    var f: zfs_tests.Fixture = try .init();
+    defer f.deinit();
+    const options: Options = .{ .include_mountpoints = "/tank", .zfs_pools = "tank" };
+    for ([_]?anyerror{ null, error.CommandTimedOut, error.StreamTooLong, error.CommandFailed }) |failure| {
+        var cache: freebsd.ZfsDiskCache = .{};
+        var env: freebsd.FreebsdDiskEnv = poolEnv(&f);
+        f.failure = failure;
+        if (failure == null) env.zfs_env.search_dirs = &.{};
+        const fallback = try freebsd.cachedDiskInfoWithZfsEnv(&cache, std.testing.allocator, options, 100, env);
+        try std.testing.expectEqual(@as(u64, 90), fallback.total);
+        try std.testing.expectEqual(@as(u64, 30), fallback.used);
+        try std.testing.expect(cache.value == null);
+        f.failure = null;
+        const recovered = try freebsd.cachedDiskInfoWithZfsEnv(&cache, std.testing.allocator, options, 101, poolEnv(&f));
+        try std.testing.expectEqual(@as(u64, 100), recovered.total);
+        try std.testing.expectEqual(@as(u64, 40), recovered.used);
+        try std.testing.expect(cache.get(.{ .include_mountpoints = "/tank", .zfs_pools = "rpool" }, 102) == null);
+        try std.testing.expect(cache.get(.{ .include_mountpoints = "/boot", .zfs_pools = "tank" }, 102) == null);
+        try std.testing.expect(cache.get(options, 102) != null);
+        const other = try freebsd.cachedDiskInfoWithZfsEnv(&cache, std.testing.allocator, .{ .zfs_pools = "rpool" }, 103, poolEnv(&f));
+        try std.testing.expectEqual(@as(u64, 50), other.total);
+        const mixed = try freebsd.cachedDiskInfoWithZfsEnv(&cache, std.testing.allocator, .{ .include_mountpoints = "/boot", .zfs_pools = "tank" }, 104, poolEnv(&f));
+        try std.testing.expectEqual(@as(u64, 120), mixed.total);
+        try std.testing.expectEqual(@as(u64, 45), mixed.used);
+    }
+}
+fn poolAllocations(a: std.mem.Allocator, env: freebsd.FreebsdDiskEnv) !void {
+    const options: Options = .{ .include_mountpoints = "/tank/data;/boot", .zfs_pools = "tank" };
+    try expectPool(a, options, env, 120, 45);
+    const labels = try freebsd.monitoringDiskListWithZfsEnv(a, options, env);
+    defer {
+        for (labels) |label| a.free(label);
+        a.free(labels);
+    }
+}
+test "FreeBSD pool capacity and labels propagate every allocator failure" {
+    var f: zfs_tests.Fixture = try .init();
+    defer f.deinit();
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, poolAllocations, .{poolEnv(&f)});
+}
 
 test "freebsd ifconfig parser fills public NIC IPv4 like hostuno ixl0" {
     const text =

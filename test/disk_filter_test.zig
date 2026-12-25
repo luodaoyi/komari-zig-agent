@@ -1,8 +1,10 @@
+//! Linux disk selection, quotas and pool capacity tests.
 const std = @import("std");
 const linux = @import("platform_linux");
 const disk = linux.linux_disk;
 const quota = linux.btrfs_quota;
 const DiskInfo = @FieldType(disk.DiskCache, "value");
+const zfs_tests = @import("zfs_test.zig");
 pub const GiB: u64 = 1024 * 1024 * 1024;
 pub const pool: DiskInfo = .{ .total = 2048 * GiB, .used = 900 * GiB };
 
@@ -72,6 +74,95 @@ fn fixtureStatfs(_: ?*const anyopaque, _: std.mem.Allocator, mountpoint: []const
     if (std.mem.eql(u8, mountpoint, "/gone")) return error.FileNotFound;
     if (std.mem.startsWith(u8, mountpoint, "/backup")) return .{ .total = 50 * GiB, .used = 12 * GiB };
     return pool;
+}
+
+fn zfsMountUsage(_: ?*const anyopaque, _: std.mem.Allocator, path: []const u8, _: *?std.StringHashMap(DiskInfo)) anyerror!DiskInfo {
+    return if (std.mem.eql(u8, path, "/boot")) .{ .total = 20, .used = 5 } else .{ .total = 70, .used = 25 };
+}
+fn expectZfs(a: std.mem.Allocator, options: linux.SnapshotOptions, env: disk.DiskEnv, total: u64, used: u64) !void {
+    const usage = try disk.diskInfoWithZfsEnv(a, options, env);
+    try std.testing.expectEqual(total, usage.total);
+    try std.testing.expectEqual(used, usage.used);
+}
+test "Linux ZFS exact wildcard partial missing and dataset dedup matrix" {
+    var f: DiskFixture = try .init();
+    defer f.deinit();
+    var z: zfs_tests.Fixture = try .init();
+    defer z.deinit();
+    try f.put("mountinfo", "1 0 0:1 / /tank rw - zfs tank rw\n2 0 0:1 / /tank/data rw - zfs tank/data rw\n3 0 8:1 / /boot rw - ext4 /dev/sda1 rw\n");
+    var env: disk.DiskEnv = f.env();
+    env.statfs_fn = zfsMountUsage;
+    env.zfs_env = z.env(disk.zfs);
+    const mixed: linux.SnapshotOptions = .{ .include_mountpoints = "/tank;/tank/data;/tank/data/child;/boot", .zfs_pools = "tank" };
+    try expectZfs(std.testing.allocator, mixed, env, 120, 45);
+    const labels = try disk.monitoringDiskListWithZfsEnv(std.testing.allocator, mixed, env);
+    defer {
+        for (labels) |label| std.testing.allocator.free(label);
+        std.testing.allocator.free(labels);
+    }
+    try std.testing.expectEqual(@as(usize, 2), labels.len);
+    try std.testing.expectEqualStrings("/boot", labels[0]);
+    try std.testing.expectEqualStrings("tank (zfs pool)", labels[1]);
+    try expectZfs(std.testing.allocator, .{ .zfs_pools = "*" }, env, 150, 60);
+    try expectZfs(std.testing.allocator, .{ .zfs_pools = "tank,missing" }, env, 100, 40);
+    try std.testing.expectEqual(@as(usize, 1), z.warnings);
+    try expectZfs(std.testing.allocator, .{}, env, 90, 30);
+    try std.testing.expectEqual(@as(usize, 4), z.calls);
+    z.failure = error.OutOfMemory;
+    try std.testing.expectError(error.OutOfMemory, disk.diskInfoWithZfsEnv(std.testing.allocator, mixed, env));
+}
+test "Linux ZFS failed commands stay uncached and recover on the next call" {
+    var f: DiskFixture = try .init();
+    defer f.deinit();
+    var z: zfs_tests.Fixture = try .init();
+    defer z.deinit();
+    try f.put("mountinfo", "1 0 0:1 / /tank rw - zfs tank/data rw\n2 0 8:1 / /boot rw - ext4 /dev/sda1 rw\n");
+    var env: disk.DiskEnv = f.env();
+    env.statfs_fn = zfsMountUsage;
+    const options: linux.SnapshotOptions = .{ .zfs_pools = "tank" };
+    for ([_]?anyerror{ null, error.CommandTimedOut, error.StreamTooLong, error.CommandFailed }) |failure| {
+        var cache: disk.DiskCache = .{};
+        env.zfs_env = z.env(disk.zfs);
+        z.failure = failure;
+        if (failure == null) env.zfs_env.search_dirs = &.{};
+        const fallback = try disk.cachedDiskInfoWithZfsEnv(&cache, options, 100, env);
+        try std.testing.expectEqual(@as(u64, 90), fallback.total);
+        try std.testing.expectEqual(@as(u64, 30), fallback.used);
+        try std.testing.expect(cache.key == null);
+        z.failure = null;
+        env.zfs_env = z.env(disk.zfs);
+        const recovered = try disk.cachedDiskInfoWithZfsEnv(&cache, options, 101, env);
+        try std.testing.expectEqual(@as(u64, 100), recovered.total);
+        try std.testing.expectEqual(@as(u64, 40), recovered.used);
+        try std.testing.expect(cache.getWithOptions(.{ .zfs_pools = "rpool" }, 102) == null);
+        try std.testing.expect(cache.getWithOptions(.{ .include_mountpoints = "/boot", .zfs_pools = "tank" }, 102) == null);
+        try std.testing.expect(cache.getWithOptions(options, 102) != null);
+        const other = try disk.cachedDiskInfoWithZfsEnv(&cache, .{ .zfs_pools = "rpool" }, 103, env);
+        try std.testing.expectEqual(@as(u64, 50), other.total);
+        const mixed = try disk.cachedDiskInfoWithZfsEnv(&cache, .{ .include_mountpoints = "/boot", .zfs_pools = "tank" }, 104, env);
+        try std.testing.expectEqual(@as(u64, 120), mixed.total);
+        try std.testing.expectEqual(@as(u64, 45), mixed.used);
+    }
+}
+fn zfsDiskAllocations(a: std.mem.Allocator, env: disk.DiskEnv) !void {
+    const options: linux.SnapshotOptions = .{ .include_mountpoints = "/tank/data;/boot", .zfs_pools = "tank" };
+    try expectZfs(a, options, env, 120, 45);
+    const labels = try disk.monitoringDiskListWithZfsEnv(a, options, env);
+    defer {
+        for (labels) |label| a.free(label);
+        a.free(labels);
+    }
+}
+test "Linux ZFS aggregate and labels propagate allocation failures" {
+    var f: DiskFixture = try .init();
+    defer f.deinit();
+    var z: zfs_tests.Fixture = try .init();
+    defer z.deinit();
+    try f.put("mountinfo", "1 0 0:1 / /tank/data rw - zfs tank/data rw\n2 0 8:1 / /boot rw - ext4 /dev/sda1 rw\n");
+    var env: disk.DiskEnv = f.env();
+    env.statfs_fn = zfsMountUsage;
+    env.zfs_env = z.env(disk.zfs);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, zfsDiskAllocations, .{env});
 }
 
 pub fn expectUsage(env: disk.DiskEnv, include: []const u8, total: u64, used: u64) !void {

@@ -1,6 +1,6 @@
+//! Configuration defaults, parsing and precedence tests.
 const std = @import("std");
 const config = @import("config");
-
 test "defaults match Go agent" {
     const cfg = config.Config.default();
     try std.testing.expect(!cfg.cgroup_cpu);
@@ -15,7 +15,6 @@ test "defaults match Go agent" {
     try std.testing.expect(!cfg.disable_web_ssh);
     try std.testing.expect(!cfg.debug_log);
 }
-
 test "cgroup CPU CLI flags use ordinary boolean parsing and argument order" {
     const cases = [_]struct { []const []const u8, bool }{
         .{ &.{}, false },
@@ -42,7 +41,6 @@ test "cgroup CPU CLI flags use ordinary boolean parsing and argument order" {
     try std.testing.expect(cfg.cgroup_cpu);
     try std.testing.expectEqualStrings("tok", cfg.token);
 }
-
 test "cgroup CPU environment values are isolated and preserve missing values" {
     const cases = [_]struct { ?[]const u8, bool }{
         .{ null, true },
@@ -63,7 +61,6 @@ test "cgroup CPU environment values are isolated and preserve missing values" {
         try std.testing.expectEqual(row[1], cfg.cgroup_cpu);
     }
 }
-
 test "cgroup CPU JSON accepts booleans and preserves values for missing or wrong types" {
     const cases = [_]struct { []const u8, ?bool }{
         .{ "{}", null },
@@ -81,7 +78,6 @@ test "cgroup CPU JSON accepts booleans and preserves values for missing or wrong
         }
     }
 }
-
 test "cgroup CPU layers load CLI then isolated environment then temporary JSON" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -96,7 +92,6 @@ test "cgroup CPU layers load CLI then isolated environment then temporary JSON" 
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
     try env.put("AGENT_CGROUP_CPU", "false");
-
     // Remove JSON, environment, then CLI; rebuild from real inputs each time.
     for ([_]bool{ true, false, true, false }, 0..) |expected, layer| {
         var cfg = try config.parseArgs(allocator, if (layer < 3)
@@ -109,7 +104,6 @@ test "cgroup CPU layers load CLI then isolated environment then temporary JSON" 
         try cfg.normalize();
         try std.testing.expectEqual(expected, cfg.cgroup_cpu);
     }
-
     // Higher layers must also be able to explicitly turn the feature off.
     try env.put("AGENT_CGROUP_CPU", "true");
     try tmp.dir.writeFile(io, .{ .sub_path = "agent.json", .data = "{\"cgroup_cpu\":false}" });
@@ -119,7 +113,6 @@ test "cgroup CPU layers load CLI then isolated environment then temporary JSON" 
     try cfg.loadJsonFile(allocator, path);
     try std.testing.expect(!cfg.cgroup_cpu);
 }
-
 test "environment map routes string bool integer float and Web SSH helpers" {
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
@@ -144,7 +137,6 @@ test "environment map routes string bool integer float and Web SSH helpers" {
     try std.testing.expectEqual(@as(i32, 7), cfg.max_retries);
     try std.testing.expect(cfg.disable_auto_update);
     try std.testing.expect(cfg.disable_web_ssh);
-
     try env.put("AGENT_INTERVAL", "invalid");
     try env.put("AGENT_MAX_RETRIES", "invalid");
     try env.put("AGENT_DISABLE_AUTO_UPDATE", "false");
@@ -158,11 +150,9 @@ test "environment map routes string bool integer float and Web SSH helpers" {
     try cfg.loadEnvMap(arena.allocator(), &env);
     try std.testing.expect(cfg.disable_web_ssh);
 }
-
 test "cli aliases parse" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-
     const args = [_][]const u8{
         "komari-agent", "-t", "tok", "-e", "https://panel.example", "-i", "2.5",
         "-u",           "-r", "7",   "-c", "11",
@@ -175,11 +165,9 @@ test "cli aliases parse" {
     try std.testing.expectEqual(@as(i32, 7), cfg.max_retries);
     try std.testing.expectEqual(@as(i32, 11), cfg.reconnect_interval);
 }
-
 test "full go-compatible cli flags parse" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-
     const args = [_][]const u8{
         "komari-agent",
         "--auto-discovery",
@@ -221,7 +209,6 @@ test "full go-compatible cli flags parse" {
         "agent.json",
     };
     const cfg = try config.parseArgs(arena.allocator(), &args);
-
     try std.testing.expectEqualStrings("discover-key", cfg.auto_discovery_key);
     try std.testing.expect(cfg.disable_auto_update);
     try std.testing.expect(cfg.disable_web_ssh);
@@ -246,11 +233,9 @@ test "full go-compatible cli flags parse" {
     try std.testing.expect(cfg.get_ip_addr_from_nic);
     try std.testing.expectEqualStrings("agent.json", cfg.config_file);
 }
-
 test "go-style equals cli flags parse" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-
     const args = [_][]const u8{
         "komari-agent",
         "--token=tok",
@@ -269,7 +254,6 @@ test "go-style equals cli flags parse" {
         "--config=agent.json",
     };
     const cfg = try config.parseArgs(arena.allocator(), &args);
-
     try std.testing.expectEqualStrings("tok", cfg.token);
     try std.testing.expectEqualStrings("https://panel.example", cfg.endpoint);
     try std.testing.expectEqual(@as(f64, 2.5), cfg.interval);
@@ -285,11 +269,9 @@ test "go-style equals cli flags parse" {
     try std.testing.expectEqualStrings("8.8.8.8", cfg.custom_dns);
     try std.testing.expectEqualStrings("agent.json", cfg.config_file);
 }
-
 test "go-style equals bool cli flags parse" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-
     const args = [_][]const u8{
         "komari-agent",
         "--disable-auto-update=true",
@@ -303,7 +285,6 @@ test "go-style equals bool cli flags parse" {
         "--get-ip-addr-from-nic=true",
     };
     const cfg = try config.parseArgs(arena.allocator(), &args);
-
     try std.testing.expect(cfg.disable_auto_update);
     try std.testing.expect(cfg.ignore_unsafe_cert);
     try std.testing.expect(cfg.memory_include_cache);
@@ -314,11 +295,9 @@ test "go-style equals bool cli flags parse" {
     try std.testing.expect(cfg.debug_log);
     try std.testing.expect(cfg.get_ip_addr_from_nic);
 }
-
 test "go-style equals bool cli flags parse false values" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-
     const args = [_][]const u8{
         "komari-agent",
         "--disable-auto-update=false",
@@ -332,7 +311,6 @@ test "go-style equals bool cli flags parse false values" {
         "--get-ip-addr-from-nic=FALSE",
     };
     const cfg = try config.parseArgs(arena.allocator(), &args);
-
     try std.testing.expect(!cfg.disable_auto_update);
     try std.testing.expect(!cfg.disable_web_ssh);
     try std.testing.expect(!cfg.ignore_unsafe_cert);
@@ -343,69 +321,55 @@ test "go-style equals bool cli flags parse false values" {
     try std.testing.expect(!cfg.debug_log);
     try std.testing.expect(!cfg.get_ip_addr_from_nic);
 }
-
 test "list-disk subcommand is recognized" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-
     const args = [_][]const u8{ "komari-agent", "list-disk" };
     const cfg = try config.parseArgs(arena.allocator(), &args);
     try std.testing.expectEqual(config.Command.list_disk, cfg.command);
 }
-
 test "check-mem subcommand is recognized" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-
     const args = [_][]const u8{ "komari-agent", "check-mem" };
     const cfg = try config.parseArgs(arena.allocator(), &args);
     try std.testing.expectEqual(config.Command.check_mem, cfg.command);
 }
-
 test "socket-timeout-smoke subcommand is recognized" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-
     const args = [_][]const u8{ "komari-agent", "socket-timeout-smoke" };
     const cfg = try config.parseArgs(arena.allocator(), &args);
     try std.testing.expectEqual(config.Command.socket_timeout_smoke, cfg.command);
 }
-
 test "unknown flags are ignored" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-
     const args = [_][]const u8{ "komari-agent", "--future-flag", "x", "--token", "tok" };
     const cfg = try config.parseArgs(arena.allocator(), &args);
     try std.testing.expectEqualStrings("tok", cfg.token);
 }
-
 test "missing cli flag values keep following flags parseable" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-
     const args = [_][]const u8{ "komari-agent", "--token", "--endpoint", "https://panel.example", "--max-retries" };
     const cfg = try config.parseArgs(arena.allocator(), &args);
     try std.testing.expectEqualStrings("", cfg.token);
     try std.testing.expectEqualStrings("https://panel.example", cfg.endpoint);
     try std.testing.expectEqual(@as(i32, 3), cfg.max_retries);
 }
-
 test "deprecated flags are ignored" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-
     const args = [_][]const u8{
         "komari-agent", "--autoUpdate", "--memory-mode-available", "--token", "tok",
     };
     const cfg = try config.parseArgs(arena.allocator(), &args);
     try std.testing.expectEqualStrings("tok", cfg.token);
 }
-
 test "json config keys parse" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-
     const json =
         \\{
         \\  "token": "json-token",
@@ -434,7 +398,6 @@ test "json config keys parse" {
         \\  "host_proc": "/host/proc"
         \\}
     ;
-
     var cfg = config.Config.default();
     try cfg.loadJson(arena.allocator(), json);
     try std.testing.expectEqualStrings("json-token", cfg.token);
@@ -462,13 +425,11 @@ test "json config keys parse" {
     try std.testing.expect(cfg.get_ip_addr_from_nic);
     try std.testing.expectEqualStrings("/host/proc", cfg.host_proc);
 }
-
 test "config normalize defaults protocol version zero and rejects unsupported versions" {
     var cfg = config.Config.default();
     cfg.protocol_version = 0;
     try cfg.normalize();
     try std.testing.expectEqual(@as(i32, 2), cfg.protocol_version);
-
     cfg.protocol_version = 9;
     try std.testing.expectError(error.InvalidProtocolVersion, cfg.normalize());
 }
@@ -593,4 +554,35 @@ test "JSON web SSH conflicts fail closed in either key order" {
         try cfg.loadJson(std.testing.allocator, row[0]);
         try std.testing.expectEqual(row[1], cfg.disable_web_ssh);
     }
+}
+
+test "ZFS config defaults CLI env JSON precedence including explicit empty" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("", config.Config.default().zfs_pools);
+    const forms = [_][]const []const u8{ &.{ "agent", "--zfs-pools=tank" }, &.{ "agent", "--zfs-pools", "tank" } };
+    for (forms) |args| {
+        var cfg: config.Config = try config.parseArgs(a, args);
+        try std.testing.expectEqualStrings("tank", cfg.zfs_pools);
+        var env: std.process.Environ.Map = .init(a);
+        defer env.deinit();
+        try cfg.loadEnvMap(a, &env);
+        try std.testing.expectEqualStrings("tank", cfg.zfs_pools);
+        try env.put("AGENT_ZFS_POOLS", "rpool");
+        try cfg.loadEnvMap(a, &env);
+        try std.testing.expectEqualStrings("rpool", cfg.zfs_pools);
+        try cfg.loadJson(a, "{}");
+        try std.testing.expectEqualStrings("rpool", cfg.zfs_pools);
+        try cfg.loadJson(a, "{\"zfs_pools\":\"jsonpool\"}");
+        try std.testing.expectEqualStrings("jsonpool", cfg.zfs_pools);
+        try cfg.loadJson(a, "{\"zfs_pools\":\"\"}");
+        try std.testing.expectEqualStrings("", cfg.zfs_pools);
+        try env.put("AGENT_ZFS_POOLS", "");
+        cfg.zfs_pools = "lower";
+        try cfg.loadEnvMap(a, &env);
+        try std.testing.expectEqualStrings("", cfg.zfs_pools);
+    }
+    const empty: config.Config = try config.parseArgs(a, &.{ "agent", "--zfs-pools=" });
+    try std.testing.expectEqualStrings("", empty.zfs_pools);
 }

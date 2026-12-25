@@ -1,3 +1,4 @@
+//! Operating-system dispatch for monitoring collectors.
 const builtin = @import("builtin");
 const std = @import("std");
 
@@ -36,6 +37,12 @@ pub fn diskList(allocator: std.mem.Allocator) ![]common.DiskMount {
 pub fn monitoringDiskList(allocator: std.mem.Allocator, include_mountpoints: []const u8) ![]const []const u8 {
     if (@hasDecl(impl, "monitoringDiskList")) return impl.monitoringDiskList(allocator, include_mountpoints);
     return formatMonitoringDisks(allocator, try impl.diskList(allocator));
+}
+
+/// Lists monitored disks using all supported platform options.
+pub fn monitoringDiskListWithOptions(allocator: std.mem.Allocator, options: common.SnapshotOptions) ![]const []const u8 {
+    if (@hasDecl(impl, "monitoringDiskListWithOptions")) return impl.monitoringDiskListWithOptions(allocator, options);
+    return monitoringDiskList(allocator, options.include_mountpoints);
 }
 
 pub const formatMonitoringDisksForTest = formatMonitoringDisks;

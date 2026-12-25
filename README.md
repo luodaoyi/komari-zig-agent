@@ -70,6 +70,7 @@ curl -fsSL https://raw.githubusercontent.com/luodaoyi/komari-zig-agent/main/upda
 | `--cgroup-cpu` | Linux 容器级 CPU 使用率（默认关闭，支持 `=true` / `=false`） |
 | `--month-rotate` | 月流量统计重置日（`1`–`31`，`0` 为关闭） |
 | `--include-nics` / `--exclude-nics` | 指定或排除统计的网卡列表（逗号分隔） |
+| `--zfs-pools` | 可选 ZFS 池容量，池名以逗号或分号分隔，`*` 选择全部池；默认关闭 |
 | `--include-mountpoint` | 指定监控的磁盘挂载点（逗号分隔） |
 | `--custom-dns` | 自定义 DNS 服务器地址 |
 | `--ignore-unsafe-cert` | 忽略自签名或异常 TLS 证书 |
@@ -128,3 +129,11 @@ zig build test
 
 - 服务端：[komari-monitor/komari](https://github.com/komari-monitor/komari)
 - 原版 Go Agent：[komari-monitor/komari-agent](https://github.com/komari-monitor/komari-agent)
+
+### ZFS 存储池容量
+
+Linux / FreeBSD 可通过 `--zfs-pools=tank,rpool`（也支持 `--zfs-pools tank`）、环境变量 `AGENT_ZFS_POOLS` 或 JSON 的 `"zfs_pools"` 启用。优先级为 JSON > 环境变量 > CLI > 默认值；高优先级显式空字符串会关闭低优先级设置。空值或仅含分隔符、空白时默认关闭，不查找工具、不启动子进程。`*` 选择全部池；名称保留大小写并去重。
+
+采集固定命令 `zpool list -Hp -o name,size,alloc,free` 的池级 `size` / `alloc`，并非数据集的可用空间（配额、预留等可能导致差异）。默认只统计选中的池；与 `--include-mountpoint` 合用时，选中池内的数据集路径不重复累计，独立挂载点继续累加。列表显示 `<pool> (zfs pool)`。
+
+部分池不存在时保留已匹配池并告警；全部未匹配、`zpool` 不可用、超时或输出过大时告警并回退到挂载点统计，失败结果不缓存，下次采集可立即恢复。工具仅从固定系统目录查找，池名不会进入命令参数或 shell。

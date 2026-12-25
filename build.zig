@@ -85,7 +85,13 @@ pub fn build(b: *std.Build) void {
     version_module.addOptions("build_options", opts);
 
     const test_step = b.step("test", "Run unit tests");
+    const fake_zpool = b.addExecutable(.{
+        .name = "fake_zpool",
+        .root_module = b.createModule(.{ .root_source_file = b.path("test/fixtures/fake_zpool.zig"), .target = target, .optimize = optimize }),
+    });
+    if (target.result.os.tag != .windows) fake_zpool.root_module.link_libc = true;
     const test_paths = [_][]const u8{
+        "test/zfs_test.zig",
         "test/bootstrap_test.zig",
         "test/config_test.zig",
         "test/protocol_json_test.zig",
@@ -119,7 +125,7 @@ pub fn build(b: *std.Build) void {
         "test/update_test.zig",
     };
     for (test_paths) |test_path| {
-        addTest(b, test_step, test_path, target, optimize, opts, version_module, compat_module, net_module, debug_module, zigpty_module, coverage, coverage_dir);
+        addTest(b, test_step, test_path, target, optimize, opts, version_module, compat_module, net_module, debug_module, zigpty_module, coverage, coverage_dir, fake_zpool.getEmittedBin());
     }
     addStandaloneV2Test(b, test_step, "basic_info_v2_test.zig", target, optimize, opts, compat_module, net_module, debug_module, zigpty_module);
     addStandaloneV2Test(b, test_step, "report_ws_v2_test.zig", target, optimize, opts, compat_module, net_module, debug_module, zigpty_module);
@@ -170,6 +176,7 @@ fn addTest(
     zigpty_module: ?*std.Build.Module,
     coverage: bool,
     coverage_dir: []const u8,
+    fake_zpool_bin: std.Build.LazyPath,
 ) void {
     const tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -178,6 +185,9 @@ fn addTest(
             .optimize = optimize,
         }),
     });
+    const zfs_options = b.addOptions();
+    zfs_options.addOptionPath("fake_zpool_bin", fake_zpool_bin);
+    tests.root_module.addOptions("zfs_test_options", zfs_options);
     tests.root_module.addOptions("build_options", opts);
     if (zigpty_module) |mod| tests.root_module.addImport("zigpty", mod);
     addCompatImports(tests.root_module, compat_module, net_module);
@@ -298,11 +308,20 @@ fn addTest(
         .target = target,
         .optimize = optimize,
     }));
+    const disk_common = b.createModule(.{ .root_source_file = b.path("src/platform/common.zig"), .target = target, .optimize = optimize });
+    disk_common.addImport("compat", compat_module);
+    const zfs_module = b.createModule(.{ .root_source_file = b.path("src/platform/zfs.zig"), .target = target, .optimize = optimize });
+    zfs_module.addImport("common.zig", disk_common);
+    zfs_module.addImport("compat", compat_module);
+    zfs_module.addImport("debug", debug_module);
+    tests.root_module.addImport("zfs", zfs_module);
     const platform_linux = b.createModule(.{
         .root_source_file = b.path("src/platform/linux.zig"),
         .target = target,
         .optimize = optimize,
     });
+    platform_linux.addImport("common.zig", disk_common);
+    platform_linux.addImport("zfs.zig", zfs_module);
     addCompatImports(platform_linux, compat_module, net_module);
     platform_linux.addImport("debug", debug_module);
     platform_linux.addImport("report_netstatic", report_netstatic);
@@ -312,6 +331,8 @@ fn addTest(
         .target = target,
         .optimize = optimize,
     });
+    platform_freebsd.addImport("common.zig", disk_common);
+    platform_freebsd.addImport("zfs.zig", zfs_module);
     addCompatImports(platform_freebsd, compat_module, net_module);
     platform_freebsd.addImport("debug", debug_module);
     platform_freebsd.addImport("report_netstatic", report_netstatic);
@@ -321,6 +342,8 @@ fn addTest(
         .target = target,
         .optimize = optimize,
     });
+    platform_darwin.addImport("common.zig", disk_common);
+    platform_darwin.addImport("zfs.zig", zfs_module);
     addCompatImports(platform_darwin, compat_module, net_module);
     platform_darwin.addImport("debug", debug_module);
     platform_darwin.addImport("report_netstatic", report_netstatic);
