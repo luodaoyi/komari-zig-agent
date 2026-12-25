@@ -1,6 +1,18 @@
 const std = @import("std");
 const compat = @import("compat");
 
+const EnvSource = union(enum) {
+    process,
+    map: *const std.process.Environ.Map,
+
+    fn getOwned(self: EnvSource, allocator: std.mem.Allocator, key: []const u8) ![]u8 {
+        return switch (self) {
+            .process => compat.getEnvVarOwned(allocator, key),
+            .map => |map| allocator.dupe(u8, map.get(key) orelse return error.EnvironmentVariableMissing),
+        };
+    }
+};
+
 /// CLI, environment, and JSON configuration loading for the agent.
 pub const Command = enum {
     run,
@@ -16,6 +28,7 @@ pub const Config = struct {
     disable_web_ssh: bool = false,
     disable_smokeping: bool = false,
     memory_mode_available: bool = false,
+    cgroup_cpu: bool = false,
     token: []const u8 = "",
     endpoint: []const u8 = "",
     interval: f64 = 3.0,
@@ -62,6 +75,7 @@ pub const Config = struct {
             &self.disable_web_ssh,
         );
         try setBoolJson(object, "memory_mode_available", &self.memory_mode_available);
+        try setBoolJson(object, "cgroup_cpu", &self.cgroup_cpu);
         try setStringJson(allocator, object, "token", &self.token);
         try setStringJson(allocator, object, "endpoint", &self.endpoint);
         try setFloatJson(object, "interval", &self.interval);
@@ -98,42 +112,52 @@ pub const Config = struct {
     }
 
     pub fn loadEnv(self: *Config, allocator: std.mem.Allocator) !void {
-        try setStringEnv(allocator, "AGENT_AUTO_DISCOVERY_KEY", &self.auto_discovery_key);
-        setBoolEnv("AGENT_DISABLE_AUTO_UPDATE", &self.disable_auto_update);
-        setBoolEnv("AGENT_DISABLE_SMOKEPING", &self.disable_smokeping);
+        try self.loadEnvFrom(allocator, .process);
+    }
+
+    /// Load an isolated environment with the same parsing and ownership as loadEnv.
+    pub fn loadEnvMap(self: *Config, allocator: std.mem.Allocator, map: *const std.process.Environ.Map) !void {
+        try self.loadEnvFrom(allocator, .{ .map = map });
+    }
+
+    fn loadEnvFrom(self: *Config, allocator: std.mem.Allocator, source: EnvSource) !void {
+        try setStringEnv(source, allocator, "AGENT_AUTO_DISCOVERY_KEY", &self.auto_discovery_key);
+        setBoolEnv(source, "AGENT_DISABLE_AUTO_UPDATE", &self.disable_auto_update);
+        setBoolEnv(source, "AGENT_DISABLE_SMOKEPING", &self.disable_smokeping);
         applyFailClosedWebSshPair(
-            failClosedWebSshEnv("AGENT_ENABLE_WEB_SSH", true),
-            failClosedWebSshEnv("AGENT_DISABLE_WEB_SSH", false),
+            failClosedWebSshEnv(source, "AGENT_ENABLE_WEB_SSH", true),
+            failClosedWebSshEnv(source, "AGENT_DISABLE_WEB_SSH", false),
             &self.disable_web_ssh,
         );
-        setBoolEnv("AGENT_MEMORY_MODE_AVAILABLE", &self.memory_mode_available);
-        try setStringEnv(allocator, "AGENT_TOKEN", &self.token);
-        try setStringEnv(allocator, "AGENT_ENDPOINT", &self.endpoint);
-        setFloatEnv("AGENT_INTERVAL", &self.interval);
-        setBoolEnv("AGENT_IGNORE_UNSAFE_CERT", &self.ignore_unsafe_cert);
-        setIntEnv("AGENT_MAX_RETRIES", &self.max_retries);
-        setIntEnv("AGENT_RECONNECT_INTERVAL", &self.reconnect_interval);
-        setIntEnv("AGENT_INFO_REPORT_INTERVAL", &self.info_report_interval);
-        setIntEnv("AGENT_PROTOCOL_VERSION", &self.protocol_version);
-        setBoolEnv("AGENT_DISABLE_COMPRESSION", &self.disable_compression);
-        try setStringEnv(allocator, "AGENT_INCLUDE_NICS", &self.include_nics);
-        try setStringEnv(allocator, "AGENT_EXCLUDE_NICS", &self.exclude_nics);
-        try setStringEnv(allocator, "AGENT_INCLUDE_MOUNTPOINTS", &self.include_mountpoints);
-        setIntEnv("AGENT_MONTH_ROTATE", &self.month_rotate);
-        try setStringEnv(allocator, "AGENT_CF_ACCESS_CLIENT_ID", &self.cf_access_client_id);
-        try setStringEnv(allocator, "AGENT_CF_ACCESS_CLIENT_SECRET", &self.cf_access_client_secret);
-        setBoolEnv("AGENT_MEMORY_INCLUDE_CACHE", &self.memory_include_cache);
-        setBoolEnv("AGENT_MEMORY_REPORT_RAW_USED", &self.memory_report_raw_used);
-        try setStringEnv(allocator, "AGENT_CUSTOM_DNS", &self.custom_dns);
-        try setStringEnv(allocator, "AGENT_PREFER_IP_VERSION", &self.prefer_ip_version);
-        setBoolEnv("AGENT_ENABLE_GPU", &self.enable_gpu);
-        setBoolEnv("AGENT_SHOW_WARNING", &self.show_warning);
-        setBoolEnv("AGENT_DEBUG_LOG", &self.debug_log);
-        try setStringEnv(allocator, "AGENT_CUSTOM_IPV4", &self.custom_ipv4);
-        try setStringEnv(allocator, "AGENT_CUSTOM_IPV6", &self.custom_ipv6);
-        setBoolEnv("AGENT_GET_IP_ADDR_FROM_NIC", &self.get_ip_addr_from_nic);
-        try setStringEnv(allocator, "HOST_PROC", &self.host_proc);
-        try setStringEnv(allocator, "AGENT_CONFIG_FILE", &self.config_file);
+        setBoolEnv(source, "AGENT_MEMORY_MODE_AVAILABLE", &self.memory_mode_available);
+        setBoolEnv(source, "AGENT_CGROUP_CPU", &self.cgroup_cpu);
+        try setStringEnv(source, allocator, "AGENT_TOKEN", &self.token);
+        try setStringEnv(source, allocator, "AGENT_ENDPOINT", &self.endpoint);
+        setFloatEnv(source, "AGENT_INTERVAL", &self.interval);
+        setBoolEnv(source, "AGENT_IGNORE_UNSAFE_CERT", &self.ignore_unsafe_cert);
+        setIntEnv(source, "AGENT_MAX_RETRIES", &self.max_retries);
+        setIntEnv(source, "AGENT_RECONNECT_INTERVAL", &self.reconnect_interval);
+        setIntEnv(source, "AGENT_INFO_REPORT_INTERVAL", &self.info_report_interval);
+        setIntEnv(source, "AGENT_PROTOCOL_VERSION", &self.protocol_version);
+        setBoolEnv(source, "AGENT_DISABLE_COMPRESSION", &self.disable_compression);
+        try setStringEnv(source, allocator, "AGENT_INCLUDE_NICS", &self.include_nics);
+        try setStringEnv(source, allocator, "AGENT_EXCLUDE_NICS", &self.exclude_nics);
+        try setStringEnv(source, allocator, "AGENT_INCLUDE_MOUNTPOINTS", &self.include_mountpoints);
+        setIntEnv(source, "AGENT_MONTH_ROTATE", &self.month_rotate);
+        try setStringEnv(source, allocator, "AGENT_CF_ACCESS_CLIENT_ID", &self.cf_access_client_id);
+        try setStringEnv(source, allocator, "AGENT_CF_ACCESS_CLIENT_SECRET", &self.cf_access_client_secret);
+        setBoolEnv(source, "AGENT_MEMORY_INCLUDE_CACHE", &self.memory_include_cache);
+        setBoolEnv(source, "AGENT_MEMORY_REPORT_RAW_USED", &self.memory_report_raw_used);
+        try setStringEnv(source, allocator, "AGENT_CUSTOM_DNS", &self.custom_dns);
+        try setStringEnv(source, allocator, "AGENT_PREFER_IP_VERSION", &self.prefer_ip_version);
+        setBoolEnv(source, "AGENT_ENABLE_GPU", &self.enable_gpu);
+        setBoolEnv(source, "AGENT_SHOW_WARNING", &self.show_warning);
+        setBoolEnv(source, "AGENT_DEBUG_LOG", &self.debug_log);
+        try setStringEnv(source, allocator, "AGENT_CUSTOM_IPV4", &self.custom_ipv4);
+        try setStringEnv(source, allocator, "AGENT_CUSTOM_IPV6", &self.custom_ipv6);
+        setBoolEnv(source, "AGENT_GET_IP_ADDR_FROM_NIC", &self.get_ip_addr_from_nic);
+        try setStringEnv(source, allocator, "HOST_PROC", &self.host_proc);
+        try setStringEnv(source, allocator, "AGENT_CONFIG_FILE", &self.config_file);
     }
 
     pub fn normalize(self: *Config) !void {
@@ -207,6 +231,8 @@ pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !Config
             cfg.disable_auto_update = v;
         } else if (boolOptionValue(arg, "--disable-smokeping")) |v| {
             cfg.disable_smokeping = v;
+        } else if (boolOptionValue(arg, "--cgroup-cpu")) |v| {
+            cfg.cgroup_cpu = v;
         } else if (optionValue(arg, "--enable-web-ssh")) |v| {
             cfg.disable_web_ssh = parseFailClosedWebSsh(v, true);
         } else if (optionValue(arg, "--disable-web-ssh")) |v| {
@@ -237,6 +263,8 @@ pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !Config
             cfg.disable_auto_update = true;
         } else if (std.mem.eql(u8, arg, "--disable-smokeping")) {
             cfg.disable_smokeping = true;
+        } else if (std.mem.eql(u8, arg, "--cgroup-cpu")) {
+            cfg.cgroup_cpu = true;
         } else if (std.mem.eql(u8, arg, "--enable-web-ssh")) {
             cfg.disable_web_ssh = false;
         } else if (std.mem.eql(u8, arg, "--disable-web-ssh")) {
@@ -372,14 +400,14 @@ fn setFloatJson(object: std.json.ObjectMap, key: []const u8, out: *f64) !void {
     }
 }
 
-fn setStringEnv(allocator: std.mem.Allocator, key: []const u8, out: *[]const u8) !void {
-    if (compat.getEnvVarOwned(allocator, key)) |value| {
+fn setStringEnv(source: EnvSource, allocator: std.mem.Allocator, key: []const u8, out: *[]const u8) !void {
+    if (source.getOwned(allocator, key)) |value| {
         out.* = value;
     } else |_| {}
 }
 
-fn setBoolEnv(key: []const u8, out: *bool) void {
-    if (compat.getEnvVarOwned(std.heap.page_allocator, key)) |value| {
+fn setBoolEnv(source: EnvSource, key: []const u8, out: *bool) void {
+    if (source.getOwned(std.heap.page_allocator, key)) |value| {
         defer std.heap.page_allocator.free(value);
         out.* = parseBool(value);
     } else |_| {}
@@ -402,8 +430,8 @@ fn failClosedWebSshJson(object: std.json.ObjectMap, key: []const u8, is_enable: 
     };
 }
 
-fn failClosedWebSshEnv(key: []const u8, is_enable: bool) ?bool {
-    const value = compat.getEnvVarOwned(std.heap.page_allocator, key) catch |err| switch (err) {
+fn failClosedWebSshEnv(source: EnvSource, key: []const u8, is_enable: bool) ?bool {
+    const value = source.getOwned(std.heap.page_allocator, key) catch |err| switch (err) {
         error.EnvironmentVariableMissing => return null,
         else => return true,
     };
@@ -411,9 +439,9 @@ fn failClosedWebSshEnv(key: []const u8, is_enable: bool) ?bool {
     return parseFailClosedWebSsh(value, is_enable);
 }
 
-fn setIntEnv(key: []const u8, out: *i32) void {
+fn setIntEnv(source: EnvSource, key: []const u8, out: *i32) void {
     var buf: [64]u8 = undefined;
-    if (compat.getEnvVarOwned(std.heap.page_allocator, key)) |value| {
+    if (source.getOwned(std.heap.page_allocator, key)) |value| {
         defer std.heap.page_allocator.free(value);
         if (value.len <= buf.len) {
             @memcpy(buf[0..value.len], value);
@@ -422,8 +450,8 @@ fn setIntEnv(key: []const u8, out: *i32) void {
     } else |_| {}
 }
 
-fn setFloatEnv(key: []const u8, out: *f64) void {
-    if (compat.getEnvVarOwned(std.heap.page_allocator, key)) |value| {
+fn setFloatEnv(source: EnvSource, key: []const u8, out: *f64) void {
+    if (source.getOwned(std.heap.page_allocator, key)) |value| {
         defer std.heap.page_allocator.free(value);
         out.* = std.fmt.parseFloat(f64, value) catch out.*;
     } else |_| {}

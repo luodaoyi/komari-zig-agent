@@ -41,6 +41,7 @@ pub const SnapshotOptions = struct {
     month_rotate: i32 = 0,
     enable_gpu: bool = false,
     host_proc: []const u8 = "",
+    cgroup_cpu: bool = false,
     memory_include_cache: bool = false,
     memory_report_raw_used: bool = false,
 };

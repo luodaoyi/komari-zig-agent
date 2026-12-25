@@ -1,5 +1,6 @@
 const std = @import("std");
 const common = @import("src/platform/common.zig");
+const linux = @import("src/platform/linux.zig");
 const config = @import("src/config.zig");
 const json_helpers = @import("test/json_test_helpers.zig");
 const report_json = @import("src/report/report.zig");
@@ -10,6 +11,120 @@ const v2 = @import("src/protocol/v2.zig");
 const expectObject = json_helpers.expectObject;
 const expectObjectValue = json_helpers.expectObjectValue;
 const expectStringField = json_helpers.expectStringField;
+
+test "snapshot options default to host CPU and forward cgroup CPU configuration" {
+    try std.testing.expect(!@as(common.SnapshotOptions, .{}).cgroup_cpu);
+    try std.testing.expect(!report_ws.snapshotOptionsForTest(.{}).cgroup_cpu);
+    for ([_]bool{ false, true }) |enabled| {
+        const cfg: config.Config = .{
+            .cgroup_cpu = enabled,
+            .host_proc = "/fixture/proc",
+            .include_nics = "eth*",
+            .exclude_nics = "docker*",
+            .include_mountpoints = "/data",
+            .month_rotate = 3,
+            .enable_gpu = true,
+            .memory_include_cache = true,
+            .memory_report_raw_used = true,
+        };
+        try std.testing.expectEqualDeep(common.SnapshotOptions{
+            .cgroup_cpu = enabled,
+            .host_proc = cfg.host_proc,
+            .include_nics = cfg.include_nics,
+            .exclude_nics = cfg.exclude_nics,
+            .include_mountpoints = cfg.include_mountpoints,
+            .month_rotate = cfg.month_rotate,
+            .enable_gpu = cfg.enable_gpu,
+            .memory_include_cache = cfg.memory_include_cache,
+            .memory_report_raw_used = cfg.memory_report_raw_used,
+        }, report_ws.snapshotOptionsForTest(cfg));
+    }
+}
+
+test "real host and cgroup CPU samples preserve v1 and v2 report schema at 50 percent" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const directory_len = try tmp.dir.realPath(io, &directory);
+    const root = directory[0..directory_len];
+    try tmp.dir.writeFile(io, .{ .sub_path = "cpu.max", .data = "100000 100000\n" });
+
+    for ([_]bool{ false, true }) |enabled| {
+        linux.resetCpuSamplersForTest();
+        defer linux.resetCpuSamplersForTest();
+        const options = report_ws.snapshotOptionsForTest(.{ .cgroup_cpu = enabled, .host_proc = root });
+        try tmp.dir.writeFile(io, .{ .sub_path = "stat", .data = "cpu 100 0 0 100 0 0 0 0 0 0\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "cpu.stat", .data = "usage_usec 1000000\n" });
+        _ = linux.sampleCpuUsageForTest(options, root, null, 4, std.time.ns_per_s);
+        // The enabled case has only 25% host usage, so a host fallback cannot pass.
+        try tmp.dir.writeFile(io, .{ .sub_path = "stat", .data = if (enabled)
+            "cpu 125 0 0 175 0 0 0 0 0 0\n"
+        else
+            "cpu 150 0 0 150 0 0 0 0 0 0\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "cpu.stat", .data = if (enabled)
+            "usage_usec 1500000\n"
+        else
+            "usage_usec 1750000\n" });
+        const usage = linux.sampleCpuUsageForTest(options, root, null, 4, 2 * std.time.ns_per_s);
+        try std.testing.expect(std.math.isFinite(usage));
+        try std.testing.expectApproxEqAbs(@as(f64, 50), usage, 0.000001);
+        const snap: common.Snapshot = .{ .cpu = .{ .usage = usage }, .message = "sampled" };
+        for ([_]i32{ 1, 2 }) |version| {
+            var stack: [8192]u8 = undefined;
+            var overflow: std.Io.Writer.Allocating = .init(std.testing.failing_allocator);
+            defer overflow.deinit();
+            const payload = try report_ws.formatReportMessageForTest(&stack, &overflow, snap, version);
+            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, payload, .{});
+            defer parsed.deinit();
+            const envelope = try expectObject(parsed.value);
+            const body = if (version == 2) blk: {
+                try std.testing.expectEqual(@as(usize, 3), envelope.count());
+                try expectStringField(envelope, "jsonrpc", "2.0");
+                try expectStringField(envelope, "method", "agent.report");
+                const params = try expectObjectValue(envelope, "params");
+                try std.testing.expectEqual(@as(usize, 1), params.count());
+                break :blk try expectObjectValue(params, "report");
+            } else envelope;
+            try expectSampledReportSchema(body);
+        }
+    }
+}
+
+fn expectSampledReportSchema(body: std.json.ObjectMap) !void {
+    const objects = [_]struct { key: []const u8, fields: []const []const u8 }{
+        .{ .key = "cpu", .fields = &.{"usage"} },
+        .{ .key = "ram", .fields = &.{ "total", "used" } },
+        .{ .key = "swap", .fields = &.{ "total", "used" } },
+        .{ .key = "load", .fields = &.{ "load1", "load5", "load15" } },
+        .{ .key = "disk", .fields = &.{ "total", "used" } },
+        .{ .key = "network", .fields = &.{ "up", "down", "totalUp", "totalDown" } },
+        .{ .key = "connections", .fields = &.{ "tcp", "udp" } },
+    };
+    const counters = [_][]const u8{ "uptime", "process" };
+    try std.testing.expectEqual(@as(usize, objects.len + counters.len + 1), body.count());
+    for (objects) |object| {
+        const fields = try expectObjectValue(body, object.key);
+        try std.testing.expectEqual(object.fields.len, fields.count());
+        for (object.fields) |key| {
+            const value = fields.get(key) orelse return error.TestUnexpectedResult;
+            const number: f64 = switch (value) {
+                .integer => |n| @floatFromInt(n),
+                .float => |n| n,
+                else => return error.TestUnexpectedResult,
+            };
+            try std.testing.expect(std.math.isFinite(number));
+            if (std.mem.eql(u8, object.key, "cpu")) {
+                try std.testing.expectApproxEqAbs(@as(f64, 50), number, 0.000001);
+            }
+        }
+    }
+    for (counters) |key| {
+        const value = body.get(key) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(value == .integer);
+    }
+    try expectStringField(body, "message", "sampled");
+}
 
 test "v2 pull sends capabilities and ack ids and clears acknowledged ids" {
     report_ws.initRequestedProtocolVersionForTest(2);

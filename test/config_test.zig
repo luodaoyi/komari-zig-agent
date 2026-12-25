@@ -3,6 +3,7 @@ const config = @import("config");
 
 test "defaults match Go agent" {
     const cfg = config.Config.default();
+    try std.testing.expect(!cfg.cgroup_cpu);
     try std.testing.expectEqual(@as(f64, 3.0), cfg.interval);
     try std.testing.expectEqual(@as(i32, 3), cfg.max_retries);
     try std.testing.expectEqual(@as(i32, 5), cfg.reconnect_interval);
@@ -13,6 +14,149 @@ test "defaults match Go agent" {
     try std.testing.expect(!cfg.disable_auto_update);
     try std.testing.expect(!cfg.disable_web_ssh);
     try std.testing.expect(!cfg.debug_log);
+}
+
+test "cgroup CPU CLI flags use ordinary boolean parsing and argument order" {
+    const cases = [_]struct { []const []const u8, bool }{
+        .{ &.{}, false },
+        .{ &.{"--cgroup-cpu"}, true },
+        .{ &.{"--cgroup-cpu=true"}, true },
+        .{ &.{"--cgroup-cpu=1"}, true },
+        .{ &.{"--cgroup-cpu=TRUE"}, true },
+        .{ &.{"--cgroup-cpu=false"}, false },
+        .{ &.{"--cgroup-cpu=0"}, false },
+        .{ &.{"--cgroup-cpu="}, false },
+        .{ &.{"--cgroup-cpu=invalid"}, false },
+        .{ &.{ "--cgroup-cpu", "--cgroup-cpu=false" }, false },
+        .{ &.{ "--cgroup-cpu=false", "--cgroup-cpu" }, true },
+    };
+    for (cases) |row| {
+        var args = [_][]const u8{ "komari-agent", undefined, undefined };
+        @memcpy(args[1..][0..row[0].len], row[0]);
+        const cfg = try config.parseArgs(std.testing.allocator, args[0 .. row[0].len + 1]);
+        try std.testing.expectEqual(row[1], cfg.cgroup_cpu);
+    }
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const cfg = try config.parseArgs(arena.allocator(), &.{ "agent", "--cgroup-cpu", "--token", "tok" });
+    try std.testing.expect(cfg.cgroup_cpu);
+    try std.testing.expectEqualStrings("tok", cfg.token);
+}
+
+test "cgroup CPU environment values are isolated and preserve missing values" {
+    const cases = [_]struct { ?[]const u8, bool }{
+        .{ null, true },
+        .{ "true", true },
+        .{ "1", true },
+        .{ "TRUE", true },
+        .{ "false", false },
+        .{ "0", false },
+        .{ "", false },
+        .{ "invalid", false },
+    };
+    for (cases) |row| {
+        var env = std.process.Environ.Map.init(std.testing.allocator);
+        defer env.deinit();
+        if (row[0]) |value| try env.put("AGENT_CGROUP_CPU", value);
+        var cfg = config.Config{ .cgroup_cpu = true };
+        try cfg.loadEnvMap(std.testing.allocator, &env);
+        try std.testing.expectEqual(row[1], cfg.cgroup_cpu);
+    }
+}
+
+test "cgroup CPU JSON accepts booleans and preserves values for missing or wrong types" {
+    const cases = [_]struct { []const u8, ?bool }{
+        .{ "{}", null },
+        .{ "{\"cgroup_cpu\":true}", true },
+        .{ "{\"cgroup_cpu\":false}", false },
+        .{ "{\"cgroup_cpu\":\"true\"}", null },
+        .{ "{\"cgroup_cpu\":1}", null },
+        .{ "{\"cgroup_cpu\":null}", null },
+    };
+    for (cases) |row| {
+        for ([_]bool{ false, true }) |initial| {
+            var cfg = config.Config{ .cgroup_cpu = initial };
+            try cfg.loadJson(std.testing.allocator, row[0]);
+            try std.testing.expectEqual(row[1] orelse initial, cfg.cgroup_cpu);
+        }
+    }
+}
+
+test "cgroup CPU layers load CLI then isolated environment then temporary JSON" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "agent.json", .data = "{\"cgroup_cpu\":true}" });
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(io, &path_buffer);
+    const path = try std.fs.path.join(allocator, &.{ path_buffer[0..path_len], "agent.json" });
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("AGENT_CGROUP_CPU", "false");
+
+    // Remove JSON, environment, then CLI; rebuild from real inputs each time.
+    for ([_]bool{ true, false, true, false }, 0..) |expected, layer| {
+        var cfg = try config.parseArgs(allocator, if (layer < 3)
+            &.{ "agent", "--cgroup-cpu" }
+        else
+            &.{"agent"});
+        if (layer == 2) _ = env.swapRemove("AGENT_CGROUP_CPU");
+        try cfg.loadEnvMap(allocator, &env);
+        if (layer == 0) try cfg.loadJsonFile(allocator, path);
+        try cfg.normalize();
+        try std.testing.expectEqual(expected, cfg.cgroup_cpu);
+    }
+
+    // Higher layers must also be able to explicitly turn the feature off.
+    try env.put("AGENT_CGROUP_CPU", "true");
+    try tmp.dir.writeFile(io, .{ .sub_path = "agent.json", .data = "{\"cgroup_cpu\":false}" });
+    var cfg = try config.parseArgs(allocator, &.{ "agent", "--cgroup-cpu=false" });
+    try cfg.loadEnvMap(allocator, &env);
+    try std.testing.expect(cfg.cgroup_cpu);
+    try cfg.loadJsonFile(allocator, path);
+    try std.testing.expect(!cfg.cgroup_cpu);
+}
+
+test "environment map routes string bool integer float and Web SSH helpers" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("AGENT_TOKEN", "map-token");
+    try env.put("HOST_PROC", "/host/proc");
+    try env.put("AGENT_CONFIG_FILE", "map.json");
+    try env.put("AGENT_INTERVAL", "1.25");
+    try env.put("AGENT_MAX_RETRIES", "7");
+    try env.put("AGENT_DISABLE_AUTO_UPDATE", "true");
+    try env.put("AGENT_ENABLE_WEB_SSH", "true");
+    try env.put("AGENT_DISABLE_WEB_SSH", "true");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = config.Config.default();
+    try cfg.loadEnvMap(arena.allocator(), &env);
+    // Strings belong to the config allocator, independently of the source map.
+    try env.put("AGENT_TOKEN", "replaced");
+    try std.testing.expectEqualStrings("map-token", cfg.token);
+    try std.testing.expectEqualStrings("/host/proc", cfg.host_proc);
+    try std.testing.expectEqualStrings("map.json", cfg.config_file);
+    try std.testing.expectEqual(1.25, cfg.interval);
+    try std.testing.expectEqual(@as(i32, 7), cfg.max_retries);
+    try std.testing.expect(cfg.disable_auto_update);
+    try std.testing.expect(cfg.disable_web_ssh);
+
+    try env.put("AGENT_INTERVAL", "invalid");
+    try env.put("AGENT_MAX_RETRIES", "invalid");
+    try env.put("AGENT_DISABLE_AUTO_UPDATE", "false");
+    try env.put("AGENT_DISABLE_WEB_SSH", "false");
+    try cfg.loadEnvMap(arena.allocator(), &env);
+    try std.testing.expectEqual(1.25, cfg.interval);
+    try std.testing.expectEqual(@as(i32, 7), cfg.max_retries);
+    try std.testing.expect(!cfg.disable_auto_update);
+    try std.testing.expect(!cfg.disable_web_ssh);
+    try env.put("AGENT_ENABLE_WEB_SSH", "invalid");
+    try cfg.loadEnvMap(arena.allocator(), &env);
+    try std.testing.expect(cfg.disable_web_ssh);
 }
 
 test "cli aliases parse" {
