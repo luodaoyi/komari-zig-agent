@@ -30,6 +30,9 @@ pub const postV2ReportPayloadForTest = report_v2.postReportPayload;
 pub const snapshotV2AckEventIDsForTest = report_v2.snapshotV2AckEventIDsForTest;
 pub const resetV2ResponseTrackingForTest = report_v2.resetV2ResponseTrackingForTest;
 
+/// Exposes the production config-to-snapshot mapping for forwarding tests.
+pub const snapshotOptionsForTest = snapshotOptions;
+
 fn snapshotOptions(cfg: config.Config) common.SnapshotOptions {
     return .{
         .include_nics = cfg.include_nics,
@@ -38,6 +41,7 @@ fn snapshotOptions(cfg: config.Config) common.SnapshotOptions {
         .month_rotate = cfg.month_rotate,
         .enable_gpu = cfg.enable_gpu,
         .host_proc = cfg.host_proc,
+        .cgroup_cpu = cfg.cgroup_cpu,
         .memory_include_cache = cfg.memory_include_cache,
         .memory_report_raw_used = cfg.memory_report_raw_used,
     };

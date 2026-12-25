@@ -67,6 +67,7 @@ curl -fsSL https://raw.githubusercontent.com/luodaoyi/komari-zig-agent/main/upda
 | `--info-report-interval` | 基础硬件信息上报间隔（分钟，默认 `5`） |
 | `--protocol-version` | 上报协议版本（`1` 或 `2`，默认 `2`） |
 | `--gpu` | 开启 GPU 信息与温度采集 |
+| `--cgroup-cpu` | Linux 容器级 CPU 使用率（默认关闭，支持 `=true` / `=false`） |
 | `--month-rotate` | 月流量统计重置日（`1`–`31`，`0` 为关闭） |
 | `--include-nics` / `--exclude-nics` | 指定或排除统计的网卡列表（逗号分隔） |
 | `--include-mountpoint` | 指定监控的磁盘挂载点（逗号分隔） |
@@ -78,6 +79,18 @@ curl -fsSL https://raw.githubusercontent.com/luodaoyi/komari-zig-agent/main/upda
 | `list-disk` / `check-mem` | 查看磁盘分区或内存统计模式诊断输出 |
 
 > **提示**：开启 `--gpu` 上报 NVIDIA 小数温度时，需搭配 Komari Server `>= 1.6.2`。
+
+### Linux 容器级 CPU 使用率
+
+LXC 等容器的 `/proc/stat` 可能反映宿主机负载。可通过以下任一方式显式开启容器级 CPU 统计：
+
+- CLI：`komari-agent --cgroup-cpu`（也支持 `--cgroup-cpu=true`；显式关闭用 `--cgroup-cpu=false`）。
+- 环境变量：`AGENT_CGROUP_CPU=true`。
+- JSON 配置文件：`{"cgroup_cpu": true}`，通过 `--config agent.json` 指定文件。
+
+配置优先级为 `JSON 配置 > 环境变量 > CLI 参数 > 默认值`；高优先级的 `false` 可覆盖低优先级的开启值。默认关闭，沿用原 CPU 统计且不读取 cgroup；非 Linux 平台仍使用原采集器。
+
+开启后支持 cgroup v1 / v2，使用容器可见根组的累计 CPU 用量（包含子组），按可见核数、CPU 配额与 cpuset 中的最小有效核数归一化，使用率上限为 100%。只影响 Linux `cpu.usage`，硬件核心数和 load averages 保持不变。cgroup 文件读取失败或数据无效时回退 `/proc/stat`，并尊重 `HOST_PROC` / JSON `host_proc` 指定的 proc 路径；首次采样、时间无效、计数回退或 CPU 配额 / 有效核数变化时重建基线，当轮同样回退 `/proc/stat`。
 
 ## 自更新与网络代理
 

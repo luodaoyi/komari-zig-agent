@@ -4,6 +4,10 @@ const gpu = @import("gpu.zig");
 const netstatic = @import("report_netstatic");
 const compat = @import("compat");
 const debug = @import("debug");
+/// Container-root CPU accounting shared with fixture tests.
+pub const cgroup_cpu = @import("linux_cgroup_cpu.zig");
+/// Snapshot options type re-exported for isolated sampler tests.
+pub const SnapshotOptions = common.SnapshotOptions;
 
 const safe_command_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/rocm/bin";
 
@@ -39,6 +43,7 @@ pub const NetworkParsersForTest = if (@import("builtin").is_test) struct {
     pub const windows = @import("windows.zig");
 } else struct {};
 var previous_cpu: ?CpuSample = null;
+var cgroup_cpu_tracker: cgroup_cpu.Tracker = .{};
 var cached_disk: ?CachedDiskSample = null;
 var cached_connections: ?CachedConnectionsSample = null;
 var cached_process: ?CachedProcessSample = null;
@@ -98,7 +103,7 @@ pub fn shouldIncludeNetworkInterface(name: []const u8, include_nics: []const u8,
 
 const CpuSample = struct {
     stat: CpuStat,
-    host_proc: []const u8,
+    host_proc_key: CacheKey,
 };
 
 const CachedDiskSample = struct {
@@ -144,8 +149,9 @@ pub fn basicInfo(allocator: std.mem.Allocator) !common.BasicInfo {
 
 pub fn snapshot(options: common.SnapshotOptions) !common.Snapshot {
     const mem_swap = try memAndSwapInfoWithOptions(options);
+    const cores = try cpuCoreCount();
     return .{
-        .cpu = .{ .architecture = normalizeArch(@tagName(@import("builtin").cpu.arch)), .cores = try cpuCoreCount(), .usage = try cpuUsage(options.host_proc) },
+        .cpu = .{ .architecture = normalizeArch(@tagName(@import("builtin").cpu.arch)), .cores = cores, .usage = cpuUsageWithOptions(options, cores) },
         .ram = mem_swap.ram,
         .swap = mem_swap.swap,
         .load = try loadInfo(options.host_proc),
@@ -1572,18 +1578,42 @@ pub fn networkInfo(options: common.SnapshotOptions) !common.NetworkInfo {
     return current;
 }
 
-fn cpuUsage(host_proc: []const u8) !f64 {
-    const current = try readCpuStat(host_proc) orelse return 0.001;
+fn cpuUsageWithOptions(options: common.SnapshotOptions, visible_cores: u32) f64 {
+    return sampleCpuUsage(options, "/sys/fs/cgroup", "/proc/self/mountinfo", visible_cores, compat.monotonicNanoTimestamp());
+}
 
+fn sampleCpuUsage(options: common.SnapshotOptions, cgroup_root: []const u8, mountinfo_path: ?[]const u8, visible_cores: u32, now_ns: i128) f64 {
+    const current = readCpuStat(options.host_proc) catch null;
     sample_mutex.lock();
     defer sample_mutex.unlock();
+    var proc_usage: f64 = 0.001;
+    if (current) |stat| {
+        const key = cacheKey(options.host_proc);
+        if (previous_cpu) |p| {
+            if (cacheKeyMatches(p.host_proc_key, key)) proc_usage = @max(0.001, cpuUsagePercent(p.stat, stat));
+        }
+        previous_cpu = .{ .stat = stat, .host_proc_key = key };
+    } else previous_cpu = null;
+    if (!options.cgroup_cpu) {
+        cgroup_cpu_tracker.reset();
+        return proc_usage;
+    }
+    const sample = cgroup_cpu.readContainerSample(cgroup_root, mountinfo_path, visible_cores) orelse {
+        cgroup_cpu_tracker.reset();
+        return proc_usage;
+    };
+    const pct = cgroup_cpu_tracker.update(sample, now_ns) orelse return proc_usage;
+    return if (pct <= 0.001) 0.001 else pct;
+}
 
-    const usage = if (previous_cpu) |previous|
-        if (std.mem.eql(u8, previous.host_proc, host_proc)) cpuUsagePercent(previous.stat, current) else 0.001
-    else
-        0.001;
-    previous_cpu = .{ .stat = current, .host_proc = host_proc };
-    return if (usage <= 0.001) 0.001 else usage;
+/// Exercises the production sampler with isolated proc and cgroup fixtures.
+pub const sampleCpuUsageForTest = sampleCpuUsage;
+/// Resets both CPU baselines under the production sampling lock.
+pub fn resetCpuSamplersForTest() void {
+    sample_mutex.lock();
+    defer sample_mutex.unlock();
+    previous_cpu = null;
+    cgroup_cpu_tracker.reset();
 }
 
 pub const readCpuStatForTest = readCpuStat;
