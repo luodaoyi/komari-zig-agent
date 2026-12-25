@@ -572,6 +572,12 @@ test "direct v1 combined root with v1 cpu.stat is not misclassified as v2" {
     try fixture.write("cpuacct.usage", "1000000000\n");
     try fixture.write("cpu.cfs_quota_us", "200000\n");
     try fixture.write("cpu.cfs_period_us", "100000\n");
+    try fixture.write("cpuset.effective_cpus", "0-3\n");
+    // Child cgroups named like controllers must never shadow the container root.
+    try fixture.write("cpuacct/cpuacct.usage", "123\n");
+    try fixture.write("cpu/cpu.cfs_quota_us", "100000\n");
+    try fixture.write("cpu/cpu.cfs_period_us", "100000\n");
+    try fixture.write("cpuset/cpuset.effective_cpus", "0\n");
     const sample = cgroup.readContainerSample(fixture.root(), null, 8).?;
     try std.testing.expectEqual(@as(u64, second), sample.usage_ns);
     try expectPercent(2, sample.cores);

@@ -111,8 +111,8 @@ fn readV2(root: []const u8, stat: []const u8, visible: u32) ?Sample {
     return .{ .usage_ns = usage orelse return null, .cores = capacity(visible, quota, cpuset) orelse return null };
 }
 
-const cpu_dirs = [_][]const u8{ "cpu", "cpu,cpuacct", "cpuacct,cpu", "" };
-const usage_paths = [_][]const u8{ "cpuacct/cpuacct.usage", "cpu,cpuacct/cpuacct.usage", "cpuacct,cpu/cpuacct.usage", "cpuacct.usage" };
+const cpu_dirs = [_][]const u8{ "", "cpu", "cpu,cpuacct", "cpuacct,cpu" };
+const usage_paths = [_][]const u8{ "cpuacct.usage", "cpuacct/cpuacct.usage", "cpu,cpuacct/cpuacct.usage", "cpuacct,cpu/cpuacct.usage" };
 
 fn readV1(root: []const u8, usage: []const u8, cpu_dir: ?[]const u8, cpuset_dir: ?[]const u8, visible: u32) ?Sample {
     const ns = parseStrictUint(u64, usage) orelse return null;
@@ -151,7 +151,7 @@ fn readV1(root: []const u8, usage: []const u8, cpu_dir: ?[]const u8, cpuset_dir:
             }
         }
     } else {
-        for ([_][]const u8{ "cpuset/cpuset.effective_cpus", "cpuset.effective_cpus", "cpuset/cpuset.cpus", "cpuset.cpus" }) |name| {
+        for ([_][]const u8{ "cpuset.effective_cpus", "cpuset.cpus", "cpuset/cpuset.effective_cpus", "cpuset/cpuset.cpus" }) |name| {
             switch (readAt(root, name, &qbuf)) {
                 .err => return null,
                 .missing => {},
