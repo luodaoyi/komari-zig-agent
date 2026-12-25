@@ -96,6 +96,7 @@ const Selection = struct {
     key: []const u8,
     usage: common.DiskInfo,
     btrfs_device: ?[]const u8 = null,
+    btrfs_major_minor: ?[]const u8 = null,
     is_qgroup: bool = false,
 };
 fn preferred(a: Selection, b: Selection) bool {
@@ -144,6 +145,7 @@ fn selectMounts(allocator: std.mem.Allocator, mounts: []const MountEntry, includ
             .usage = usage,
             .key = if (include.len == 0) diskDeviceKey(mount.device, mount.fstype) else mount.mountpoint,
             .btrfs_device = if (is_btrfs and mount.device.len != 0) diskDeviceKey(mount.device, mount.fstype) else null,
+            .btrfs_major_minor = if (is_btrfs and mount.major_minor.len != 0 and !std.mem.eql(u8, mount.major_minor, "0:0")) mount.major_minor else null,
         };
         // Quota discovery has an optional result; its owned fsid uses a separate allocator
         // so allocation failures in this collector remain errors, never silent statfs fallbacks.
@@ -165,12 +167,13 @@ fn selectMounts(allocator: std.mem.Allocator, mounts: []const MountEntry, includ
     for (out.items) |item| {
         var shadowed = false;
         if (item.is_qgroup) {
-            if (item.btrfs_device) |dev| {
-                for (out.items) |other| {
-                    if (!other.is_qgroup and other.btrfs_device != null and std.mem.eql(u8, other.btrfs_device.?, dev)) {
-                        shadowed = true;
-                        break;
-                    }
+            for (out.items) |other| {
+                if (other.is_qgroup) continue;
+                const same_dev = item.btrfs_device != null and other.btrfs_device != null and std.mem.eql(u8, item.btrfs_device.?, other.btrfs_device.?);
+                const same_mm = item.btrfs_major_minor != null and other.btrfs_major_minor != null and std.mem.eql(u8, item.btrfs_major_minor.?, other.btrfs_major_minor.?);
+                if (same_dev or same_mm) {
+                    shadowed = true;
+                    break;
                 }
             }
         }

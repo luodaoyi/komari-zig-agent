@@ -224,6 +224,14 @@ test "mixed qgroup and statfs subvolumes on the same Btrfs device do not double-
     try f.qgroup("fs-a", 257, "2", 0, 0, 10 * GiB, 3 * GiB);
     try expectUsage(f.env(), "", pool.total, pool.used);
     try expectUsage(f.env(), "/;/data", pool.total, pool.used);
+    // Different device aliases sharing the same mountinfo major:minor still represent one pool.
+    try f.put("mountinfo",
+        \\1 0 8:1 / / rw - btrfs /dev/sda1 rw,subvolid=257
+        \\2 1 8:1 /data /data rw - btrfs /dev/disk/by-uuid/X rw,subvolid=256
+        \\
+    );
+    try expectUsage(f.env(), "", pool.total, pool.used);
+    try expectUsage(f.env(), "/;/data", pool.total, pool.used);
 }
 
 test "missing preferred fields fall back as a whole pair without splicing exclusive or statfs used" {
