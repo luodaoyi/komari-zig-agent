@@ -13,6 +13,7 @@ const net = @import("net");
 const ping = @import("protocol/ping.zig");
 const smokeping = @import("protocol/smokeping.zig");
 const report_ws = @import("protocol/report_ws.zig");
+const report_timing = @import("protocol/report_timing.zig");
 const v2_state = @import("protocol/v2_state.zig");
 const update = @import("update.zig");
 const version = @import("version.zig");
@@ -335,7 +336,7 @@ fn startBasicInfoLoop(allocator: std.mem.Allocator, cfg: config.Config, start_im
 }
 
 fn basicInfoLoop(allocator: std.mem.Allocator, cfg: config.Config, start_immediately: bool) void {
-    const mins: u64 = if (cfg.info_report_interval <= 0) 5 else @intCast(cfg.info_report_interval);
+    const mins = report_timing.basicInfoIntervalMinutes(cfg.info_report_interval);
     var first = true;
     while (!shutdown_requested.load(.acquire)) {
         if (!start_immediately or !first) {
