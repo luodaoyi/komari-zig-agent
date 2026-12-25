@@ -51,6 +51,16 @@ fn sendDelayedFrame(listener: *std.Io.net.Server, allocator: std.mem.Allocator) 
     const io = std.testing.io;
     const stream = try listener.accept(io);
     defer stream.close(io);
+    try upgradePeer(stream, allocator);
+    try io.sleep(.fromMilliseconds(700), .awake);
+    var buf: [16]u8 = undefined;
+    var writer = stream.writer(io, &buf);
+    try writer.interface.writeAll("\x81\x05hello");
+    try writer.interface.flush();
+}
+
+fn upgradePeer(stream: net.Stream, allocator: std.mem.Allocator) !void {
+    const io = std.testing.io;
     var read_buf: [1024]u8 = undefined;
     var reader = stream.reader(io, &read_buf);
     const key_header = "Sec-WebSocket-Key: ";
@@ -72,9 +82,6 @@ fn sendDelayedFrame(listener: *std.Io.net.Server, allocator: std.mem.Allocator) 
             "Sec-WebSocket-Accept: {s}\r\n\r\n",
         .{accept orelse return error.MissingWebSocketKey},
     );
-    try writer.interface.flush();
-    try io.sleep(.fromMilliseconds(700), .awake);
-    try writer.interface.writeAll("\x81\x05hello");
     try writer.interface.flush();
 }
 
@@ -441,4 +448,131 @@ test "terminal websocket stops immediately on 404 without dialing second address
         error.TerminalUpgradeRejected,
         ws_client.connectOverAddressesForTest(allocator, "ws://127.0.0.1/api/clients/terminal?id=abc", cfg, deadline_ms, &addrs),
     );
+}
+
+fn stalledPeer(server: *std.Io.net.Server, done: *std.Io.Event) !void {
+    const io = std.testing.io;
+    const stream = try server.accept(io);
+    defer stream.close(io);
+    try upgradePeer(stream, std.testing.allocator);
+    try done.wait(io);
+}
+
+/// Fill the TCP queue through a separate unbuffered writer so a failed flush
+/// cannot leave partial bytes in the WebSocket encoder.
+fn fillSendQueue(ws: *ws_client.Client) !void {
+    const raw = ws.raw.?;
+    const saved_timeout_ms = raw.write_timeout_ms;
+    try ws.setWriteTimeout(20);
+    errdefer ws.setWriteTimeout(saved_timeout_ms) catch {};
+
+    var output = net.writerWithTimeout(raw.stream, &.{}, &raw.write_timeout_ms);
+    const block = [_]u8{0} ** 65536;
+    const sizes = [_]usize{ 65536, 4096, 256, 16, 1 };
+    var total_bytes: usize = 0;
+    const max_bytes: usize = 64 * 1024 * 1024;
+
+    for (0..8) |_| {
+        for (sizes) |size| {
+            while (total_bytes < max_bytes) {
+                output.interface.writeAll(block[0..size]) catch |err| {
+                    try std.testing.expectEqual(error.WriteFailed, err);
+                    break;
+                };
+                total_bytes += size;
+            }
+        }
+        if (total_bytes >= max_bytes) return error.SendBufferDidNotFill;
+        try ws.setWriteTimeout(saved_timeout_ms);
+        output.interface.writeAll(block[0..1]) catch |err| {
+            try std.testing.expectEqual(error.WriteFailed, err);
+            return;
+        };
+        total_bytes += 1;
+        try ws.setWriteTimeout(20);
+    }
+    return error.SendBufferDidNotFill;
+}
+
+const BlockedWrite = struct {
+    client: *ws_client.Client,
+    failed: bool = false,
+    original: std.Io,
+    sending: std.Io.Event = .unset,
+
+    // Signal only when the encoded frame reaches the real socket writer.
+    fn send(ctx: ?*anyopaque, fd: std.Io.net.Socket.Handle, header: []const u8, data: []const []const u8, splat: usize) net.Stream.Writer.Error!usize {
+        const self: *BlockedWrite = @ptrCast(@alignCast(ctx.?));
+        self.sending.set(std.testing.io);
+        return self.original.vtable.netWrite(self.original.userdata, fd, header, data, splat);
+    }
+
+    fn run(self: *BlockedWrite) void {
+        defer self.client.release(std.testing.allocator);
+        self.client.writeBinary(&([_]u8{1} ** 65536)) catch {
+            self.failed = true;
+        };
+    }
+};
+
+test "non-reading upgraded peer bounds binary, ping and text writes and close interrupts a writer" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    try std.testing.expectEqual(10_000, ws_client.writeTimeoutMsForConfig(.{}));
+    const cfg = .{
+        .timeout_ms = 5000,
+        .ws_read_timeout_ms = 5000,
+        .ws_write_timeout_ms = 80,
+        .ignore_unsafe_cert = false,
+        .custom_dns = "",
+        .cf_access_client_id = "",
+        .cf_access_client_secret = "",
+    };
+    const Mode = enum { binary, ping, text, interrupt };
+    for ([_]Mode{ .binary, .ping, .text, .interrupt }) |mode| {
+        var listener = try net.initIp4(.{ 127, 0, 0, 1 }, 0).listen(io, .{});
+        defer listener.deinit(io);
+        var done: std.Io.Event = .unset;
+        var peer = try io.concurrent(stalledPeer, .{ &listener, &done });
+        defer peer.cancel(io) catch {};
+        var buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&buf, "ws://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+        const client = try ws_client.connect(allocator, url, cfg);
+        var owned = true;
+        defer if (owned) client.close(allocator);
+        try std.testing.expectEqual(80, client.raw.?.write_timeout_ms);
+        try std.testing.expectEqual(5000, client.raw.?.read_timeout_ms);
+        try fillSendQueue(client);
+        const start = compat.monotonicMilliTimestamp();
+        if (mode == .interrupt) {
+            // A five-second timeout cannot account for a sub-two-second join.
+            try client.setWriteTimeout(5000);
+            const output = &client.raw.?.stream_writer;
+            var worker = BlockedWrite{ .client = client, .original = output.io };
+            var vtable = output.io.vtable.*;
+            vtable.netWrite = BlockedWrite.send;
+            output.io = .{ .userdata = &worker, .vtable = &vtable };
+            client.acquire();
+            const thread = std.Thread.spawn(.{}, BlockedWrite.run, .{&worker}) catch |err| {
+                client.release(allocator);
+                return err;
+            };
+            worker.sending.waitUncancelable(io);
+            client.close(allocator);
+            owned = false;
+            thread.join();
+            try std.testing.expect(worker.failed);
+        } else {
+            const result = switch (mode) {
+                .binary => client.writeBinary("data"),
+                .ping => client.writePing(),
+                .text => client.writeText("text"),
+                .interrupt => unreachable,
+            };
+            try std.testing.expectError(error.WriteFailed, result);
+        }
+        try std.testing.expect(compat.monotonicMilliTimestamp() - start < 2000);
+        done.set(io);
+        try peer.await(io);
+    }
 }

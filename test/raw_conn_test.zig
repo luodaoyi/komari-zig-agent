@@ -657,3 +657,36 @@ test "connectDashboardTcp reaches live loopback listener past a refused address"
     const accepted = try listener.accept(io);
     accepted.close(io);
 }
+
+test "loopback TCP write deadline bounds backpressure independently of reads" {
+    const io = std.testing.io;
+    var server = try net.initIp4(.{ 127, 0, 0, 1 }, 0).listen(io, .{});
+    defer server.deinit(io);
+    const stream = try net.connect(server.socket.address);
+    const raw = try raw_conn.RawConn.fromConnectedStream(std.testing.allocator, stream, "", false, false, 0);
+    defer raw.close();
+    const peer = try server.accept(io);
+    defer peer.close(io);
+
+    try raw.setWriteTimeout(1000);
+    try std.testing.expectEqual(0, raw.read_timeout_ms);
+    try raw.setReadTimeout(5000);
+    try std.testing.expectEqual(1000, raw.write_timeout_ms);
+    try raw.setWriteTimeout(0);
+    try std.testing.expectEqual(5000, raw.read_timeout_ms);
+    try raw.setWriteTimeout(80);
+    try std.testing.expectEqual(80, raw.write_timeout_ms);
+
+    const chunk = [_]u8{0} ** 65536;
+    const start = compat.monotonicMilliTimestamp();
+    for (0..1024) |_| {
+        raw.writer().writeAll(&chunk) catch |err| {
+            try std.testing.expectEqual(error.WriteFailed, err);
+            const elapsed = compat.monotonicMilliTimestamp() - start;
+            try std.testing.expect(elapsed >= 70 and elapsed < 2000);
+            try std.testing.expectEqual(5000, raw.read_timeout_ms);
+            return;
+        };
+    }
+    return error.SendBufferDidNotFill;
+}
