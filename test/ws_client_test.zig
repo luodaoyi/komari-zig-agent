@@ -464,8 +464,19 @@ fn fillSendQueue(ws: *ws_client.Client) !void {
     const raw = ws.raw.?;
     var output = net.writerWithTimeout(raw.stream, &.{}, &raw.write_timeout_ms);
     const block = [_]u8{0} ** 65536;
+    var filled = false;
     for (0..1024) |_| {
         output.interface.writeAll(&block) catch |err| {
+            try std.testing.expectEqual(error.WriteFailed, err);
+            filled = true;
+            break;
+        };
+    }
+    if (!filled) return error.SendBufferDidNotFill;
+    // A failed 64 KiB send can still leave room for a small frame.
+    const one = [_]u8{0};
+    for (0..65536) |_| {
+        output.interface.writeAll(&one) catch |err| {
             try std.testing.expectEqual(error.WriteFailed, err);
             return;
         };
