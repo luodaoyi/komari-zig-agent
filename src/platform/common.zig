@@ -3,6 +3,8 @@
 const std = @import("std");
 const compat = @import("compat");
 
+pub const net_counter = compat.net_counter;
+
 pub const CpuInfo = struct {
     name: []const u8 = "Unknown",
     architecture: []const u8 = "unknown",
@@ -111,7 +113,7 @@ pub fn networkSampleMatches(previous: NetworkSample, options: SnapshotOptions) b
 
 pub fn perSecond(current: u64, previous: u64, elapsed_ms: u64) u64 {
     if (current <= previous or elapsed_ms == 0) return 0;
-    return ((current - previous) * 1000) / elapsed_ms;
+    return net_counter.ratePerSecondWidened(current - previous, elapsed_ms);
 }
 
 pub fn normalizeArch(arch: []const u8) []const u8 {

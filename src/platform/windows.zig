@@ -26,7 +26,7 @@ pub const windows_testing = if (builtin.is_test) struct {
 
 var sample_mutex: compat.Mutex = .{};
 var previous_cpu: ?common.CpuTimes = null;
-var previous_network: ?common.NetworkSample = null;
+var network_tracker: compat.net_counter.SpeedTracker = .{};
 const unknown_cpu_physical_cores = std.math.maxInt(u32);
 var cached_cpu_physical_cores = std.atomic.Value(u32).init(unknown_cpu_physical_cores);
 
@@ -664,17 +664,13 @@ fn networkInfo(options: common.SnapshotOptions) !common.NetworkInfo {
     defer FreeMibTable(table);
     const rows: [*]const MIB_IF_ROW2 = @ptrCast(&table.Table[0]);
 
-    var current = common.NetworkInfo{};
-    var utf8: [1024]u8 = undefined;
-    for (0..table.NumEntries) |i| {
-        const row: *const MIB_IF_ROW2 = &rows[i];
-        const name = interfaceName(row, &utf8) orelse continue;
-        if (!common.shouldIncludeNetworkInterface(name, options.include_nics, options.exclude_nics, .windows)) continue;
-        current.totalUp += row.OutOctets;
-        current.totalDown += row.InOctets;
-    }
-
-    updateNetworkSample(&current, options);
+    const allocator = std.heap.page_allocator;
+    const samples = try parseWindowsNicSamples(allocator, rows[0..table.NumEntries], options.include_nics, options.exclude_nics);
+    defer freeNicSamples(allocator, samples);
+    sample_mutex.lock();
+    defer sample_mutex.unlock();
+    const rates = try network_tracker.update(allocator, samples, compat.monotonicMilliTimestamp(), compat.milliTimestamp(), options.host_proc);
+    var current = common.NetworkInfo{ .up = rates.up, .down = rates.down, .totalUp = rates.total_up, .totalDown = rates.total_down };
     if (options.month_rotate != 0) {
         const totals = report_netstatic.applyMonthlyTotalsFiltered(std.heap.page_allocator, options.month_rotate, options.include_nics, options.exclude_nics);
         current.totalUp = totals.up;
@@ -683,25 +679,40 @@ fn networkInfo(options: common.SnapshotOptions) !common.NetworkInfo {
     return current;
 }
 
-fn updateNetworkSample(current: *common.NetworkInfo, options: common.SnapshotOptions) void {
-    sample_mutex.lock();
-    defer sample_mutex.unlock();
+pub const NetworkRow = MIB_IF_ROW2;
 
-    const now_ms = compat.monotonicMilliTimestamp();
-    if (previous_network) |previous| {
-        if (common.networkSampleMatches(previous, options)) {
-            const elapsed_ms: u64 = @intCast(@max(now_ms - previous.timestamp_ms, 0));
-            current.up = common.perSecond(current.totalUp, previous.total_up, elapsed_ms);
-            current.down = common.perSecond(current.totalDown, previous.total_down, elapsed_ms);
-        }
+/// Matches netstatic's first eligible row per LUID and per interface name.
+pub fn parseWindowsNicSamples(allocator: std.mem.Allocator, rows: []const MIB_IF_ROW2, include_nics: []const u8, exclude_nics: []const u8) ![]compat.net_counter.NicSample {
+    var samples: std.ArrayList(compat.net_counter.NicSample) = .empty;
+    errdefer {
+        for (samples.items) |sample| allocator.free(sample.name);
+        samples.deinit(allocator);
     }
-    previous_network = .{
-        .total_up = current.totalUp,
-        .total_down = current.totalDown,
-        .timestamp_ms = now_ms,
-        .include_nics = options.include_nics,
-        .exclude_nics = options.exclude_nics,
-    };
+    var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer seen.deinit(allocator);
+    var utf8: [1024]u8 = undefined;
+    for (rows) |*row| {
+        if (seen.contains(row.InterfaceLuid)) continue;
+        const name = interfaceName(row, &utf8) orelse continue;
+        try seen.put(allocator, row.InterfaceLuid, {});
+        if (!common.shouldIncludeNetworkInterface(name, include_nics, exclude_nics, .windows)) continue;
+        var duplicate = false;
+        for (samples.items) |sample| {
+            if (std.mem.eql(u8, name, sample.name)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        try samples.ensureUnusedCapacity(allocator, 1);
+        samples.appendAssumeCapacity(.{ .name = try allocator.dupe(u8, name), .counters = .{ .rx = row.InOctets, .tx = row.OutOctets } });
+    }
+    return samples.toOwnedSlice(allocator);
+}
+
+pub fn freeNicSamples(allocator: std.mem.Allocator, samples: []const compat.net_counter.NicSample) void {
+    for (samples) |sample| allocator.free(sample.name);
+    allocator.free(samples);
 }
 
 fn interfaceName(row: *const MIB_IF_ROW2, utf8: *[1024]u8) ?[]const u8 {
