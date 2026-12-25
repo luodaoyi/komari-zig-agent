@@ -568,7 +568,7 @@ fn nativeStat(_: ?*const anyopaque, a: std.mem.Allocator, path: []const u8) !Mou
     return nativeMount(a, s);
 }
 fn nativePlist(_: ?*const anyopaque, a: std.mem.Allocator) ![]const u8 {
-    return bsd.commandOutput(a, &.{ "diskutil", "apfs", "list", "-plist" });
+    return bsd.commandOutput(a, &.{ "/usr/sbin/diskutil", "apfs", "list", "-plist" });
 }
 fn nativeLog(_: ?*const anyopaque, message: []const u8) void {
     debug.log("darwin disks: {s}", .{message});
