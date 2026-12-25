@@ -86,7 +86,16 @@ jobs:
       - name: Test Windows install script
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./test/install_ps1_static_test.ps1
+        run: |
+          $wow64 = 'C:\Windows\SysWOW64\WindowsPowerShell\v1.0\powershell.exe'
+          foreach ($test in './test/install_ps1_behavior_test.ps1', './test/install_ps1_static_test.ps1') {
+            & pwsh -NoProfile -File $test
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            if (Test-Path -LiteralPath $wow64) {
+              & $wow64 -NoProfile -ExecutionPolicy Bypass -File $test
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            }
+          }
 
   coverage:
     name: Coverage (Linux)
