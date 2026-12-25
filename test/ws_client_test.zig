@@ -462,24 +462,34 @@ fn stalledPeer(server: *std.Io.net.Server, done: *std.Io.Event) !void {
 /// cannot leave partial bytes in the WebSocket encoder.
 fn fillSendQueue(ws: *ws_client.Client) !void {
     const raw = ws.raw.?;
+    const saved_timeout_ms = raw.write_timeout_ms;
+    try ws.setWriteTimeout(20);
+    errdefer ws.setWriteTimeout(saved_timeout_ms) catch {};
+
     var output = net.writerWithTimeout(raw.stream, &.{}, &raw.write_timeout_ms);
     const block = [_]u8{0} ** 65536;
-    var filled = false;
-    for (0..1024) |_| {
-        output.interface.writeAll(&block) catch |err| {
-            try std.testing.expectEqual(error.WriteFailed, err);
-            filled = true;
-            break;
-        };
-    }
-    if (!filled) return error.SendBufferDidNotFill;
-    // A failed 64 KiB send can still leave room for a small frame.
-    const one = [_]u8{0};
-    for (0..65536) |_| {
-        output.interface.writeAll(&one) catch |err| {
+    const sizes = [_]usize{ 65536, 4096, 256, 16, 1 };
+    var total_bytes: usize = 0;
+    const max_bytes: usize = 64 * 1024 * 1024;
+
+    for (0..8) |_| {
+        for (sizes) |size| {
+            while (total_bytes < max_bytes) {
+                output.interface.writeAll(block[0..size]) catch |err| {
+                    try std.testing.expectEqual(error.WriteFailed, err);
+                    break;
+                };
+                total_bytes += size;
+            }
+        }
+        if (total_bytes >= max_bytes) return error.SendBufferDidNotFill;
+        try ws.setWriteTimeout(saved_timeout_ms);
+        output.interface.writeAll(block[0..1]) catch |err| {
             try std.testing.expectEqual(error.WriteFailed, err);
             return;
         };
+        total_bytes += 1;
+        try ws.setWriteTimeout(20);
     }
     return error.SendBufferDidNotFill;
 }
