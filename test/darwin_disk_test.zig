@@ -8,7 +8,7 @@ const expect = std.testing.expect;
 const equal = std.testing.expectEqual;
 const strings = std.testing.expectEqualStrings;
 const xml_a = "<dict><key>APFSContainerUUID</key><string>A</string><key>ContainerReference</key><string>disk3</string><key>CapacityCeiling</key><integer>100</integer><key>CapacityFree</key><integer>40</integer><key>Volumes</key><array><dict><key>DeviceIdentifier</key><string>disk3s1</string><key>Snapshots</key><array><dict><key>SnapshotDisk</key><string>disk3s1s1</string></dict><dict><key>DeviceIdentifier</key><string>disk3s1s2</string></dict></array></dict><dict><key>DeviceIdentifier</key><string>disk3s2</string></dict></array></dict>";
-const xml_b = "<dict><key>APFSContainerUUID</key><string>B</string><key>ContainerReference</key><string>disk4</string><key>CapacityCeiling</key><integer>50</integer><key>CapacityFree</key><integer>20</integer><key>Volumes</key><array><dict><key>DeviceIdentifier</key><string>disk4s1</string></dict></array></dict>";
+const xml_b = "<dict><key>APFSContainerUUID</key><string>B</string><key>APFSContainerReference</key><string>disk4</string><key>CapacityCeiling</key><integer>50</integer><key>CapacityFree</key><integer>20</integer><key>Volumes</key><array><dict><key>DeviceIdentifier</key><string>disk4s1</string></dict></array></dict>";
 const plist = "<?xml version=\"1.0\"?><!-- fixture --><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>Containers</key><array>" ++ xml_a ++ xml_b ++ "</array></dict></plist>";
 const encoded_plist = "<!DOCTYPE plist [<!ELEMENT plist ANY>]><plist version = '1.0'><dict><key>Containers</key><array><dict><key>APFSContainerUUID</key><string>A&amp;&#66;&#x43;&lt;&gt;&quot;&apos;</string><key>ContainerReference</key><string>disk7</string><key>CapacityCeiling</key><integer>10</integer><key>CapacityFree</key><integer>3</integer><key>Volumes</key><array/></dict></array></dict></plist>";
 const mounts = [_]disk.MountStat{
@@ -381,6 +381,7 @@ fn nativeBaseline(allocator: std.mem.Allocator, include: []const u8) !struct { t
     const xml = try env.apfs_plist_fn(null, allocator);
     var catalog = try disk.parseApfsPlist(allocator, xml);
     defer catalog.deinit();
+    try expect(catalog.containers.len > 0);
     const listed = try env.list_mounts_fn(null, allocator);
     var keys: std.ArrayList([]const u8) = .empty;
     var total: u64 = 0;
@@ -391,7 +392,7 @@ fn nativeBaseline(allocator: std.mem.Allocator, include: []const u8) !struct { t
         } else if (!disk.isPhysicalMount(m.mountpoint, m.fstype, m.device, m.is_local)) continue;
         const parsed = if (std.ascii.eqlIgnoreCase(m.fstype, "apfs")) disk.parseApfsMountDevice(m.device) else null;
         const container = if (parsed) |p| catalog.findForDevice(p) else null;
-        const key = if (container) |c| c.id else m.device;
+        const key = if (container) |c| c.id else if (parsed) |p| p.container_dev else m.device;
         var seen = false;
         for (keys.items) |k| {
             if (std.mem.eql(u8, k, key)) seen = true;

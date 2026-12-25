@@ -265,7 +265,8 @@ pub fn parseApfsPlist(allocator: std.mem.Allocator, xml: []const u8) !ApfsCatalo
     if (root.field("Containers")) |array| {
         if (!eq(u8, array.tag, "array")) return error.InvalidPlist;
         for (array.children) |c| {
-            const reference = c.string("ContainerReference");
+            const ref_primary = c.string("ContainerReference");
+            const reference = if (ref_primary.len != 0) ref_primary else c.string("APFSContainerReference");
             if (!std.mem.startsWith(u8, reference, "disk") or reference.len == 4) continue;
             var valid = true;
             for (reference[4..]) |ch| {
@@ -549,7 +550,8 @@ fn nativeList(_: ?*const anyopaque, a: std.mem.Allocator) ![]const MountStat {
     if (count < 0) return error.GetfsstatFailed;
     const raw = try a.alloc(DarwinStatfs, @as(usize, @intCast(count)) + 16);
     defer a.free(raw);
-    const n = call(raw.ptr, @intCast(raw.len * @sizeOf(DarwinStatfs)), 2);
+    const buf_bytes = std.math.cast(c_int, raw.len * @sizeOf(DarwinStatfs)) orelse return error.GetfsstatFailed;
+    const n = call(raw.ptr, buf_bytes, 2);
     if (n < 0) return error.GetfsstatFailed;
     if (@as(usize, @intCast(n)) > raw.len) return error.GetfsstatFailed;
     const out = try a.alloc(MountStat, @intCast(n));
