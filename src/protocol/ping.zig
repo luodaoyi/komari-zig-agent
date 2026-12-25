@@ -1,3 +1,4 @@
+//! Ping task implementations for ICMP, TCP, and HTTP probes.
 const std = @import("std");
 const types = @import("types.zig");
 const builtin = @import("builtin");
@@ -6,7 +7,10 @@ const net = @import("net");
 const compat = @import("compat");
 const ping_net = @import("ping_net.zig");
 
-/// Ping task implementations for ICMP, TCP, and HTTP probes.
+pub const TrafficClass = ping_net.TrafficClass;
+pub const decodeTrafficClass = ping_net.decodeTrafficClass;
+pub const parseIpv6HeaderTrafficClass = ping_net.parseIpv6HeaderTrafficClass;
+pub const parseTcpdumpIpv6TrafficClass = ping_net.parseTcpdumpIpv6TrafficClass;
 pub const TcpTarget = ping_net.TcpTarget;
 pub const ParsedHttpPing = ping_net.ParsedHttpPing;
 pub const parseTcpTarget = ping_net.parseTcpTarget;
@@ -18,18 +22,9 @@ pub const validateHttpPingTargetForTest = ping_net.validateHttpPingTargetForTest
 pub const tcpPingNs = ping_net.tcpPingNs;
 pub const httpPingNs = ping_net.httpPingNs;
 
-pub const PingKind = enum {
-    tcp,
-    http,
-    icmp,
-    icmp6,
-};
+pub const PingKind = enum { tcp, http, icmp, icmp6 };
 
-pub const IcmpMode = enum {
-    auto,
-    raw,
-    datagram,
-};
+pub const IcmpMode = enum { auto, raw, datagram };
 
 const high_latency_threshold_ms: i64 = 1000;
 const retry_drop_threshold_tcping_ms: i64 = 800;
@@ -354,7 +349,10 @@ fn windowsIcmp6ReplyBufferSize(request_len: usize) usize {
 
 fn icmpPingWindows(addr: net.Address, deadline_ms: i64) !i64 {
     const handle = if (net.isIpv6(addr)) Icmp6CreateFile() else IcmpCreateFile();
-    if (handle == windows.INVALID_HANDLE_VALUE) return error.IcmpOpenFailed;
+    if (handle == windows.INVALID_HANDLE_VALUE) return switch (windows.GetLastError()) {
+        .ACCESS_DENIED => error.AccessDenied,
+        else => error.IcmpOpenFailed,
+    };
     defer {
         if (IcmpCloseHandle(handle) == .FALSE) std.log.warn("IcmpCloseHandle failed", .{});
     }
@@ -521,6 +519,22 @@ fn waitForIcmpReply(sock: std.posix.fd_t, deadline_ms: i64) !void {
             else => |err| return std.posix.unexpectedErrno(err),
         }
     }
+}
+
+pub fn probeDefaultIcmp6SocketTrafficClass(icmp_mode: IcmpMode) !TrafficClass {
+    const option = switch (builtin.os.tag) {
+        .linux => 67,
+        .macos => 36,
+        .freebsd => 61,
+        else => return error.ProtocolNotSupported,
+    };
+    const fd = (try openIcmp6Socket(icmp_mode)).fd;
+    defer compat.closeFd(fd);
+    var raw: c_int = 0;
+    var len: std.posix.socklen_t = @sizeOf(c_int);
+    const rc = std.posix.system.getsockopt(fd, std.posix.IPPROTO.IPV6, option, std.mem.asBytes(&raw), &len);
+    if (std.posix.errno(rc) != .SUCCESS) return error.GetSockOptFailed;
+    return decodeTrafficClass(@intCast(raw & 0xff));
 }
 
 fn openIcmp6Socket(icmp_mode: IcmpMode) !IcmpSocket {
