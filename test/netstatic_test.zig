@@ -7,6 +7,91 @@ const gpa = std.testing.allocator;
 const io = std.testing.io;
 const state_file = "net_static.json";
 
+fn sampleValue(rt: *testing.State, value: u64, timestamp: u64) !void {
+    var bytes: [128]u8 = undefined;
+    const text = try std.fmt.bufPrint(&bytes, "eth0: {d} 0 0 0 0 0 0 0 {d}\n", .{ value, value });
+    var counters = try testing.parseProc(rt.allocator, text);
+    defer testing.freeCounters(&counters, rt.allocator);
+    try testing.sample(rt, &counters, timestamp);
+}
+
+fn checkReboundPersistence(reset: bool) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rt: testing.State = .{ .allocator = gpa, .state_dir = tmp.dir };
+    defer testing.clear(&rt);
+    const timestamp = try testTimestamp(2026, 6, 15);
+    const start = timestamp - 100;
+    try sampleValue(&rt, 1000, start);
+    try sampleValue(&rt, 0, start + 1);
+    if (reset) {
+        for (1..31) |value| {
+            try sampleValue(&rt, value, start + value * 2);
+            try sampleValue(&rt, value, start + value * 2 + 1);
+        }
+        try sampleValue(&rt, 1001, timestamp);
+    } else {
+        try sampleValue(&rt, 1010, start + 2);
+        try sampleValue(&rt, 1020, timestamp);
+    }
+    const expected: u64 = if (reset) 1001 else 10;
+    const before = try testing.monthlyTotals(&rt, start, timestamp, "", "");
+    try std.testing.expectEqual(netstatic.Totals{ .up = expected, .down = expected }, before);
+    try testing.flush(&rt, timestamp);
+    try testing.saveState(&rt, false);
+    testing.clear(&rt);
+    const saved = try tmp.dir.readFileAlloc(io, state_file, gpa, .limited(65536));
+    defer gpa.free(saved);
+    var reloaded: testing.State = .{ .allocator = gpa };
+    defer testing.clear(&reloaded);
+    try testing.loadJson(&reloaded, saved);
+    const after = try testing.monthlyTotals(&reloaded, start, timestamp + 1, "", "");
+    try std.testing.expectEqual(netstatic.Totals{ .up = expected, .down = expected }, after);
+}
+
+test "netstatic short rebound saves and reloads only ten new bytes" {
+    try checkReboundPersistence(false);
+}
+
+test "netstatic thirty active reset samples save and reload 1001 bytes" {
+    try checkReboundPersistence(true);
+}
+
+test "netstatic baseline map uses bounded FIFO eviction" {
+    var rt: testing.State = .{ .allocator = gpa };
+    defer testing.clear(&rt);
+    var text: [128]u8 = undefined;
+    for (0..600) |i| {
+        const row = try std.fmt.bufPrint(&text, "eth{d}: 10 0 0 0 0 0 0 0 20\n", .{i});
+        var counters = try testing.parseProc(gpa, row);
+        defer testing.freeCounters(&counters, gpa);
+        try testing.sample(&rt, &counters, 1000);
+        try std.testing.expect(rt.last.count() <= compat.net_counter.default_max_tracked_nics);
+    }
+    try std.testing.expectEqual(@as(usize, 256), rt.last.count());
+    try std.testing.expectEqualStrings("eth344", rt.last.keys()[0]);
+    try std.testing.expectEqualStrings("eth599", rt.last.keys()[255]);
+}
+
+test "netstatic rebound and genuine reset bill only new bytes" {
+    var rt: testing.State = .{ .allocator = gpa };
+    defer testing.clear(&rt);
+    try sampleValue(&rt, 1000, 0);
+    try sampleValue(&rt, 0, 1);
+    try sampleValue(&rt, 1010, 2);
+    try sampleValue(&rt, 1020, 3);
+    try std.testing.expectEqual(netstatic.Totals{ .up = 10, .down = 10 }, try testing.monthlyTotals(&rt, 0, 3, "", ""));
+    testing.clear(&rt);
+    try sampleValue(&rt, 1000, 0);
+    try sampleValue(&rt, 0, 1);
+    for (1..31) |value| {
+        try sampleValue(&rt, value, value * 2);
+        try sampleValue(&rt, value, value * 2 + 1);
+    }
+    try sampleValue(&rt, 1001, 62);
+    try std.testing.expectEqual(netstatic.Totals{ .up = 1001, .down = 1001 }, try testing.monthlyTotals(&rt, 0, 62, "", ""));
+}
+
 test "compat captures child output without runtime init" {
     const argv: []const []const u8 = if (builtin.os.tag == .windows)
         &.{ "cmd.exe", "/d", "/c", "echo runtime-io-ok" }
@@ -388,7 +473,8 @@ test "startup preserves both interfaces' history and samples only the configured
     }
     testing.join(rt);
     try std.testing.expectEqual(@as(usize, 1), rt.last.count());
-    try std.testing.expectEqual(netstatic.Counters{ .rx = 30, .tx = 40 }, rt.last.get("eth0").?);
+    try std.testing.expectEqual(@as(u64, 30), rt.last.get("eth0").?.rx.previous);
+    try std.testing.expectEqual(@as(u64, 40), rt.last.get("eth0").?.tx.previous);
 
     try netstatic.save();
     const saved = try tmp.dir.readFileAlloc(io, state_file, gpa, .limited(4096));
@@ -498,7 +584,8 @@ test "proc sampling borrows unmonitored names and allocates only for new monitor
     try testing.sampleProc(&rt);
     failing.fail_index = failing.alloc_index;
     try testing.sampleProc(&rt);
-    try std.testing.expectEqual(netstatic.Counters{ .rx = 70, .tx = 90 }, rt.last.get("eth1").?);
+    try std.testing.expectEqual(@as(u64, 70), rt.last.get("eth1").?.rx.previous);
+    try std.testing.expectEqual(@as(u64, 90), rt.last.get("eth1").?.tx.previous);
     try std.testing.expectEqual(@as(usize, 1), rt.cache.count());
     try std.testing.expectEqual(
         netstatic.Totals{ .up = 30, .down = 20 },

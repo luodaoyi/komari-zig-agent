@@ -12,7 +12,7 @@ pub const parseNetstatInterfaceNames = bsd_common.parseNetstatInterfaceNames;
 pub const parseIfconfigLocalIp = bsd_common.parseIfconfigLocalIp;
 
 var sample_mutex: compat.Mutex = .{};
-var previous_network: ?common.NetworkSample = null;
+var network_tracker: compat.net_counter.SpeedTracker = .{};
 var previous_cpu: ?common.CpuTimes = null;
 var disk_cache: bsd_common.DiskCache = .{};
 const connection_cache_ttl_ms = 5_000;
@@ -174,28 +174,18 @@ fn parseDf(out: []const u8) common.DiskInfo {
     return total;
 }
 
+pub const parseNetstatNicSamples = bsd_common.parseNetstatNicSamples;
+pub const freeNicSamples = bsd_common.freeNicSamples;
+
 fn networkInfoWithOptions(allocator: std.mem.Allocator, options: common.SnapshotOptions) !common.NetworkInfo {
     const out = try bsd_common.commandOutput(allocator, &.{ "netstat", "-ibn" });
     defer allocator.free(out);
-    var current = parseNetstatFiltered(out, options.include_nics, options.exclude_nics);
+    const samples = try bsd_common.parseNetstatNicSamples(allocator, out, options.include_nics, options.exclude_nics);
+    defer bsd_common.freeNicSamples(allocator, samples);
     sample_mutex.lock();
     defer sample_mutex.unlock();
-    const now_ms = compat.monotonicMilliTimestamp();
-
-    if (previous_network) |previous| {
-        if (common.networkSampleMatches(previous, options)) {
-            const elapsed_ms: u64 = @intCast(@max(now_ms - previous.timestamp_ms, 0));
-            current.up = common.perSecond(current.totalUp, previous.total_up, elapsed_ms);
-            current.down = common.perSecond(current.totalDown, previous.total_down, elapsed_ms);
-        }
-    }
-    previous_network = .{
-        .total_up = current.totalUp,
-        .total_down = current.totalDown,
-        .timestamp_ms = now_ms,
-        .include_nics = options.include_nics,
-        .exclude_nics = options.exclude_nics,
-    };
+    const rates = try network_tracker.update(std.heap.page_allocator, samples, compat.monotonicMilliTimestamp(), compat.milliTimestamp(), options.host_proc);
+    var current = common.NetworkInfo{ .up = rates.up, .down = rates.down, .totalUp = rates.total_up, .totalDown = rates.total_down };
 
     if (options.month_rotate != 0) {
         const totals = netstatic.applyMonthlyTotalsFiltered(std.heap.page_allocator, options.month_rotate, options.include_nics, options.exclude_nics);

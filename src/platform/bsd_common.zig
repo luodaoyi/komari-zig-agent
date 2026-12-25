@@ -8,24 +8,82 @@ const compat = @import("compat");
 const safe_command_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 pub fn parseNetstatFiltered(out: []const u8, include_nics: []const u8, exclude_nics: []const u8) common.NetworkInfo {
-    var up: u64 = 0;
-    var down: u64 = 0;
-    var lines = std.mem.splitScalar(u8, out, '\n');
-    _ = lines.next();
-    while (lines.next()) |line| {
-        var fields = std.mem.tokenizeAny(u8, line, " \t");
-        const name = normalizeNetstatIfaceName(fields.next() orelse continue);
-        if (!common.shouldIncludeNetworkInterface(name, include_nics, exclude_nics, .bsd)) continue;
-        var vals: [12][]const u8 = undefined;
-        var n: usize = 0;
-        while (fields.next()) |f| : (n += 1) {
-            if (n < vals.len) vals[n] = f;
-        }
-        if (n < 10) continue;
-        down += std.fmt.parseInt(u64, vals[5], 10) catch 0;
-        up += std.fmt.parseInt(u64, vals[8], 10) catch 0;
+    const allocator = std.heap.page_allocator;
+    const samples = parseNetstatNicSamples(allocator, out, include_nics, exclude_nics) catch return .{};
+    defer freeNicSamples(allocator, samples);
+    var totals = common.NetworkInfo{};
+    for (samples) |sample| {
+        totals.totalUp +|= sample.counters.tx;
+        totals.totalDown +|= sample.counters.rx;
     }
-    return .{ .totalUp = up, .totalDown = down };
+    return totals;
+}
+
+/// Returns owned names, preferring link-layer rows over address rows.
+pub fn parseNetstatNicSamples(allocator: std.mem.Allocator, out: []const u8, include_nics: []const u8, exclude_nics: []const u8) ![]compat.net_counter.NicSample {
+    var samples: std.ArrayList(compat.net_counter.NicSample) = .empty;
+    errdefer {
+        for (samples.items) |sample| allocator.free(sample.name);
+        samples.deinit(allocator);
+    }
+    var links: std.ArrayList(bool) = .empty;
+    defer links.deinit(allocator);
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    var header = std.mem.tokenizeAny(u8, lines.next() orelse return samples.toOwnedSlice(allocator), " \t\r");
+    var header_count: usize = 0;
+    var rx_col: ?usize = null;
+    var tx_col: ?usize = null;
+    while (header.next()) |field| : (header_count += 1) {
+        if (std.mem.eql(u8, field, "Ibytes")) rx_col = header_count;
+        if (std.mem.eql(u8, field, "Obytes")) tx_col = header_count;
+    }
+    if (rx_col == null or tx_col == null) return samples.toOwnedSlice(allocator);
+    while (lines.next()) |line| {
+        var fields: [32][]const u8 = undefined;
+        var count: usize = 0;
+        var tokens = std.mem.tokenizeAny(u8, line, " \t\r");
+        while (tokens.next()) |field| {
+            if (count == fields.len) break;
+            fields[count] = field;
+            count += 1;
+        }
+        if (count < 3) continue;
+        const name = normalizeNetstatIfaceName(fields[0]);
+        if (!common.shouldIncludeNetworkInterface(name, include_nics, exclude_nics, .bsd)) continue;
+        // Missing address columns do not change byte-column offsets from the right.
+        const rx_offset = header_count - rx_col.?;
+        const tx_offset = header_count - tx_col.?;
+        if (count < rx_offset or count < tx_offset) continue;
+        const counters = compat.net_counter.ByteCounters{
+            .rx = std.fmt.parseInt(u64, fields[count - rx_offset], 10) catch continue,
+            .tx = std.fmt.parseInt(u64, fields[count - tx_offset], 10) catch continue,
+        };
+        const link = std.mem.startsWith(u8, fields[2], "<Link#");
+        var existing: ?usize = null;
+        for (samples.items, 0..) |sample, i| {
+            if (std.mem.eql(u8, sample.name, name)) {
+                existing = i;
+                break;
+            }
+        }
+        if (existing) |i| {
+            if (link and !links.items[i]) {
+                samples.items[i].counters = counters;
+                links.items[i] = true;
+            }
+            continue;
+        }
+        try samples.ensureUnusedCapacity(allocator, 1);
+        try links.append(allocator, link);
+        samples.appendAssumeCapacity(.{ .name = try allocator.dupe(u8, name), .counters = counters });
+    }
+    return samples.toOwnedSlice(allocator);
+}
+
+/// Frees samples returned by the BSD and Darwin collectors.
+pub fn freeNicSamples(allocator: std.mem.Allocator, samples: []const compat.net_counter.NicSample) void {
+    for (samples) |sample| allocator.free(sample.name);
+    allocator.free(samples);
 }
 
 /// BSD netstat appends an asterisk to down interfaces.

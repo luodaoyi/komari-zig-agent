@@ -30,7 +30,14 @@ const LinuxStatfs = extern struct {
 var sample_mutex: compat.Mutex = .{};
 var cache_mutex: compat.Mutex = .{};
 var executable_cache_mutex: compat.Mutex = .{};
-var previous_network: ?common.NetworkSample = null;
+var network_tracker: compat.net_counter.SpeedTracker = .{};
+pub const networkTrackerForTest = if (@import("builtin").is_test) &network_tracker else {};
+// Keep parser fixtures in one module so shared platform files have a single owner.
+pub const NetworkParsersForTest = if (@import("builtin").is_test) struct {
+    pub const bsd = @import("bsd_common.zig");
+    pub const darwin = @import("darwin.zig");
+    pub const windows = @import("windows.zig");
+} else struct {};
 var previous_cpu: ?CpuSample = null;
 var cached_disk: ?CachedDiskSample = null;
 var cached_connections: ?CachedConnectionsSample = null;
@@ -143,7 +150,7 @@ pub fn snapshot(options: common.SnapshotOptions) !common.Snapshot {
         .swap = mem_swap.swap,
         .load = try loadInfo(options.host_proc),
         .disk = try cachedDiskInfoWithMountpoints(options.include_mountpoints),
-        .network = try networkInfo(options),
+        .network = networkInfo(options) catch .{},
         .connections = try cachedConnectionsInfo(options.host_proc),
         .uptime = try uptime(options.host_proc),
         .process = try cachedProcessCount(options.host_proc),
@@ -1546,41 +1553,23 @@ fn mountedDiskUsage(allocator: std.mem.Allocator, mountpoint: []const u8) !commo
     return common.diskUsageFromDf(output, 1);
 }
 
-fn networkInfo(options: common.SnapshotOptions) !common.NetworkInfo {
-    var current = try sampleNetworkCounters(options);
-    const now_ms = compat.monotonicMilliTimestamp();
-
+/// Failed reads never enter the tracker or replace its previous baseline.
+pub fn networkInfo(options: common.SnapshotOptions) !common.NetworkInfo {
+    const allocator = std.heap.page_allocator;
+    var buf: [64 * 1024]u8 = undefined;
+    const bytes = readSmallProcFile(options.host_proc, "net/dev", &buf) orelse return error.ProcNetDevUnavailable;
+    const samples = try parseProcNetDevSamples(allocator, bytes, options.include_nics, options.exclude_nics);
+    defer allocator.free(samples);
     sample_mutex.lock();
     defer sample_mutex.unlock();
-
-    if (previous_network) |previous| {
-        if (common.networkSampleMatches(previous, options)) {
-            const elapsed_ms: u64 = @intCast(@max(now_ms - previous.timestamp_ms, 0));
-            current.up = perSecond(current.totalUp, previous.total_up, elapsed_ms);
-            current.down = perSecond(current.totalDown, previous.total_down, elapsed_ms);
-        }
-    }
-    previous_network = .{
-        .total_up = current.totalUp,
-        .total_down = current.totalDown,
-        .timestamp_ms = now_ms,
-        .host_proc = options.host_proc,
-        .include_nics = options.include_nics,
-        .exclude_nics = options.exclude_nics,
-    };
-
+    const rates = try network_tracker.update(allocator, samples, compat.monotonicMilliTimestamp(), compat.milliTimestamp(), options.host_proc);
+    var current = common.NetworkInfo{ .up = rates.up, .down = rates.down, .totalUp = rates.total_up, .totalDown = rates.total_down };
     if (options.month_rotate != 0) {
-        const totals = netstatic.applyMonthlyTotalsFiltered(std.heap.page_allocator, options.month_rotate, options.include_nics, options.exclude_nics);
+        const totals = netstatic.applyMonthlyTotalsFiltered(allocator, options.month_rotate, options.include_nics, options.exclude_nics);
         current.totalUp = totals.up;
         current.totalDown = totals.down;
     }
     return current;
-}
-
-fn sampleNetworkCounters(options: common.SnapshotOptions) !common.NetworkInfo {
-    var buf: [64 * 1024]u8 = undefined;
-    const bytes = readSmallProcFile(options.host_proc, "net/dev", &buf) orelse return .{};
-    return parseProcNetDev(bytes, options.include_nics, options.exclude_nics);
 }
 
 fn cpuUsage(host_proc: []const u8) !f64 {
@@ -1718,6 +1707,28 @@ fn cacheKey(value: []const u8) CacheKey {
 
 fn cacheKeyMatches(a: CacheKey, b: CacheKey) bool {
     return a.len == b.len and a.hash == b.hash;
+}
+
+/// Names borrow bytes; the caller owns only the returned sample slice.
+pub fn parseProcNetDevSamples(allocator: std.mem.Allocator, bytes: []const u8, include_nics: []const u8, exclude_nics: []const u8) ![]compat.net_counter.NicSample {
+    var samples: std.ArrayList(compat.net_counter.NicSample) = .empty;
+    errdefer samples.deinit(allocator);
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        if (!shouldIncludeNetworkInterface(name, include_nics, exclude_nics)) continue;
+        var fields = std.mem.tokenizeAny(u8, line[colon + 1 ..], " \t\r");
+        const rx = std.fmt.parseInt(u64, fields.next() orelse continue, 10) catch continue;
+        var index: usize = 1;
+        while (index < 8) : (index += 1) {
+            _ = fields.next() orelse break;
+        }
+        if (index != 8) continue;
+        const tx = std.fmt.parseInt(u64, fields.next() orelse continue, 10) catch continue;
+        try samples.append(allocator, .{ .name = name, .counters = .{ .rx = rx, .tx = tx } });
+    }
+    return samples.toOwnedSlice(allocator);
 }
 
 pub fn parseProcNetDev(bytes: []const u8, include_nics: []const u8, exclude_nics: []const u8) common.NetworkInfo {

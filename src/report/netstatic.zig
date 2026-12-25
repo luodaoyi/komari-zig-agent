@@ -31,6 +31,7 @@ pub const Totals = struct {
 
 const SampleList = std.ArrayList(TrafficData);
 const SampleMap = std.StringArrayHashMapUnmanaged(SampleList);
+const TrackMap = std.StringArrayHashMapUnmanaged(compat.net_counter.PairTrackState);
 const CounterMap = std.StringArrayHashMapUnmanaged(Counters);
 
 const MIB_IF_ROW2 = extern struct {
@@ -105,7 +106,7 @@ const Runtime = struct {
     saver_thread: ?std.Thread = null,
     interfaces: SampleMap = .empty,
     cache: SampleMap = .empty,
-    last: CounterMap = .empty,
+    last: TrackMap = .empty,
     config: NetStaticConfig = .{},
     config_generation: u64 = 0,
     monthly: MonthlyCache = .{},
@@ -196,7 +197,7 @@ fn clearRuntime(rt: *Runtime) void {
     defer rt.mutex.unlock();
     deinitSampleMap(&rt.interfaces, rt.allocator);
     deinitSampleMap(&rt.cache, rt.allocator);
-    deinitCounterMap(&rt.last, rt.allocator);
+    deinitTrackMap(&rt.last, rt.allocator);
     rt.last = .empty;
     freeNics(rt.allocator, rt.config.nics);
     rt.allocator.free(rt.config.host_proc);
@@ -228,7 +229,7 @@ fn applyConfig(rt: *Runtime, new_cfg: NetStaticConfig) !void {
     if (new_cfg.detect_interval != 0) rt.config.detect_interval = new_cfg.detect_interval;
     if (new_cfg.save_interval != 0) rt.config.save_interval = new_cfg.save_interval;
     if (!std.mem.eql(u8, rt.config.host_proc, host_proc)) {
-        deinitCounterMap(&rt.last, rt.allocator);
+        deinitTrackMap(&rt.last, rt.allocator);
         rt.last = .empty;
     }
     freeNics(rt.allocator, rt.config.nics);
@@ -385,18 +386,22 @@ fn sampleCounterMapLocked(rt: *Runtime, counters: *CounterMap, ts: u64) !void {
 fn sampleCounterLocked(rt: *Runtime, ts: u64, name: []const u8, current: Counters) !void {
     if (!isNicAllowed(rt.config, name)) return;
     if (rt.last.getIndex(name)) |idx| {
-        const previous = rt.last.values()[idx];
-        const dtx = safeDelta(current.tx, previous.tx);
-        const drx = safeDelta(current.rx, previous.rx);
+        var track = rt.last.values()[idx];
+        const dtx = track.tx.advance(current.tx);
+        const drx = track.rx.advance(current.rx);
         if (dtx != 0 or drx != 0) {
             const sample: TrafficData = .{ .timestamp = ts, .tx = dtx, .rx = drx };
             try appendSample(&rt.cache, rt.allocator, name, sample);
             adjustMonthlyLocked(rt, name, sample, .add);
         }
-        rt.last.values()[idx] = current;
+        rt.last.values()[idx] = track;
     } else {
+        if (rt.last.count() >= compat.net_counter.default_max_tracked_nics) {
+            rt.allocator.free(rt.last.keys()[0]);
+            rt.last.orderedRemoveAt(0);
+        }
         const entry = try getOwnedEntry(&rt.last, rt.allocator, name);
-        entry.value_ptr.* = current;
+        entry.value_ptr.* = .{ .tx = .initBaseline(current.tx), .rx = .initBaseline(current.rx) };
     }
 }
 
@@ -623,11 +628,11 @@ fn purgeExpiredLocked(rt: *Runtime, ts: u64) void {
 
 fn pruneUnmonitoredLocked(rt: *Runtime) void {
     if (rt.config.nics.len == 0) return;
-    pruneCounterMap(&rt.last, rt.allocator, rt.config);
+    pruneTrackMap(&rt.last, rt.allocator, rt.config);
     pruneSampleMapLocked(rt, &rt.cache);
 }
 
-fn pruneCounterMap(map: *CounterMap, allocator: std.mem.Allocator, cfg: NetStaticConfig) void {
+fn pruneTrackMap(map: *TrackMap, allocator: std.mem.Allocator, cfg: NetStaticConfig) void {
     var i: usize = 0;
     while (i < map.count()) {
         const name = map.keys()[i];
@@ -933,14 +938,16 @@ fn deinitSampleMap(map: *SampleMap, allocator: std.mem.Allocator) void {
     map.* = .empty;
 }
 
+fn deinitTrackMap(map: *TrackMap, allocator: std.mem.Allocator) void {
+    for (map.keys()) |name| allocator.free(name);
+    map.deinit(allocator);
+    map.* = .empty;
+}
+
 fn deinitCounterMap(map: *CounterMap, allocator: std.mem.Allocator) void {
     var it = map.iterator();
     while (it.next()) |entry| allocator.free(entry.key_ptr.*);
     map.deinit(allocator);
-}
-
-fn safeDelta(cur: u64, prev: u64) u64 {
-    return if (cur >= prev) cur - prev else 0;
 }
 
 fn nowUnix() u64 {
@@ -989,6 +996,7 @@ pub const Testing = if (builtin.is_test) struct {
     pub const parseWindows = parseWindowsCounters;
     pub const freeCounters = deinitCounterMap;
     pub const loadJson = parseNetStaticJsonInto;
+    pub const saveState = saveToFile;
 } else struct {};
 
 pub const CivilDate = compat.CivilDate;

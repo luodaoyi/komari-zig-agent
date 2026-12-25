@@ -6,12 +6,14 @@ const netstatic = @import("report_netstatic");
 const compat = @import("compat");
 const debug = @import("debug");
 
+pub const freeNicSamples = bsd_common.freeNicSamples;
+pub const parseNetstatNicSamples = bsd_common.parseNetstatNicSamples;
 pub const normalizeNetstatIfaceName = bsd_common.normalizeNetstatIfaceName;
 pub const parseNetstatInterfaceNames = bsd_common.parseNetstatInterfaceNames;
 pub const parseIfconfigLocalIp = bsd_common.parseIfconfigLocalIp;
 
 var sample_mutex: compat.Mutex = .{};
-var previous_network: ?common.NetworkSample = null;
+var network_tracker: compat.net_counter.SpeedTracker = .{};
 var previous_cpu: ?[4]u32 = null;
 var disk_cache: bsd_common.DiskCache = .{};
 const connection_cache_ttl_ms = 5_000;
@@ -238,32 +240,20 @@ fn collectDiskInfo(allocator: std.mem.Allocator, include_mountpoints: []const u8
 }
 
 fn networkInfoWithOptions(allocator: std.mem.Allocator, options: common.SnapshotOptions) !common.NetworkInfo {
-    var current = networkTotalsNative(allocator, options) catch |err| switch (err) {
+    const samples = networkSamplesNative(allocator, options) catch |err| switch (err) {
         error.SysctlFailed, error.InvalidRouteMessage => blk: {
             debug.log("Darwin routing sysctl failed: {s}. Using netstat.", .{@errorName(err)});
-            break :blk try networkTotalsFromNetstat(allocator, options);
+            const out = try bsd_common.commandOutput(allocator, &.{ "netstat", "-ibn" });
+            defer allocator.free(out);
+            break :blk try bsd_common.parseNetstatNicSamples(allocator, out, options.include_nics, options.exclude_nics);
         },
         else => return err,
     };
-
+    defer bsd_common.freeNicSamples(allocator, samples);
     sample_mutex.lock();
     defer sample_mutex.unlock();
-    const now_ms = compat.monotonicMilliTimestamp();
-
-    if (previous_network) |previous| {
-        if (common.networkSampleMatches(previous, options)) {
-            const elapsed_ms: u64 = @intCast(@max(now_ms - previous.timestamp_ms, 0));
-            current.up = common.perSecond(current.totalUp, previous.total_up, elapsed_ms);
-            current.down = common.perSecond(current.totalDown, previous.total_down, elapsed_ms);
-        }
-    }
-    previous_network = .{
-        .total_up = current.totalUp,
-        .total_down = current.totalDown,
-        .timestamp_ms = now_ms,
-        .include_nics = options.include_nics,
-        .exclude_nics = options.exclude_nics,
-    };
+    const rates = try network_tracker.update(std.heap.page_allocator, samples, compat.monotonicMilliTimestamp(), compat.milliTimestamp(), options.host_proc);
+    var current = common.NetworkInfo{ .up = rates.up, .down = rates.down, .totalUp = rates.total_up, .totalDown = rates.total_down };
 
     if (options.month_rotate != 0) {
         const totals = netstatic.applyMonthlyTotalsFiltered(std.heap.page_allocator, options.month_rotate, options.include_nics, options.exclude_nics);
@@ -273,14 +263,19 @@ fn networkInfoWithOptions(allocator: std.mem.Allocator, options: common.Snapshot
     return current;
 }
 
-fn networkTotalsFromNetstat(allocator: std.mem.Allocator, options: common.SnapshotOptions) !common.NetworkInfo {
-    const out = try bsd_common.commandOutput(allocator, &.{ "netstat", "-ibn" });
-    defer allocator.free(out);
-    return bsd_common.parseNetstatFiltered(out, options.include_nics, options.exclude_nics);
-}
-
 /// Collects 64-bit interface byte counters using the Darwin routing sysctl.
 pub fn networkTotalsNative(allocator: std.mem.Allocator, options: common.SnapshotOptions) !common.NetworkInfo {
+    const samples = try networkSamplesNative(allocator, options);
+    defer bsd_common.freeNicSamples(allocator, samples);
+    var totals = common.NetworkInfo{};
+    for (samples) |sample| {
+        totals.totalUp +|= sample.counters.tx;
+        totals.totalDown +|= sample.counters.rx;
+    }
+    return totals;
+}
+
+fn networkSamplesNative(allocator: std.mem.Allocator, options: common.SnapshotOptions) ![]compat.net_counter.NicSample {
     const ctl_net = 4;
     const pf_route = std.c.AF.ROUTE;
     const net_rt_iflist2 = 6;
@@ -290,18 +285,24 @@ pub fn networkTotalsNative(allocator: std.mem.Allocator, options: common.Snapsho
     const bytes = try allocator.alloc(u8, size);
     defer allocator.free(bytes);
     if (std.c.sysctl(&mib, mib.len, bytes.ptr, &size, null, 0) != 0) return error.SysctlFailed;
-    return parseInterfaceMessages(bytes[0..size], options);
+    return parseInterfaceMessageSamples(allocator, bytes[0..size], options);
 }
 
-fn parseInterfaceMessages(bytes: []const u8, options: common.SnapshotOptions) !common.NetworkInfo {
+/// Parses RTM_IFINFO2 records and returns samples with owned interface names.
+pub fn parseInterfaceMessageSamples(allocator: std.mem.Allocator, bytes: []const u8, options: common.SnapshotOptions) ![]compat.net_counter.NicSample {
     const endian = @import("builtin").cpu.arch.endian();
     const rtm_version = 5;
     const rtm_ifinfo2 = 0x12;
     const rta_ifp = 0x10;
+    const af_link = 18; // Darwin sockaddr_dl family, independent of the test host.
     const link_header_size = 8;
 
     var remaining = bytes;
-    var totals = common.NetworkInfo{};
+    var samples: std.ArrayList(compat.net_counter.NicSample) = .empty;
+    errdefer {
+        for (samples.items) |sample| allocator.free(sample.name);
+        samples.deinit(allocator);
+    }
     while (remaining.len != 0) {
         if (remaining.len < 4) return error.InvalidRouteMessage;
         const length = std.mem.readInt(u16, remaining[0..2], endian);
@@ -316,17 +317,17 @@ fn parseInterfaceMessages(bytes: []const u8, options: common.SnapshotOptions) !c
         const status = std.mem.bytesToValue(InterfaceMessage, message[0..@sizeOf(InterfaceMessage)]);
         const link = message[@sizeOf(InterfaceMessage)..];
         // NET_RT_IFLIST2 attaches the interface's sockaddr_dl at RTAX_IFP.
-        if (status.addrs != rta_ifp or link[1] != std.c.AF.LINK) return error.InvalidRouteMessage;
+        if (status.addrs != rta_ifp or link[1] != af_link) return error.InvalidRouteMessage;
         const name_length: usize = link[5];
         if (name_length == 0 or link_header_size + name_length > @min(link.len, link[0])) {
             return error.InvalidRouteMessage;
         }
         const name = link[link_header_size..][0..name_length];
         if (!common.shouldIncludeNetworkInterface(name, options.include_nics, options.exclude_nics, .bsd)) continue;
-        totals.totalDown += status.data.bytes_in;
-        totals.totalUp += status.data.bytes_out;
+        try samples.ensureUnusedCapacity(allocator, 1);
+        samples.appendAssumeCapacity(.{ .name = try allocator.dupe(u8, name), .counters = .{ .rx = status.data.bytes_in, .tx = status.data.bytes_out } });
     }
-    return totals;
+    return samples.toOwnedSlice(allocator);
 }
 
 pub fn interfaceList(allocator: std.mem.Allocator, include_nics: []const u8, exclude_nics: []const u8) ![]const []const u8 {

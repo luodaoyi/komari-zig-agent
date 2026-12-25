@@ -1,3 +1,5 @@
+pub const net_counter = @import("compat/net_counter.zig");
+
 const std = @import("std");
 const runtime = @import("runtime");
 
