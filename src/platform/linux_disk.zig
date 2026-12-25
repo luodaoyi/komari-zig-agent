@@ -5,9 +5,12 @@ const compat = @import("compat");
 const linux = @import("linux.zig");
 const btrfs_quota = @import("linux_btrfs_quota.zig");
 const MountEntry = btrfs_quota.MountEntry;
+/// Shared optional ZFS pool discovery.
+pub const zfs = @import("zfs.zig");
 
 /// Injectable paths and statfs reader shared by production collection and fixtures.
 pub const DiskEnv = struct {
+    zfs_env: zfs.ZfsEnv = zfs.productionEnv(),
     mountinfo_path: ?[]const u8 = "/proc/self/mountinfo",
     mounts_path: ?[]const u8 = "/proc/mounts",
     btrfs_sysfs_root: []const u8 = "/sys/fs/btrfs",
@@ -18,17 +21,27 @@ pub const DiskEnv = struct {
 /// A 30-second aggregate cache, keyed by the requested mountpoint selection.
 pub const DiskCache = struct {
     key: ?struct { len: usize, hash: u64 } = null,
+    zfs_key: struct { len: usize = 0, hash: u64 = 0 } = .{},
     value: common.DiskInfo = .{},
     timestamp_ms: i64 = 0,
     /// Returns a sample only when its selection matches and its TTL has not elapsed.
     pub fn get(self: DiskCache, include_mountpoints: []const u8, now_ms: i64) ?common.DiskInfo {
+        return self.getWithOptions(.{ .include_mountpoints = include_mountpoints }, now_ms);
+    }
+    /// Looks up both mountpoint and pool selections without allocating.
+    pub fn getWithOptions(self: DiskCache, options: common.SnapshotOptions, now_ms: i64) ?common.DiskInfo {
         const key = self.key orelse return null;
-        if (key.len != include_mountpoints.len or key.hash != std.hash.Wyhash.hash(0, include_mountpoints)) return null;
+        if (key.len != options.include_mountpoints.len or key.hash != std.hash.Wyhash.hash(0, options.include_mountpoints)) return null;
+        if (self.zfs_key.len != options.zfs_pools.len or self.zfs_key.hash != std.hash.Wyhash.hash(0, options.zfs_pools)) return null;
         return if (linux.cacheFresh(now_ms, self.timestamp_ms, 30_000)) self.value else null;
     }
     /// Replaces the sample after successful collection.
     pub fn set(self: *DiskCache, include_mountpoints: []const u8, value: common.DiskInfo, now_ms: i64) void {
-        self.* = .{ .key = .{ .len = include_mountpoints.len, .hash = std.hash.Wyhash.hash(0, include_mountpoints) }, .value = value, .timestamp_ms = now_ms };
+        self.setWithOptions(.{ .include_mountpoints = include_mountpoints }, value, now_ms);
+    }
+    /// Stores the aggregate under both selection keys.
+    pub fn setWithOptions(self: *DiskCache, options: common.SnapshotOptions, value: common.DiskInfo, now_ms: i64) void {
+        self.* = .{ .key = .{ .len = options.include_mountpoints.len, .hash = std.hash.Wyhash.hash(0, options.include_mountpoints) }, .zfs_key = .{ .len = options.zfs_pools.len, .hash = std.hash.Wyhash.hash(0, options.zfs_pools) }, .value = value, .timestamp_ms = now_ms };
     }
 };
 var disk_cache: DiskCache = .{};
@@ -36,18 +49,28 @@ var disk_cache_mutex: compat.Mutex = .{};
 
 /// Collects or reuses the production disk aggregate.
 pub fn cachedDiskInfo(include_mountpoints: []const u8) !common.DiskInfo {
+    return cachedDiskInfoWithOptions(.{ .include_mountpoints = include_mountpoints });
+}
+/// Collects or reuses a production aggregate keyed by mounts and ZFS pools.
+pub fn cachedDiskInfoWithOptions(options: common.SnapshotOptions) !common.DiskInfo {
     disk_cache_mutex.lock();
     defer disk_cache_mutex.unlock();
-    return cachedDiskInfoWithEnv(&disk_cache, include_mountpoints, compat.monotonicMilliTimestamp(), .{});
+    return cachedDiskInfoWithZfsEnv(&disk_cache, options, compat.monotonicMilliTimestamp(), .{});
 }
 /// Compatibility name for the mountpoint-aware production cache.
 pub const cachedDiskInfoWithMountpoints = cachedDiskInfo;
 /// Exercises the same cache path with an isolated environment and clock.
 pub fn cachedDiskInfoWithEnv(cache: *DiskCache, include_mountpoints: []const u8, now_ms: i64, env: DiskEnv) !common.DiskInfo {
-    if (cache.get(include_mountpoints, now_ms)) |value| return value;
-    const value = try diskInfoWithEnv(std.heap.page_allocator, include_mountpoints, env);
-    cache.set(include_mountpoints, value, now_ms);
-    return value;
+    return cachedDiskInfoWithZfsEnv(cache, .{ .include_mountpoints = include_mountpoints }, now_ms, env);
+}
+/// Exercises dual-key caching, leaving failed ZFS queries uncached for recovery.
+pub fn cachedDiskInfoWithZfsEnv(cache: *DiskCache, options: common.SnapshotOptions, now_ms: i64, env: DiskEnv) !common.DiskInfo {
+    if (cache.getWithOptions(options, now_ms)) |value| return value;
+    var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena.deinit();
+    const result = try collect(arena.allocator(), options, env);
+    if (result.cacheable) cache.setWithOptions(options, result.usage, now_ms);
+    return result.usage;
 }
 /// Aggregates the default production selection.
 pub fn diskInfo() !common.DiskInfo {
@@ -199,16 +222,37 @@ fn selectMounts(allocator: std.mem.Allocator, mounts: []const MountEntry, includ
 
 /// Aggregates exactly the mounts selected for monitoring, including active qgroup deduplication.
 pub fn diskInfoWithEnv(allocator: std.mem.Allocator, include_mountpoints: []const u8, env: DiskEnv) !common.DiskInfo {
+    return diskInfoWithZfsEnv(allocator, .{ .include_mountpoints = include_mountpoints }, env);
+}
+/// Aggregates pools and independent mounts with injectable discovery.
+pub fn diskInfoWithZfsEnv(allocator: std.mem.Allocator, options: common.SnapshotOptions, env: DiskEnv) !common.DiskInfo {
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
-    const scratch = arena.allocator();
-    const selected = try selectMounts(scratch, try readMounts(scratch, env), include_mountpoints, env);
-    var total: common.DiskInfo = .{};
-    for (selected) |item| {
-        total.total += item.usage.total;
-        total.used += item.usage.used;
+    return (try collect(arena.allocator(), options, env)).usage;
+}
+const Collection = struct { usage: common.DiskInfo = .{}, selected: []const Selection = &.{}, pools: []const zfs.PoolStat = &.{}, cacheable: bool = true };
+fn collect(allocator: std.mem.Allocator, options: common.SnapshotOptions, env: DiskEnv) !Collection {
+    var result: Collection = .{};
+    const query = try zfs.queryPools(allocator, options.zfs_pools, env.zfs_env);
+    var include = options.include_mountpoints;
+    const mounts: []const MountEntry = if (query == .active and include.len == 0) &.{} else try readMounts(allocator, env);
+    switch (query) {
+        .disabled => {},
+        .fallback => result.cacheable = false,
+        .active => |active| {
+            result.pools = active.pools;
+            result.usage = active.usage;
+            if (include.len == 0) return result;
+            include = try zfs.independentMountpoints(allocator, include, mounts, active.pools);
+            if (include.len == 0) return result;
+        },
     }
-    return total;
+    result.selected = try selectMounts(allocator, mounts, include, env);
+    for (result.selected) |item| {
+        result.usage.total +|= item.usage.total;
+        result.usage.used +|= item.usage.used;
+    }
+    return result;
 }
 /// Lists decoded visible mountpoints and filesystem types from /proc/mounts.
 pub fn diskList(allocator: std.mem.Allocator) ![]common.DiskMount {
@@ -237,10 +281,29 @@ pub fn monitoringDiskList(allocator: std.mem.Allocator, include_mountpoints: []c
 }
 /// Lists the same selection used by diskInfoWithEnv, with injectable discovery.
 pub fn monitoringDiskListWithEnv(allocator: std.mem.Allocator, include_mountpoints: []const u8, env: DiskEnv) ![]const []const u8 {
+    return monitoringDiskListWithZfsEnv(allocator, .{ .include_mountpoints = include_mountpoints }, env);
+}
+/// Lists production pool and mount selections using snapshot options.
+pub fn monitoringDiskListWithOptions(allocator: std.mem.Allocator, options: common.SnapshotOptions) ![]const []const u8 {
+    return monitoringDiskListWithZfsEnv(allocator, options, .{});
+}
+/// Lists exactly the same pool and mount selection used for aggregate capacity.
+pub fn monitoringDiskListWithZfsEnv(allocator: std.mem.Allocator, options: common.SnapshotOptions, env: DiskEnv) ![]const []const u8 {
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
-    const scratch = arena.allocator();
-    return formatSelection(allocator, try selectMounts(scratch, try readMounts(scratch, env), include_mountpoints, env), include_mountpoints.len != 0);
+    const result = try collect(arena.allocator(), options, env);
+    const mounts = try formatSelection(allocator, result.selected, options.include_mountpoints.len != 0);
+    defer allocator.free(mounts);
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (mounts) |mount| allocator.free(mount);
+        for (out.items[@min(mounts.len, out.items.len)..]) |pool| allocator.free(pool);
+        out.deinit(allocator);
+    }
+    try out.ensureTotalCapacity(allocator, mounts.len + result.pools.len);
+    out.appendSliceAssumeCapacity(mounts);
+    for (result.pools) |pool| out.appendAssumeCapacity(try std.fmt.allocPrint(allocator, "{s} (zfs pool)", .{pool.name}));
+    return out.toOwnedSlice(allocator);
 }
 fn formatSelection(allocator: std.mem.Allocator, selected: []const Selection, explicit: bool) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;

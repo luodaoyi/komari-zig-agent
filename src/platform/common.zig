@@ -38,6 +38,8 @@ pub const SnapshotOptions = struct {
     include_nics: []const u8 = "",
     exclude_nics: []const u8 = "",
     include_mountpoints: []const u8 = "",
+    /// Optional case-sensitive ZFS pool selection, or wildcard for all pools.
+    zfs_pools: []const u8 = "",
     month_rotate: i32 = 0,
     enable_gpu: bool = false,
     host_proc: []const u8 = "",

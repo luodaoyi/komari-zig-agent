@@ -1,3 +1,4 @@
+//! Agent configuration and option parsing.
 const std = @import("std");
 const compat = @import("compat");
 
@@ -42,6 +43,8 @@ pub const Config = struct {
     include_nics: []const u8 = "",
     exclude_nics: []const u8 = "",
     include_mountpoints: []const u8 = "",
+    /// Optional pool names; empty disables ZFS command discovery and execution.
+    zfs_pools: []const u8 = "",
     month_rotate: i32 = 0,
     cf_access_client_id: []const u8 = "",
     cf_access_client_secret: []const u8 = "",
@@ -89,6 +92,7 @@ pub const Config = struct {
         try setStringJson(allocator, object, "include_nics", &self.include_nics);
         try setStringJson(allocator, object, "exclude_nics", &self.exclude_nics);
         try setStringJson(allocator, object, "include_mountpoints", &self.include_mountpoints);
+        try setStringJson(allocator, object, "zfs_pools", &self.zfs_pools);
         try setIntJson(object, "month_rotate", &self.month_rotate);
         try setStringJson(allocator, object, "cf_access_client_id", &self.cf_access_client_id);
         try setStringJson(allocator, object, "cf_access_client_secret", &self.cf_access_client_secret);
@@ -143,6 +147,7 @@ pub const Config = struct {
         try setStringEnv(source, allocator, "AGENT_INCLUDE_NICS", &self.include_nics);
         try setStringEnv(source, allocator, "AGENT_EXCLUDE_NICS", &self.exclude_nics);
         try setStringEnv(source, allocator, "AGENT_INCLUDE_MOUNTPOINTS", &self.include_mountpoints);
+        try setStringEnv(source, allocator, "AGENT_ZFS_POOLS", &self.zfs_pools);
         setIntEnv(source, "AGENT_MONTH_ROTATE", &self.month_rotate);
         try setStringEnv(source, allocator, "AGENT_CF_ACCESS_CLIENT_ID", &self.cf_access_client_id);
         try setStringEnv(source, allocator, "AGENT_CF_ACCESS_CLIENT_SECRET", &self.cf_access_client_secret);
@@ -211,6 +216,8 @@ pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !Config
             cfg.include_nics = try allocator.dupe(u8, v);
         } else if (optionValue(arg, "--exclude-nics")) |v| {
             cfg.exclude_nics = try allocator.dupe(u8, v);
+        } else if (optionValue(arg, "--zfs-pools")) |v| {
+            cfg.zfs_pools = try allocator.dupe(u8, v);
         } else if (optionValue(arg, "--include-mountpoint")) |v| {
             cfg.include_mountpoints = try allocator.dupe(u8, v);
         } else if (optionValue(arg, "--month-rotate")) |v| {
@@ -287,6 +294,8 @@ pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !Config
             if (nextValue(args, &i)) |v| cfg.include_nics = try allocator.dupe(u8, v);
         } else if (std.mem.eql(u8, arg, "--exclude-nics")) {
             if (nextValue(args, &i)) |v| cfg.exclude_nics = try allocator.dupe(u8, v);
+        } else if (std.mem.eql(u8, arg, "--zfs-pools")) {
+            if (nextValue(args, &i)) |v| cfg.zfs_pools = try allocator.dupe(u8, v);
         } else if (std.mem.eql(u8, arg, "--include-mountpoint")) {
             if (nextValue(args, &i)) |v| cfg.include_mountpoints = try allocator.dupe(u8, v);
         } else if (std.mem.eql(u8, arg, "--month-rotate")) {

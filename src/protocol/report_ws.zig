@@ -38,6 +38,7 @@ fn snapshotOptions(cfg: config.Config) common.SnapshotOptions {
         .include_nics = cfg.include_nics,
         .exclude_nics = cfg.exclude_nics,
         .include_mountpoints = cfg.include_mountpoints,
+        .zfs_pools = cfg.zfs_pools,
         .month_rotate = cfg.month_rotate,
         .enable_gpu = cfg.enable_gpu,
         .host_proc = cfg.host_proc,

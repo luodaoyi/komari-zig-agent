@@ -1,4 +1,7 @@
+//! FreeBSD system collectors with optional ZFS pool capacity.
 const common = @import("common.zig");
+/// Shared bounded ZFS discovery and test injection types.
+pub const zfs = @import("zfs.zig");
 const bsd_common = @import("bsd_common.zig");
 const gpu = @import("gpu.zig");
 const std = @import("std");
@@ -14,7 +17,7 @@ pub const parseIfconfigLocalIp = bsd_common.parseIfconfigLocalIp;
 var sample_mutex: compat.Mutex = .{};
 var network_tracker: compat.net_counter.SpeedTracker = .{};
 var previous_cpu: ?common.CpuTimes = null;
-var disk_cache: bsd_common.DiskCache = .{};
+var disk_cache: ZfsDiskCache = .{};
 const connection_cache_ttl_ms = 5_000;
 pub const ConnectionCache = bsd_common.TimedCache(common.ConnectionInfo, connection_cache_ttl_ms);
 var connection_cache: ConnectionCache = .{};
@@ -22,8 +25,13 @@ var process_cache: bsd_common.TimedCache(u64, 5_000) = .{};
 
 /// FreeBSD collectors for system info, disks, and interfaces.
 pub fn basicInfo(allocator: std.mem.Allocator) !common.BasicInfo {
+    return basicInfoWithOptions(allocator, .{});
+}
+
+/// Collects basic information using mount and pool selection options.
+pub fn basicInfoWithOptions(allocator: std.mem.Allocator, options: common.SnapshotOptions) !common.BasicInfo {
     const mem = bsd_common.sysctlIntNative("hw.physmem") catch 0;
-    var info = common.BasicInfo{
+    var info: common.BasicInfo = .{
         .cpu = .{
             .name = bsd_common.sysctlStringNative(allocator, "hw.model") catch |err| switch (err) {
                 error.OutOfMemory => return err,
@@ -38,7 +46,10 @@ pub fn basicInfo(allocator: std.mem.Allocator) !common.BasicInfo {
         .kernel_version = try bsd_common.commandFirstLine(allocator, &.{ "uname", "-r" }, ""),
         .mem_total = mem,
         .swap_total = swapTotal(allocator) catch 0,
-        .disk_total = (diskInfo(allocator) catch common.DiskInfo{}).total,
+        .disk_total = (diskInfoWithOptions(allocator, options) catch |err| blk: {
+            if (err == error.OutOfMemory) return err;
+            break :blk common.DiskInfo{};
+        }).total,
         .gpu_name = try gpuName(allocator),
         .virtualization = try bsd_common.commandFirstLine(allocator, &.{ "kenv", "smbios.system.product" }, ""),
     };
@@ -54,7 +65,10 @@ pub fn snapshot(options: common.SnapshotOptions) !common.Snapshot {
         .ram = memInfo() catch .{},
         .swap = .{ .total = swapTotal(std.heap.page_allocator) catch 0 },
         .load = bsd_common.loadInfoNative() catch .{},
-        .disk = diskInfoWithMountpoints(std.heap.page_allocator, options.include_mountpoints) catch .{},
+        .disk = diskInfoWithOptions(std.heap.page_allocator, options) catch |err| blk: {
+            if (err == error.OutOfMemory) return err;
+            break :blk .{};
+        },
         .network = networkInfoWithOptions(std.heap.page_allocator, options) catch .{},
         .connections = connectionsInfo(std.heap.page_allocator) catch .{},
         .uptime = bsd_common.uptimeNative() catch 0,
@@ -93,33 +107,31 @@ pub fn diskList(allocator: std.mem.Allocator) ![]common.DiskMount {
     return list.toOwnedSlice(allocator);
 }
 
+/// Lists the legacy mount selection with pools disabled.
 pub fn monitoringDiskList(allocator: std.mem.Allocator, include_mountpoints: []const u8) ![]const []const u8 {
+    return monitoringDiskListWithOptions(allocator, .{ .include_mountpoints = include_mountpoints });
+}
+/// Lists the production selection including optional pool labels.
+pub fn monitoringDiskListWithOptions(allocator: std.mem.Allocator, options: common.SnapshotOptions) ![]const []const u8 {
+    return monitoringDiskListWithZfsEnv(allocator, options, .{});
+}
+/// Lists the same selection used by capacity collection with injectable readers.
+pub fn monitoringDiskListWithZfsEnv(allocator: std.mem.Allocator, options: common.SnapshotOptions, env: FreebsdDiskEnv) ![]const []const u8 {
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const result = try collectDisks(arena.allocator(), options, env, true);
     var out: std.ArrayList([]const u8) = .empty;
     errdefer {
-        for (out.items) |item| allocator.free(item);
+        for (out.items) |label| allocator.free(label);
         out.deinit(allocator);
     }
-    if (include_mountpoints.len != 0) {
-        var mounts = std.mem.splitScalar(u8, include_mountpoints, ';');
-        while (mounts.next()) |raw| {
-            const mountpoint = std.mem.trim(u8, raw, " \t\r\n");
-            if (mountpoint.len == 0) continue;
-            try out.ensureUnusedCapacity(allocator, 1);
-            out.appendAssumeCapacity(try allocator.dupe(u8, mountpoint));
-        }
-        return out.toOwnedSlice(allocator);
-    }
-    const disks = try diskList(allocator);
-    defer {
-        for (disks) |disk| {
-            allocator.free(disk.mountpoint);
-            allocator.free(disk.fstype);
-        }
-        allocator.free(disks);
-    }
-    for (disks) |disk| {
+    for (result.mounts) |mount| {
         try out.ensureUnusedCapacity(allocator, 1);
-        out.appendAssumeCapacity(try std.fmt.allocPrint(allocator, "{s} ({s})", .{ disk.mountpoint, disk.fstype }));
+        out.appendAssumeCapacity(if (options.include_mountpoints.len != 0) try allocator.dupe(u8, mount.mountpoint) else try std.fmt.allocPrint(allocator, "{s} ({s})", .{ mount.mountpoint, mount.fstype }));
+    }
+    for (result.pools) |pool| {
+        try out.ensureUnusedCapacity(allocator, 1);
+        out.appendAssumeCapacity(try std.fmt.allocPrint(allocator, "{s} (zfs pool)", .{pool.name}));
     }
     return out.toOwnedSlice(allocator);
 }
@@ -132,34 +144,117 @@ fn memInfo() !common.MemInfo {
     return .{ .total = total, .used = if (total >= free) total - free else 0 };
 }
 
-fn diskInfo(allocator: std.mem.Allocator) !common.DiskInfo {
-    return diskInfoWithMountpoints(allocator, "");
-}
-
-fn diskInfoWithMountpoints(allocator: std.mem.Allocator, include_mountpoints: []const u8) !common.DiskInfo {
-    return disk_cache.get(allocator, include_mountpoints, collectDiskInfo);
-}
-
-fn collectDiskInfo(allocator: std.mem.Allocator, include_mountpoints: []const u8) !common.DiskInfo {
-    if (include_mountpoints.len != 0) {
-        var total = common.DiskInfo{};
-        var mounts = std.mem.splitScalar(u8, include_mountpoints, ';');
-        while (mounts.next()) |raw_mount| {
-            const mountpoint = std.mem.trim(u8, raw_mount, " \t\r\n");
-            if (mountpoint.len == 0) continue;
-            const usage = bsd_common.mountedDiskUsage(allocator, mountpoint) catch continue;
-            total.total += usage.total;
-            total.used += usage.used;
-        }
-        return total;
+/// Injectable FreeBSD mount table, usage, df output and bounded ZFS query.
+pub const FreebsdDiskEnv = struct {
+    mount_p_fn: *const fn (std.mem.Allocator) anyerror![]u8 = productionMounts,
+    mount_usage_fn: *const fn (std.mem.Allocator, []const u8) anyerror!common.DiskInfo = bsd_common.mountedDiskUsage,
+    df_fn: *const fn (std.mem.Allocator) anyerror![]u8 = productionDf,
+    zfs_env: zfs.ZfsEnv = zfs.productionEnv(),
+};
+/// Fixed-storage 30-second cache keyed by both mountpoints and pool selection.
+pub const ZfsDiskCache = struct {
+    mutex: compat.Mutex = .{},
+    value: ?common.DiskInfo = null,
+    mount_len: usize = 0,
+    mount_hash: u64 = 0,
+    pool_len: usize = 0,
+    pool_hash: u64 = 0,
+    timestamp_ms: i64 = 0,
+    /// Returns only a fresh value for both exact selection fingerprints.
+    pub fn get(self: *const ZfsDiskCache, options: common.SnapshotOptions, now: i64) ?common.DiskInfo {
+        if (self.mount_len != options.include_mountpoints.len or self.mount_hash != std.hash.Wyhash.hash(0, options.include_mountpoints) or self.pool_len != options.zfs_pools.len or self.pool_hash != std.hash.Wyhash.hash(0, options.zfs_pools)) return null;
+        return if (bsd_common.cacheFresh(now, self.timestamp_ms, 30_000)) self.value else null;
     }
-    const out = try bsd_common.commandOutput(allocator, &.{ "df", "-k", "-P" });
-    defer allocator.free(out);
-    return parseDf(out);
+    /// Replaces a successful aggregate without heap allocation.
+    pub fn set(self: *ZfsDiskCache, options: common.SnapshotOptions, value: common.DiskInfo, now: i64) void {
+        self.value = value;
+        self.mount_len = options.include_mountpoints.len;
+        self.mount_hash = std.hash.Wyhash.hash(0, options.include_mountpoints);
+        self.pool_len = options.zfs_pools.len;
+        self.pool_hash = std.hash.Wyhash.hash(0, options.zfs_pools);
+        self.timestamp_ms = now;
+    }
+};
+fn productionMounts(allocator: std.mem.Allocator) ![]u8 {
+    return bsd_common.commandOutput(allocator, &.{ "/sbin/mount", "-p" });
+}
+fn productionDf(allocator: std.mem.Allocator) ![]u8 {
+    return bsd_common.commandOutput(allocator, &.{ "df", "-k", "-P" });
+}
+/// Collects or reuses the production mount and pool aggregate.
+pub fn diskInfoWithOptions(allocator: std.mem.Allocator, options: common.SnapshotOptions) !common.DiskInfo {
+    return cachedDiskInfoWithZfsEnv(&disk_cache, allocator, options, compat.monotonicMilliTimestamp(), .{});
+}
+/// Caches successful queries only, so a failed command can recover immediately.
+pub fn cachedDiskInfoWithZfsEnv(cache: *ZfsDiskCache, allocator: std.mem.Allocator, options: common.SnapshotOptions, now: i64, env: FreebsdDiskEnv) !common.DiskInfo {
+    cache.mutex.lock();
+    defer cache.mutex.unlock();
+    if (cache.get(options, now)) |value| return value;
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const result = try collectDisks(arena.allocator(), options, env, false);
+    if (result.cacheable) cache.set(options, result.usage, now);
+    return result.usage;
+}
+/// Collects capacity without a cache using injectable command and usage readers.
+pub fn diskInfoWithZfsEnv(allocator: std.mem.Allocator, options: common.SnapshotOptions, env: FreebsdDiskEnv) !common.DiskInfo {
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    return (try collectDisks(arena.allocator(), options, env, false)).usage;
+}
+const MountEntry = struct { mountpoint: []const u8, fstype: []const u8, device: []const u8 };
+const DiskCollection = struct { usage: common.DiskInfo = .{}, mounts: []const MountEntry = &.{}, pools: []const zfs.PoolStat = &.{}, cacheable: bool = true };
+fn collectDisks(allocator: std.mem.Allocator, options: common.SnapshotOptions, env: FreebsdDiskEnv, labels: bool) !DiskCollection {
+    var result: DiskCollection = .{};
+    var include = options.include_mountpoints;
+    const query = try zfs.queryPools(allocator, options.zfs_pools, env.zfs_env);
+    switch (query) {
+        .disabled => {},
+        .fallback => result.cacheable = false,
+        .active => |active| {
+            result.pools = active.pools;
+            result.usage = active.usage;
+            if (include.len == 0) return result;
+        },
+    }
+    var mounts: std.ArrayList(MountEntry) = .empty;
+    const bytes: []const u8 = if (!labels and query != .active) "" else env.mount_p_fn(allocator) catch |err| blk: {
+        if (err == error.OutOfMemory) return err;
+        break :blk "";
+    };
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeAny(u8, line, " \t\r");
+        const device = fields.next() orelse continue;
+        const path = fields.next() orelse continue;
+        try mounts.append(allocator, .{ .device = device, .mountpoint = path, .fstype = fields.next() orelse "" });
+    }
+    if (query == .active) include = try zfs.independentMountpoints(allocator, include, mounts.items, result.pools);
+    if (options.include_mountpoints.len == 0) {
+        if (!labels) result.usage = parseDf(try env.df_fn(allocator));
+        result.mounts = mounts.items;
+        return result;
+    }
+    var selected: std.ArrayList(MountEntry) = .empty;
+    var paths = std.mem.splitScalar(u8, include, ';');
+    paths: while (paths.next()) |raw| {
+        const path = std.mem.trim(u8, raw, " \t\r\n");
+        if (path.len == 0) continue;
+        for (selected.items) |mount| if (std.mem.eql(u8, mount.mountpoint, path)) continue :paths;
+        const usage: common.DiskInfo = if (labels and query != .active) .{} else env.mount_usage_fn(allocator, path) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            continue;
+        };
+        result.usage.total +|= usage.total;
+        result.usage.used +|= usage.used;
+        try selected.append(allocator, .{ .mountpoint = path, .device = "", .fstype = "" });
+    }
+    result.mounts = selected.items;
+    return result;
 }
 
 fn parseDf(out: []const u8) common.DiskInfo {
-    var total = common.DiskInfo{};
+    var total: common.DiskInfo = .{};
     var lines = std.mem.splitScalar(u8, out, '\n');
     _ = lines.next();
     while (lines.next()) |line| {

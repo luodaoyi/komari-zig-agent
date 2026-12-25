@@ -1,3 +1,4 @@
+//! Agent entry point and reporting coordination.
 const std = @import("std");
 const config = @import("config.zig");
 const autodiscovery = @import("protocol/autodiscovery.zig");
@@ -77,7 +78,7 @@ fn runAgent(init: std.process.Init.Minimal) !void {
         for (disks) |disk| {
             try stdout.print("{s}\t{s}\n", .{ disk.mountpoint, disk.fstype });
         }
-        const monitoring = try provider.monitoringDiskList(allocator, cfg.include_mountpoints);
+        const monitoring = try provider.monitoringDiskListWithOptions(allocator, .{ .include_mountpoints = cfg.include_mountpoints, .zfs_pools = cfg.zfs_pools });
         defer freeStringSlice(allocator, monitoring);
         try printStringList(&stdout, "Monitoring Mountpoints", monitoring);
         return;
@@ -244,7 +245,7 @@ fn printMonitoringLists(allocator: std.mem.Allocator, cfg: config.Config) !void 
     var stdout_buf: [4096]u8 = undefined;
     var stdout = compat.fileWriter(std.Io.File.stdout(), &stdout_buf);
     defer stdout.flush() catch {};
-    const disks = try provider.monitoringDiskList(allocator, cfg.include_mountpoints);
+    const disks = try provider.monitoringDiskListWithOptions(allocator, .{ .include_mountpoints = cfg.include_mountpoints, .zfs_pools = cfg.zfs_pools });
     defer freeStringSlice(allocator, disks);
     try printStringList(&stdout, "Monitoring Mountpoints", disks);
     const nics = try listMonitoringInterfaces(allocator, cfg);
@@ -284,6 +285,7 @@ fn uploadBasicInfoOnce(allocator: std.mem.Allocator, cfg: config.Config, allow_e
     debug.log("starting basic info collection (allow_external_ip_lookup={})", .{allow_external_ip_lookup});
     var info = try provider.basicInfoWithOptions(scratch, .{
         .include_mountpoints = cfg.include_mountpoints,
+        .zfs_pools = cfg.zfs_pools,
         .host_proc = cfg.host_proc,
         .memory_include_cache = cfg.memory_include_cache,
         .memory_report_raw_used = cfg.memory_report_raw_used,
@@ -346,6 +348,7 @@ fn basicInfoLoop(allocator: std.mem.Allocator, cfg: config.Config, start_immedia
         const scratch = arena.allocator();
         var info = provider.basicInfoWithOptions(scratch, .{
             .include_mountpoints = cfg.include_mountpoints,
+            .zfs_pools = cfg.zfs_pools,
             .host_proc = cfg.host_proc,
             .memory_include_cache = cfg.memory_include_cache,
             .memory_report_raw_used = cfg.memory_report_raw_used,
