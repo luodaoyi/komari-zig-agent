@@ -4,6 +4,7 @@ const std = @import("std");
 const flate = std.compress.flate;
 const idna = @import("idna");
 const raw_conn = @import("raw_conn.zig");
+const he = raw_conn.happy_eyeballs;
 const net = @import("net");
 const compat = @import("compat");
 const debug = @import("debug");
@@ -87,42 +88,20 @@ pub fn requestReadViaAddressesForTest(
     host: []const u8,
     timeout_ms: u64,
 ) ![]u8 {
-    const response = try requestReadOverAddresses(
-        allocator,
-        addrs,
-        .any,
-        "GET",
-        path,
-        "",
-        "",
-        "komari-zig-agent",
-        .{},
-        false,
-        host,
-        struct {
-            ignore_unsafe_cert: bool = false,
-            custom_dns: []const u8 = "",
-            max_retries: i32 = 0,
-            cf_access_client_id: []const u8 = "",
-            cf_access_client_secret: []const u8 = "",
-        }{},
-        timeout_ms,
-    );
+    return requestViaAddressesForTest(allocator, addrs, path, host, timeout_ms, "GET", .{ .prefer_ip_version = "" }, null);
+}
+
+pub fn requestViaAddressesForTest(allocator: std.mem.Allocator, addrs: []const net.Address, path: []const u8, host: []const u8, timeout_ms: u64, method: []const u8, cfg: anytype, comptime handshake: anytype) ![]u8 {
+    var sent = false;
+    const settings = .{ .ignore_unsafe_cert = true, .cf_access_client_id = "", .cf_access_client_secret = "" };
+    const response = try requestReadOverAddresses(allocator, addrs, dashboardAddressFamily(cfg), method, path, "", "", "komari-zig-agent", .{}, @TypeOf(handshake) != @TypeOf(null), host, settings, timeout_ms, &sent, handshake);
     errdefer response.deinit(allocator);
-    switch (httpStatusAddressDecision(response.status)) {
-        .accept => {
-            if (response.status != 200) {
-                return error.HttpStatusNotOk;
-            }
-            return response.body;
-        },
-        .unauthorized => {
-            return error.HttpUnauthorized;
-        },
-        .try_next => {
-            return error.HttpStatusNotOk;
-        },
-    }
+    if (response.status != 200) return error.HttpStatusNotOk;
+    return response.body;
+}
+
+fn replaySafe(method: []const u8) bool {
+    return std.mem.eql(u8, method, "GET") or std.mem.eql(u8, method, "HEAD");
 }
 
 pub fn postJson(allocator: std.mem.Allocator, url: []const u8, payload: []const u8, cfg: anytype) !void {
@@ -321,6 +300,7 @@ fn requestReadWithFamilyHeadersOnce(
     const max_retries: u32 = if (cfg.max_retries < 0) 0 else @intCast(cfg.max_retries);
     var attempt: u32 = 0;
     while (true) : (attempt += 1) {
+        var request_sent = false;
         const response = requestReadAttemptWithAddressFailover(
             allocator,
             uri.scheme,
@@ -337,8 +317,9 @@ fn requestReadWithFamilyHeadersOnce(
             user_agent,
             headers,
             timeout_ms,
+            &request_sent,
         ) catch |err| {
-            if (err == error.HttpUnauthorized) return err;
+            if (err == error.HttpUnauthorized or (request_sent and !replaySafe(method))) return err;
             if (attempt < max_retries) {
                 compat.sleep(2 * std.time.ns_per_s);
                 continue;
@@ -365,6 +346,7 @@ fn requestReadAttemptWithAddressFailover(
     user_agent: []const u8,
     headers: Headers,
     timeout_ms: u64,
+    request_sent: *bool,
 ) !response_helpers.HttpResponse {
     const proxy_url = try processProxyUrl(allocator, scheme, host, port);
     defer if (proxy_url) |value| allocator.free(value);
@@ -383,6 +365,7 @@ fn requestReadAttemptWithAddressFailover(
             cfg,
             user_agent,
             headers,
+            null,
         );
         switch (httpStatusAddressDecision(response.status)) {
             .accept => return response,
@@ -400,21 +383,7 @@ fn requestReadAttemptWithAddressFailover(
 
     const addrs = try dns.resolveHost(allocator, host, port, cfg.custom_dns);
     defer allocator.free(addrs);
-    return requestReadOverAddresses(
-        allocator,
-        addrs,
-        family,
-        method,
-        path,
-        payload,
-        content_type,
-        user_agent,
-        headers,
-        use_tls,
-        host,
-        cfg,
-        timeout_ms,
-    );
+    return requestReadOverAddresses(allocator, addrs, family, method, path, payload, content_type, user_agent, headers, use_tls, host, cfg, timeout_ms, request_sent, raw_conn.RawConn.startTls);
 }
 
 fn requestReadOverAddresses(
@@ -431,55 +400,55 @@ fn requestReadOverAddresses(
     host: []const u8,
     cfg: anytype,
     timeout_ms: u64,
+    request_sent: *bool,
+    comptime handshake: anytype,
 ) !response_helpers.HttpResponse {
+    if (addrs.len == 0) return error.ConnectFailed;
+    const excluded = try allocator.alloc(bool, addrs.len);
+    defer allocator.free(excluded);
+    @memset(excluded, false);
+    const options = he.Options{ .deadline_ms = he.deadlineAfter(timeout_ms), .io_timeout_ms = timeout_ms };
     var last_err: ?anyerror = null;
-    var saw_status_not_ok = false;
-    for (addrs) |addr| {
-        if (!raw_conn.familyMatches(addr, family)) continue;
-        var addr_buf: [96]u8 = undefined;
-        const addr_text = raw_conn.formatAddress(&addr_buf, addr);
-        const conn = raw_conn.RawConn.connectResolved(allocator, addr, host, use_tls, cfg.ignore_unsafe_cert, timeout_ms) catch |err| {
-            last_err = err;
-            debug.log("tcp connect failed via {s}: {s}", .{ addr_text, @errorName(err) });
-            continue;
+    while (std.mem.indexOfScalar(bool, excluded, false) != null) {
+        const won = he.connectDashboardTcp(allocator, addrs, excluded, family, host, net.getPort(addrs[0]), options) catch |err| {
+            if (err == error.ConnectFailed) return last_err orelse err;
+            return err;
         };
-        const raw = RawConnection{ .conn = conn };
-        const response = requestReadViaRawConnection(
-            allocator,
-            raw,
-            method,
-            path,
-            path,
-            host,
-            net.getPort(addr),
-            use_tls,
-            payload,
-            content_type,
-            cfg,
-            user_agent,
-            headers,
-        ) catch |err| {
+        he.markExcludedDuplicates(addrs, excluded, won.index);
+        const conn = try raw_conn.RawConn.fromConnectedStream(allocator, won.handle, host, false, cfg.ignore_unsafe_cert, timeout_ms);
+        if (@TypeOf(handshake) != @TypeOf(null) and use_tls) {
+            handshake(conn, host, cfg.ignore_unsafe_cert) catch |err| {
+                conn.close();
+                if (err == error.ShutdownRequested or err == error.Canceled or err == error.OutOfMemory) return err;
+                last_err = err;
+                continue;
+            };
+        }
+        const port = net.getPort(addrs[won.index]);
+        request_sent.* = false;
+        const response = requestReadViaRawConnection(allocator, .{ .conn = conn }, method, path, path, host, port, use_tls, payload, content_type, cfg, user_agent, headers, request_sent) catch |err| {
+            if (request_sent.* and !replaySafe(method)) return err;
+            if (err == error.ShutdownRequested or err == error.Canceled or err == error.OutOfMemory) return err;
             last_err = err;
-            debug.log("http request failed via {s}: {s}", .{ addr_text, @errorName(err) });
             continue;
         };
         switch (httpStatusAddressDecision(response.status)) {
             .accept => return response,
             .unauthorized => {
-                debug.log("http unauthorized via {s} status={d}", .{ addr_text, response.status });
                 response.deinit(allocator);
                 return error.HttpUnauthorized;
             },
             .try_next => {
-                saw_status_not_ok = true;
+                defer response.deinit(allocator);
+                // DDNS failover (#33) only permits these explicit POST responses.
+                if (!replaySafe(method)) switch (response.status) {
+                    404, 421, 502, 503 => {},
+                    else => return error.HttpStatusNotOk,
+                };
                 last_err = error.HttpStatusNotOk;
-                debug.log("http skipping address {s} due to status={d}", .{ addr_text, response.status });
-                response.deinit(allocator);
-                continue;
             },
         }
     }
-    if (saw_status_not_ok) return error.HttpStatusNotOk;
     return last_err orelse error.ConnectFailed;
 }
 
@@ -497,6 +466,7 @@ fn requestReadViaRawConnection(
     cfg: anytype,
     user_agent: []const u8,
     headers: Headers,
+    request_sent: ?*bool,
 ) !response_helpers.HttpResponse {
     var conn = raw.conn;
     defer raw.close(allocator);
@@ -515,6 +485,7 @@ fn requestReadViaRawConnection(
     if (headers.authorization) |authorization| try req.writer.print("Authorization: {s}\r\n", .{authorization});
     if (headers.content_encoding) |content_encoding| try req.writer.print("Content-Encoding: {s}\r\n", .{content_encoding});
     try req.writer.writeAll("\r\n");
+    if (request_sent) |sent| sent.* = true;
     try conn.writer().writeAll(req.writer.buffered());
     if (payload.len != 0) try conn.writer().writeAll(payload);
     try conn.flush();

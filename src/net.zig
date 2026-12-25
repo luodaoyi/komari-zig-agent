@@ -155,20 +155,132 @@ pub fn getPort(addr: Address) u16 {
 }
 
 pub fn connect(addr: Address) !Stream {
-    if (builtin.os.tag == .windows) return connectWithTimeoutWindows(addr, 0);
+    if (builtin.os.tag == .windows) return (try startWindows(addr, false)).connected;
     return addr.connect(std.Options.debug_io, .{ .mode = .stream });
 }
 
 pub fn connectWithTimeout(addr: Address, timeout_ms: u64) !Stream {
     try checkShutdown();
     if (timeout_ms == 0) return connect(addr);
-    const stream = switch (builtin.os.tag) {
-        .linux => try connectWithTimeoutLinux(addr, timeout_ms),
-        .windows => try connectWithTimeoutWindows(addr, timeout_ms),
-        else => try connectWithTimeoutPosix(addr, timeout_ms),
+    const started = try startNonblockingConnect(addr);
+    const stream = switch (started) {
+        .connected, .pending => |stream| stream,
     };
     errdefer close(stream);
-    try setStreamTimeouts(stream, timeout_ms);
+    if (started == .pending) switch ((try pollPendingConnects(stream, null, timeout_ms))[0]) {
+        .idle => return error.Timeout,
+        .failed => |err| return err,
+        .ready => {},
+    };
+    return finalizeConnectedStream(stream, timeout_ms);
+}
+
+/// Both variants transfer socket ownership to the caller.
+pub const ConnectStart = union(enum) { connected: Stream, pending: Stream };
+pub const PollConnectSlot = union(enum) { idle, ready, failed: anyerror };
+
+pub fn addressEql(a: Address, b: Address) bool {
+    return a.eql(&b);
+}
+
+/// Starts TCP only. No protocol bytes may be written until finalization.
+pub fn startNonblockingConnect(addr: Address) !ConnectStart {
+    try checkShutdown();
+    if (builtin.os.tag == .windows) return startWindows(addr, true);
+    const linux = builtin.os.tag == .linux;
+    const fd = if (linux)
+        try socketLinux(@intCast(family(addr)), std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC | std.posix.SOCK.NONBLOCK, std.posix.IPPROTO.TCP)
+    else
+        std.c.socket(@intCast(family(addr)), std.posix.SOCK.STREAM, std.posix.IPPROTO.TCP);
+    if (fd < 0) return std.posix.unexpectedErrno(std.posix.errno(fd));
+    const stream: Stream = .{ .socket = .{ .handle = fd, .address = addr } };
+    errdefer close(stream);
+    if (!linux) {
+        try checkFcntl(std.c.fcntl(fd, std.posix.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC)));
+        const flags: c_int = @bitCast(std.posix.O{ .NONBLOCK = true });
+        try checkFcntl(std.c.fcntl(fd, std.posix.F.SETFL, flags));
+    }
+    const sa = sockAddr(addr);
+    const result = if (linux) std.os.linux.errno(std.os.linux.connect(fd, sa.ptr(), sa.len)) else std.posix.errno(std.c.connect(fd, sa.ptr(), sa.len));
+    return switch (result) {
+        .SUCCESS => .{ .connected = stream },
+        .INPROGRESS, .ALREADY, .AGAIN, .INTR => .{ .pending = stream },
+        else => connectErrno(result),
+    };
+}
+
+/// A timeout leaves both slots idle. Readiness consumes SO_ERROR exactly once.
+pub fn pollPendingConnects(primary: ?Stream, fallback: ?Stream, timeout_ms: u64) ![2]PollConnectSlot {
+    const streams = [2]?Stream{ primary, fallback };
+    var slots = [2]PollConnectSlot{ .idle, .idle };
+    const start = std.Io.Timestamp.now(std.Options.debug_io, .awake);
+    var remaining = timeout_ms;
+    while (true) {
+        try checkShutdown();
+        if (primary == null and fallback == null) return slots;
+        if (builtin.os.tag == .windows) {
+            var writable: Winsock.SocketSet = .{ .count = 0, .sockets = undefined };
+            for (streams) |maybe| if (maybe) |stream| {
+                writable.sockets[writable.count] = stream.socket.handle;
+                writable.count += 1;
+            };
+            var failed = writable;
+            const timeout = timeoutToTimeval(@min(remaining, 25));
+            const n = Winsock.select(0, null, &writable, &failed, &timeout);
+            if (n < 0) return Winsock.unexpected(Winsock.WSAGetLastError());
+            try checkShutdown();
+            if (n > 0) {
+                for (streams, &slots) |maybe, *slot| {
+                    const socket = (maybe orelse continue).socket.handle;
+                    const ok = std.mem.indexOfScalar(Winsock.Socket, writable.sockets[0..writable.count], socket) != null;
+                    if (!ok and std.mem.indexOfScalar(Winsock.Socket, failed.sockets[0..failed.count], socket) == null) continue;
+                    slot.* = if (Winsock.checkResult(socket, ok)) .ready else |err| .{ .failed = err };
+                }
+                return slots;
+            }
+        } else {
+            var fds: [3]std.posix.pollfd = undefined;
+            for (streams, 0..) |maybe, i| fds[i] = .{ .fd = if (maybe) |stream| stream.socket.handle else -1, .events = std.posix.POLL.OUT, .revents = 0 };
+            fds[2] = .{ .fd = shutdown_read_fd orelse -1, .events = std.posix.POLL.IN, .revents = 0 };
+            const n = std.posix.system.poll(&fds, fds.len, pollTimeoutMs(remaining));
+            switch (std.posix.errno(n)) {
+                .SUCCESS => {
+                    if (fds[2].revents != 0) return error.ShutdownRequested;
+                    try checkShutdown();
+                    if (n != 0) {
+                        for (fds[0..2], &slots) |pfd, *slot| {
+                            if (pfd.revents == 0) continue;
+                            slot.* = if (checkConnectPosix(pfd.fd)) .ready else |err| .{ .failed = err };
+                        }
+                        return slots;
+                    }
+                },
+                .INTR => {},
+                .NOMEM => return error.SystemResources,
+                else => |err| return std.posix.unexpectedErrno(err),
+            }
+        }
+        remaining = remainingSocketTimeoutMs(start, timeout_ms);
+        if (remaining == 0) return slots;
+    }
+}
+
+/// Restore blocking mode for synchronous Winsock and cancellable Zig I/O.
+pub fn finalizeConnectedStream(stream: Stream, io_timeout_ms: u64) !Stream {
+    try checkShutdown();
+    if (builtin.os.tag == .windows) {
+        var disabled: u32 = 0;
+        try Winsock.setNonblocking(stream.socket.handle, &disabled);
+    } else if (io_timeout_ms == 0) {
+        if (builtin.os.tag == .linux) {
+            const rc = std.os.linux.fcntl(stream.socket.handle, std.posix.F.SETFL, 0);
+            switch (std.os.linux.errno(rc)) {
+                .SUCCESS => {},
+                else => |err| return std.posix.unexpectedErrno(err),
+            }
+        } else try checkFcntl(std.c.fcntl(stream.socket.handle, std.posix.F.SETFL, @as(c_int, 0)));
+    }
+    if (io_timeout_ms != 0) try setStreamTimeouts(stream, io_timeout_ms);
     return stream;
 }
 
@@ -357,38 +469,6 @@ fn addressToPosix(addr: Address, storage: *PosixAddress) std.posix.socklen_t {
     };
 }
 
-fn connectWithTimeoutLinux(addr: Address, timeout_ms: u64) !Stream {
-    const socket_type = std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC | std.posix.SOCK.NONBLOCK;
-    const fd = try socketLinux(@intCast(family(addr)), socket_type, std.posix.IPPROTO.TCP);
-    errdefer _ = std.os.linux.close(fd);
-
-    const sa = sockAddr(addr);
-    switch (std.os.linux.errno(std.os.linux.connect(fd, sa.ptr(), sa.len))) {
-        .SUCCESS => {},
-        .INPROGRESS, .ALREADY, .AGAIN => try waitForConnectPosix(fd, timeout_ms),
-        else => |err| return std.posix.unexpectedErrno(err),
-    }
-
-    return .{ .socket = .{ .handle = fd, .address = addr } };
-}
-
-fn connectWithTimeoutPosix(addr: Address, timeout_ms: u64) !Stream {
-    const fd = std.c.socket(@intCast(family(addr)), std.posix.SOCK.STREAM, std.posix.IPPROTO.TCP);
-    if (fd < 0) return std.posix.unexpectedErrno(std.posix.errno(fd));
-    errdefer _ = std.c.close(fd);
-
-    try checkFcntl(std.c.fcntl(fd, std.posix.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC)));
-    const nonblocking: c_int = @bitCast(std.posix.O{ .NONBLOCK = true });
-    try checkFcntl(std.c.fcntl(fd, std.posix.F.SETFL, nonblocking));
-    const sa = sockAddr(addr);
-    switch (std.posix.errno(std.c.connect(fd, sa.ptr(), sa.len))) {
-        .SUCCESS => {},
-        .INPROGRESS, .ALREADY, .AGAIN => try waitForConnectPosix(fd, timeout_ms),
-        else => |err| return connectErrno(err),
-    }
-    return .{ .socket = .{ .handle = fd, .address = addr } };
-}
-
 fn checkFcntl(result: c_int) !void {
     if (result < 0) return std.posix.unexpectedErrno(std.posix.errno(result));
 }
@@ -512,8 +592,7 @@ pub fn waitSocketReadyOrShutdown(fd: std.posix.fd_t, events: i16, timeout_ms: u6
     }
 }
 
-fn waitForConnectPosix(fd: std.posix.fd_t, timeout_ms: u64) !void {
-    try waitSocketReadyOrShutdown(fd, std.posix.POLL.OUT, timeout_ms);
+fn checkConnectPosix(fd: std.posix.fd_t) !void {
     var err_code: c_int = 0;
     var err_len: std.posix.socklen_t = @sizeOf(c_int);
     const socket_errno = if (builtin.os.tag == .linux)
@@ -554,27 +633,26 @@ fn pollTimeoutMs(timeout_ms: u64) i32 {
 pub fn waitForConnectTimeoutForTest(timeout_ms: u64) !void {
     const socket = try Winsock.open(initIp4(.{ 127, 0, 0, 1 }, 0));
     defer _ = Winsock.closesocket(socket);
-    try Winsock.waitForConnect(socket, timeout_ms);
+    const stream: Stream = .{ .socket = .{ .handle = socket, .address = initIp4(.{ 127, 0, 0, 1 }, 0) } };
+    switch ((try pollPendingConnects(stream, null, timeout_ms))[0]) {
+        .idle => return error.Timeout,
+        .failed => |err| return err,
+        .ready => {},
+    }
 }
 
-fn connectWithTimeoutWindows(addr: Address, timeout_ms: u64) !Stream {
+fn startWindows(addr: Address, async_connect: bool) !ConnectStart {
     try checkShutdown();
     const socket = try Winsock.open(addr);
     errdefer _ = Winsock.closesocket(socket);
-
-    var nonblocking: u32 = 1;
-    if (timeout_ms != 0) try Winsock.setNonblocking(socket, &nonblocking);
+    const stream: Stream = .{ .socket = .{ .handle = socket, .address = addr } };
+    var enabled: u32 = 1;
+    if (async_connect) try Winsock.setNonblocking(socket, &enabled);
     const sa = sockAddr(addr);
-    if (Winsock.connect(socket, sa.ptr(), @intCast(sa.len)) != 0) {
-        const code = Winsock.WSAGetLastError();
-        if (timeout_ms == 0 or code != .would_block) return Winsock.connectError(code);
-        try Winsock.waitForConnect(socket, timeout_ms);
-    }
-    if (timeout_ms != 0) {
-        nonblocking = 0;
-        try Winsock.setNonblocking(socket, &nonblocking);
-    }
-    return .{ .socket = .{ .handle = socket, .address = addr } };
+    if (Winsock.connect(socket, sa.ptr(), @intCast(sa.len)) == 0) return .{ .connected = stream };
+    const code = Winsock.WSAGetLastError();
+    if (async_connect and code == .would_block) return .{ .pending = stream };
+    return Winsock.connectError(code);
 }
 
 const Winsock = struct {
@@ -658,22 +736,14 @@ const Winsock = struct {
         if (ioctlsocket(socket, fionbio, enabled) != 0) return unexpected(WSAGetLastError());
     }
 
-    fn waitForConnect(socket: Socket, timeout_ms: u64) !void {
-        var writable: SocketSet = .{ .count = 1, .sockets = undefined };
-        writable.sockets[0] = socket;
-        var failed = writable;
-        const timeout = timeoutToTimeval(timeout_ms);
-        const ready = select(0, null, &writable, &failed, &timeout);
-        if (ready == 0) return error.Timeout;
-        if (ready < 0) return unexpected(WSAGetLastError());
-
+    fn checkResult(socket: Socket, writable: bool) !void {
         var code: Code = @enumFromInt(0);
         var len: c_int = @sizeOf(Code);
         if (getsockopt(socket, ws2_32.SOL.SOCKET, ws2_32.SO.ERROR, std.mem.asBytes(&code), &len) != 0) {
             return unexpected(WSAGetLastError());
         }
         if (@intFromEnum(code) != 0) return connectError(code);
-        if (writable.count == 0) return error.ConnectionFailed;
+        if (!writable) return error.ConnectionFailed;
     }
 
     fn connectError(code: Code) anyerror {

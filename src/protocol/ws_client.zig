@@ -1,3 +1,6 @@
+//! WebSocket transport, upgrade, and framing.
+const net = @import("net");
+const he = raw_conn.happy_eyeballs;
 const std = @import("std");
 const builtin = @import("builtin");
 const debug = @import("debug");
@@ -256,29 +259,53 @@ fn connectRaw(allocator: std.mem.Allocator, url: []const u8, cfg: anytype, deadl
     else
         try raw_conn.resolveAddresses(allocator, target.host, target.port, cfg.custom_dns);
     defer allocator.free(addrs);
+    return connectOverAddresses(allocator, url, target, cfg, deadline_ms, addrs);
+}
+
+pub fn connectOverAddressesForTest(allocator: std.mem.Allocator, url: []const u8, cfg: anytype, deadline_ms: ?i64, addrs: []const net.Address) !*Client {
+    return connectOverAddresses(allocator, url, try parseUrl(url), cfg, deadline_ms, addrs);
+}
+
+fn connectOverAddresses(allocator: std.mem.Allocator, url: []const u8, target: Target, cfg: anytype, deadline_ms: ?i64, addrs: []const net.Address) !*Client {
+    const terminal = deadline_ms != null;
+    const connect_timeout_ms = if (terminal) 0 else http.timeoutMsForConfig(cfg);
+    const overall_deadline_ms = deadline_ms orelse he.deadlineAfter(connect_timeout_ms);
+    const options = he.Options{
+        .deadline_ms = overall_deadline_ms,
+        .timeout_err = if (terminal) error.TerminalConnectDeadline else error.Timeout,
+        .cancellable_io = terminal,
+        .io_timeout_ms = connect_timeout_ms,
+    };
+    const excluded = try allocator.alloc(bool, addrs.len);
+    defer allocator.free(excluded);
+    @memset(excluded, false);
     var last_err: ?anyerror = null;
-    for (addrs) |addr| {
+    while (std.mem.indexOfScalar(bool, excluded, false) != null) {
         try checkConnectDeadline(deadline_ms);
-        if (!raw_conn.familyMatches(addr, family)) continue;
-        var addr_buf: [96]u8 = undefined;
-        const addr_text = raw_conn.formatAddress(&addr_buf, addr);
-        const conn = raw_conn.RawConn.connectResolved(allocator, addr, target.host, target.tls, cfg.ignore_unsafe_cert, connect_timeout_ms) catch |err| {
-            if (err == error.Canceled) return err;
+        const won = he.connectDashboardTcp(allocator, addrs, excluded, http.dashboardAddressFamily(cfg), target.host, target.port, options) catch |err| {
+            if (err == error.ConnectFailed) return last_err orelse err;
+            return err;
+        };
+        he.markExcludedDuplicates(addrs, excluded, won.index);
+        const conn = raw_conn.RawConn.fromConnectedStream(allocator, won.handle, target.host, target.tls, cfg.ignore_unsafe_cert, connect_timeout_ms) catch |err| {
+            if (stopFailover(err)) return err;
             last_err = err;
-            debug.log("websocket tcp/tls failed via {s}: {s}", .{ addr_text, @errorName(err) });
             continue;
         };
-        const raw_http = http.RawConnection{ .conn = conn };
-        const client = finishConnectHandshake(allocator, url, target, cfg, raw_http, terminal) catch |err| {
-            if (err == error.TerminalUpgradeRejected or err == error.Canceled) return err;
+        return finishConnectHandshake(allocator, url, target, cfg, .{ .conn = conn }, terminal) catch |err| {
+            if (stopFailover(err)) return err;
             last_err = err;
-            debug.log("websocket skipping address {s} due to {s}", .{ addr_text, @errorName(err) });
             continue;
         };
-        debug.log("websocket connected via {s}", .{addr_text});
-        return client;
     }
     return last_err orelse error.ConnectFailed;
+}
+
+fn stopFailover(err: anyerror) bool {
+    return switch (err) {
+        error.TerminalUpgradeRejected, error.Canceled, error.ShutdownRequested, error.OutOfMemory, error.TerminalConnectDeadline => true,
+        else => false,
+    };
 }
 
 fn finishConnectHandshake(allocator: std.mem.Allocator, url: []const u8, target: Target, cfg: anytype, raw_http: http.RawConnection, terminal: bool) !*Client {

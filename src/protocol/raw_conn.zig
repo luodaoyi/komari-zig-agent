@@ -1,3 +1,5 @@
+//! TCP and TLS stream ownership for dashboard transports.
+pub const happy_eyeballs = @import("happy_eyeballs.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const dns = @import("dns");
@@ -101,10 +103,16 @@ pub const RawConn = struct {
         timeout_ms: u64,
     ) !*RawConn {
         const stream = try connectStreamAddress(addr, timeout_ms);
-        errdefer net.close(stream);
+
         var addr_buf: [96]u8 = undefined;
         debug.log("tcp connect established via {s}", .{formatAddress(&addr_buf, addr)});
-        return fromStreamWithTimeout(allocator, stream, tls_host, use_tls, ignore_unsafe_cert, timeout_ms);
+        return fromConnectedStream(allocator, stream, tls_host, use_tls, ignore_unsafe_cert, timeout_ms);
+    }
+
+    /// Takes ownership even when allocation or TLS negotiation fails.
+    pub fn fromConnectedStream(allocator: std.mem.Allocator, stream: net.Stream, tls_host: []const u8, use_tls: bool, ignore_unsafe_cert: bool, io_timeout_ms: u64) !*RawConn {
+        errdefer net.close(stream);
+        return fromStreamWithTimeout(allocator, stream, tls_host, use_tls, ignore_unsafe_cert, io_timeout_ms);
     }
 
     pub fn fromStream(
