@@ -207,6 +207,23 @@ test "quota matrix adopts complete referenced or exclusive pairs and prefers ref
     }
     const usage = try disk.diskInfoWithEnv(std.testing.allocator, "", f.env());
     try std.testing.expectEqual(@as(f64, 25), 100.0 * @as(f64, @floatFromInt(usage.used)) / @as(f64, @floatFromInt(usage.total)));
+    // When usage exceeds the lowered qgroup limit, clamp used to total.
+    try f.qgroup("fs-a", 256, "1", 10 * GiB, 12 * GiB, 0, 0);
+    try expectUsage(f.env(), "", 10 * GiB, 10 * GiB);
+}
+
+test "mixed qgroup and statfs subvolumes on the same Btrfs device do not double-count" {
+    var f: DiskFixture = try .init();
+    defer f.deinit();
+    try f.put("mountinfo",
+        \\1 0 8:1 / / rw - btrfs /dev/sda1 rw,subvolid=256
+        \\2 1 8:1 /data /data rw - btrfs /dev/sda1 rw,subvolid=257
+        \\
+    );
+    try f.qgroup("fs-a", 256, "0", 0, 5 * GiB, 0, 0);
+    try f.qgroup("fs-a", 257, "2", 0, 0, 10 * GiB, 3 * GiB);
+    try expectUsage(f.env(), "", pool.total, pool.used);
+    try expectUsage(f.env(), "/;/data", pool.total, pool.used);
 }
 
 test "missing preferred fields fall back as a whole pair without splicing exclusive or statfs used" {

@@ -91,7 +91,13 @@ fn parseMounts(allocator: std.mem.Allocator, bytes: []const u8) ![]MountEntry {
     }
     return btrfs_quota.parseMountinfo(allocator, mountinfo.items);
 }
-const Selection = struct { mount: MountEntry, key: []const u8, usage: common.DiskInfo };
+const Selection = struct {
+    mount: MountEntry,
+    key: []const u8,
+    usage: common.DiskInfo,
+    btrfs_device: ?[]const u8 = null,
+    is_qgroup: bool = false,
+};
 fn preferred(a: Selection, b: Selection) bool {
     return a.usage.total > b.usage.total or (a.usage.total == b.usage.total and
         (a.mount.mountpoint.len < b.mount.mountpoint.len or (a.mount.mountpoint.len == b.mount.mountpoint.len and std.mem.order(u8, a.mount.mountpoint, b.mount.mountpoint) == .lt)));
@@ -132,13 +138,20 @@ fn selectMounts(allocator: std.mem.Allocator, mounts: []const MountEntry, includ
             if (err == error.OutOfMemory) return err;
             continue;
         };
-        var item: Selection = .{ .mount = mount, .usage = usage, .key = if (include.len == 0) diskDeviceKey(mount.device, mount.fstype) else mount.mountpoint };
+        const is_btrfs = std.ascii.eqlIgnoreCase(mount.fstype, "btrfs");
+        var item: Selection = .{
+            .mount = mount,
+            .usage = usage,
+            .key = if (include.len == 0) diskDeviceKey(mount.device, mount.fstype) else mount.mountpoint,
+            .btrfs_device = if (is_btrfs and mount.device.len != 0) diskDeviceKey(mount.device, mount.fstype) else null,
+        };
         // Quota discovery has an optional result; its owned fsid uses a separate allocator
         // so allocation failures in this collector remain errors, never silent statfs fallbacks.
         if (btrfs_quota.resolve(std.heap.page_allocator, env.btrfs_sysfs_root, mount, usage)) |quota| {
             defer std.heap.page_allocator.free(quota.fsid);
             item.usage = quota.usage;
             item.key = try std.fmt.allocPrint(allocator, "btrfs-qgroup:{s}:{d}", .{ quota.fsid, quota.subvolid });
+            item.is_qgroup = true;
         }
         for (out.items) |*existing| {
             if (!std.mem.eql(u8, item.key, existing.key)) continue;
@@ -146,6 +159,27 @@ fn selectMounts(allocator: std.mem.Allocator, mounts: []const MountEntry, includ
             break;
         } else try out.append(allocator, item);
     }
+    // Never sum a full-pool statfs fallback alongside per-subvolume qgroup entries
+    // from the same Btrfs device; keep the full-pool fallback when any sibling lacks quota.
+    var kept: usize = 0;
+    for (out.items) |item| {
+        var shadowed = false;
+        if (item.is_qgroup) {
+            if (item.btrfs_device) |dev| {
+                for (out.items) |other| {
+                    if (!other.is_qgroup and other.btrfs_device != null and std.mem.eql(u8, other.btrfs_device.?, dev)) {
+                        shadowed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!shadowed) {
+            out.items[kept] = item;
+            kept += 1;
+        }
+    }
+    out.items.len = kept;
     return out.toOwnedSlice(allocator);
 }
 

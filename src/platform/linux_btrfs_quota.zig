@@ -226,5 +226,5 @@ pub fn resolve(allocator: std.mem.Allocator, sysfs_root: []const u8, mount: Moun
     const used = readUint(group, if (referenced) "referenced" else "exclusive");
     if (limit != .ok or used != .ok) return null;
     if (limit.ok == 0 or limit.ok >= statfs_usage.total) return null;
-    return .{ .fsid = allocator.dupe(u8, selected) catch return null, .subvolid = id, .usage = .{ .total = limit.ok, .used = used.ok } };
+    return .{ .fsid = allocator.dupe(u8, selected) catch return null, .subvolid = id, .usage = .{ .total = limit.ok, .used = @min(used.ok, limit.ok) } };
 }
