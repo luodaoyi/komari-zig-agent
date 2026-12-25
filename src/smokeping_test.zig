@@ -1,3 +1,4 @@
+//! SmokePing scheduling, sampling, cancellation and ingest tests.
 const std = @import("std");
 const net = @import("net");
 const smokeping = @import("protocol/smokeping.zig");
@@ -212,4 +213,105 @@ test "unknown and cancelled probes never fall back to a successful sample" {
     try std.testing.expectError(error.InvalidProbeType, ping_burst.measureBurstMs(alloc, "tcpx", "127.0.0.1", 0, 1, 0, 500, "", null));
     const cancelled = std.atomic.Value(bool).init(true);
     try std.testing.expectError(error.ShutdownRequested, ping_burst.measureBurstMs(alloc, "tcp", "127.0.0.1", 0, 1, 0, 500, "", &cancelled));
+}
+
+const compat = @import("compat");
+const test_io = std.testing.io;
+const test_alloc = std.testing.allocator;
+
+fn serveBurst(listener: *std.Io.net.Server) !void {
+    for (0..6) |i| {
+        const peer = try listener.accept(test_io);
+        defer peer.close(test_io);
+        if (i < 4) continue;
+        var buf: [1024]u8 = undefined;
+        var input = peer.reader(test_io, &buf);
+        while ((try input.interface.takeDelimiterInclusive('\n')).len > 2) {}
+        var output = peer.writer(test_io, &buf);
+        try output.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        try output.interface.flush();
+    }
+}
+
+fn expectBurst(kind: []const u8, target: []const u8, port: u16) !void {
+    const result = try ping_burst.measureBurstMs(test_alloc, kind, target, port, 2, 0, 1500, "", null);
+    defer result.deinit(test_alloc);
+    try std.testing.expectEqual(0, result.loss);
+    try std.testing.expectEqual(2, result.rtts.len);
+    for (result.rtts) |ms| try std.testing.expect(ms >= 0 and ms <= 1500);
+}
+
+fn loopbackBurst(v6: bool) !void {
+    const addr = try net.parseIp(if (v6) "::1" else "127.0.0.1", 0);
+    var listener = addr.listen(test_io, .{}) catch |err| {
+        if (v6) return error.SkipZigTest;
+        return err;
+    };
+    defer listener.deinit(test_io);
+    var worker = try test_io.concurrent(serveBurst, .{&listener});
+    defer worker.cancel(test_io) catch {};
+    const port = listener.socket.address.getPort();
+    const host: []const u8 = if (v6) "[::1]" else "127.0.0.1";
+    var buf: [128]u8 = undefined;
+    try expectBurst("tcp", try std.fmt.bufPrint(&buf, "{s}:{d}", .{ host, port }), 0);
+    try expectBurst("tcp", try std.fmt.bufPrint(&buf, "{s}:1", .{host}), port);
+    try expectBurst("http", try std.fmt.bufPrint(&buf, "http://{s}:{d}/ok", .{ host, port }), 0);
+    try worker.await(test_io);
+}
+
+test "IPv4 TCP and HTTP bursts" {
+    try loopbackBurst(false);
+}
+
+test "IPv6 TCP and HTTP bursts" {
+    try loopbackBurst(true);
+}
+
+test "icmp6 IPv4-only target reports full loss without RTTs" {
+    const result = try ping_burst.measureBurstMs(test_alloc, "icmp6", "127.0.0.1", 0, 3, 0, 500, "", null);
+    defer result.deinit(test_alloc);
+    try std.testing.expectEqual(3, result.loss);
+    const body = try smokeping.allocIngestJson(test_alloc, "local", 60, result);
+    defer test_alloc.free(body);
+    try std.testing.expectEqualStrings(
+        \\{"target_id":"local","ts":60,"pings":3,"loss":3,"rtts":[]}
+    , body);
+}
+
+const Cancellation = struct {
+    cancelled: std.atomic.Value(bool) = .init(false),
+    samples: usize = 0,
+
+    fn observe(self: *Cancellation, listener: *std.Io.net.Server) !void {
+        while (true) {
+            const peer = try listener.accept(test_io);
+            peer.close(test_io);
+            self.samples += 1;
+            if (self.samples == 1) {
+                // Let the first connect finish and enter the five-second interval.
+                try test_io.sleep(.fromMilliseconds(100), .awake);
+                self.cancelled.store(true, .release);
+                compat.notifyShutdownFromSignal();
+            }
+        }
+    }
+};
+
+test "shutdown wakes a cancelled burst without another sample" {
+    try compat.initShutdownSignal();
+    defer compat.resetShutdownSignalForTest();
+    const addr = try net.parseIp("127.0.0.1", 0);
+    var listener = try addr.listen(test_io, .{});
+    defer listener.deinit(test_io);
+    var state: Cancellation = .{};
+    var worker = try test_io.concurrent(Cancellation.observe, .{ &state, &listener });
+    defer worker.cancel(test_io) catch {};
+    const start = compat.monotonicMilliTimestamp();
+    try std.testing.expectError(error.ShutdownRequested, ping_burst.measureBurstMs(
+        test_alloc, "tcp", "127.0.0.1", listener.socket.address.getPort(), 2, 5000, 1000, "", &state.cancelled,
+    ));
+    try std.testing.expect(compat.monotonicMilliTimestamp() - start < 2500);
+    worker.cancel(test_io) catch |err| if (err != error.Canceled) return err;
+    try std.testing.expect(state.cancelled.load(.acquire));
+    try std.testing.expectEqual(1, state.samples);
 }

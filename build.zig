@@ -110,6 +110,7 @@ pub fn build(b: *std.Build) void {
         "test/cpu_proc_test.zig",
         "test/task_test.zig",
         "test/ping_test.zig",
+        "test/ping_loopback_test.zig",
         "test/windows_process_test.zig",
         "test/ip_extract_test.zig",
         "test/coverage_test.zig",

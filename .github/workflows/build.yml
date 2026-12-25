@@ -65,6 +65,42 @@ jobs:
           datagram="$(zig-out/bin/komari-agent ping-test icmp 127.0.0.1 '' datagram)"
           echo "datagram=$datagram"
           test "$datagram" -ge 0
+          if ip -6 addr show dev lo | grep -Eq 'inet6 +::1/'; then
+            if ! command -v tcpdump >/dev/null; then
+              sudo apt-get update
+              sudo apt-get install -y tcpdump
+            fi
+            dump="$(mktemp)"
+            trap 'rm -f "$dump" "$dump.log"' EXIT
+            sudo timeout 5 tcpdump -i lo -nn -vv -x -U -c 1 \
+              'icmp6 and ip6[40] == 128 and dst host ::1' >"$dump" 2>"$dump.log" &
+            capture=$!
+            for attempt in {1..40}; do
+              grep -q 'listening on lo' "$dump.log" && break
+              sleep 0.05
+            done
+            for mode in raw auto datagram; do
+              if [ "$mode" = datagram ]; then
+                rtt="$(zig-out/bin/komari-agent ping-test icmp6 ::1 '' "$mode")"
+              else
+                rtt="$(sudo zig-out/bin/komari-agent ping-test icmp6 ::1 '' "$mode")"
+              fi
+              echo "icmp6 $mode=$rtt"
+              test "$rtt" -ge 0
+            done
+            wait "$capture" || { cat "$dump.log"; exit 1; }
+            python3 - "$dump" <<'PY'
+          import re, sys
+          with open(sys.argv[1]) as capture:
+              packet = bytes.fromhex("".join(re.findall(r"^\s*0x[0-9a-fA-F]+:\s*([0-9a-fA-F \t]+)", capture.read(), re.M)))
+          if len(packet) < 40 or packet[0] >> 4 != 6:
+              raise SystemExit("Missing IPv6 header in tcpdump -x output")
+          tc = ((packet[0] & 15) << 4) | (packet[1] >> 4)
+          print(f"ICMPv6 DSCP={tc >> 2} ECN={tc & 3}")
+          if tc >> 2:
+              raise SystemExit("Expected default DSCP 0")
+          PY
+          fi
       - name: Native ICMP ping smoke (Windows)
         if: runner.os == 'Windows'
         shell: pwsh

@@ -1,3 +1,4 @@
+//! Parse probe targets, inspect IPv6 traffic class and time TCP/HTTP probes.
 const std = @import("std");
 const http_url = @import("http/url.zig");
 const http_response = @import("http/response.zig");
@@ -26,7 +27,52 @@ pub const ParsedHttpPing = struct {
     }
 };
 
+pub const TrafficClass = struct { dscp: u6, ecn: u2 };
+
+pub fn decodeTrafficClass(tclass: u8) TrafficClass {
+    return .{ .dscp = @truncate(tclass >> 2), .ecn = @truncate(tclass) };
+}
+
+pub fn parseIpv6HeaderTrafficClass(packet: []const u8) error{InvalidIpv6Packet}!TrafficClass {
+    if (packet.len < 40 or packet[0] >> 4 != 6) return error.InvalidIpv6Packet;
+    return decodeTrafficClass(((packet[0] & 0xf) << 4) | (packet[1] >> 4));
+}
+
+pub fn parseTcpdumpIpv6TrafficClass(text: []const u8) !TrafficClass {
+    // Keep just the link header and fixed IPv6 header.
+    var bytes: [60]u8 = undefined;
+    var used: usize = 0;
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    dump: while (lines.next()) |line| {
+        var words = std.mem.tokenizeAny(u8, line, " \t\r");
+        const offset = words.next() orelse continue;
+        if (!std.mem.startsWith(u8, offset, "0x") or offset[offset.len - 1] != ':') continue;
+        if (try std.fmt.parseInt(usize, offset[2 .. offset.len - 1], 16) != used) break;
+        while (words.next()) |word| {
+            if (word.len != 4 and word.len != 2) return error.InvalidIpv6Packet;
+            _ = try std.fmt.hexToBytes(bytes[used..], word);
+            used += word.len / 2;
+            if (used == bytes.len) break :dump;
+        }
+    }
+    const packet = bytes[0..used];
+    // Ethernet and Linux cooked capture v1 end in the protocol field.
+    for ([_]usize{ 14, 16 }) |start| {
+        if (used >= start + 40 and std.mem.eql(u8, packet[start - 2 .. start], "\x86\xdd") and packet[start] >> 4 == 6)
+            return parseIpv6HeaderTrafficClass(packet[start..]);
+    }
+    if (std.mem.startsWith(u8, packet, "\x86\xdd") and used >= 60)
+        return parseIpv6HeaderTrafficClass(packet[20..]); // Linux cooked v2
+    return parseIpv6HeaderTrafficClass(packet);
+}
+
 pub fn parseTcpTarget(target: []const u8) !TcpTarget {
+    if (std.mem.startsWith(u8, target, "[")) {
+        const end = std.mem.indexOfScalar(u8, target, ']') orelse return error.InvalidTarget;
+        const rest = target[end + 1 ..];
+        if (end == 1 or (rest.len != 0 and (rest[0] != ':' or rest.len == 1))) return error.InvalidTarget;
+        return .{ .host = target[1..end], .port = if (rest.len == 0) "80" else rest[1..] };
+    }
     if (std.mem.lastIndexOfScalar(u8, target, ':')) |idx| {
         if (idx != 0 and idx + 1 < target.len and std.mem.indexOfScalar(u8, target[0..idx], ':') == null) {
             return .{ .host = target[0..idx], .port = target[idx + 1 ..] };
@@ -41,6 +87,9 @@ pub fn normalizeHttpTarget(allocator: std.mem.Allocator, target: []const u8) ![]
         return allocator.dupe(u8, target);
     }
     if (std.mem.indexOf(u8, target, "://") != null) return error.InvalidUrl;
+    if (net.parseIp(target, 0)) |addr| {
+        if (net.isIpv6(addr)) return std.fmt.allocPrint(allocator, "http://[{s}]", .{target});
+    } else |_| {}
     return std.fmt.allocPrint(allocator, "http://{s}", .{target});
 }
 
