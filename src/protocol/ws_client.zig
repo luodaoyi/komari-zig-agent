@@ -20,23 +20,23 @@ pub const Target = struct {
     tls: bool,
 };
 
-pub const Frame = struct {
-    opcode: u8,
-    payload: []u8,
-    pooled: bool = false,
+const codec = @import("ws_frame.zig");
+pub const Frame = codec.Frame;
+pub const MaskEntropyPool = codec.MaskEntropyPool;
+pub const max_frame_payload_bytes = codec.max_frame_payload_bytes;
+pub const writeMaskedFrameForTest = codec.writeMaskedFrame;
+pub const expectedAcceptForTest = codec.expectedAccept;
+pub const default_write_timeout_ms: u64 = 10_000;
 
-    pub fn deinit(self: Frame, client: *Client, allocator: std.mem.Allocator) void {
-        if (self.pooled) {
-            client.releaseReadBuffer(self.payload);
-        } else {
-            allocator.free(self.payload);
-        }
-    }
-};
+/// Terminal writes have their own budget, independent of setup and reads.
+pub fn writeTimeoutMsForConfig(cfg: anytype) u64 {
+    if (@hasField(@TypeOf(cfg), "ws_write_timeout_ms")) return cfg.ws_write_timeout_ms;
+    return default_write_timeout_ms;
+}
 
 pub const Client = struct {
     raw: ?*raw_conn.RawConn = null,
-    read_pool: FrameBufferPool = .{},
+    read_pool: codec.FrameBufferPool = .{},
     write_mutex: compat.Mutex = .{},
     refs: std.atomic.Value(usize) = std.atomic.Value(usize).init(1),
     closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -58,9 +58,8 @@ pub const Client = struct {
 
     pub fn shutdown(self: *Client) void {
         if (self.closed.swap(true, .acq_rel)) return;
-        if (self.raw) |raw| {
-            if (builtin.os.tag != .windows or self.track_write) raw.interrupt() else raw.shutdown();
-        }
+        // Keep the handle valid until every in-flight reader and writer releases it.
+        if (self.raw) |raw| raw.interrupt();
     }
 
     fn deinit(self: *Client, allocator: std.mem.Allocator) void {
@@ -97,14 +96,14 @@ pub const Client = struct {
         if (self.track_write) self.write_started_tick.store(writeTick(monotonicMs()), .release);
         defer if (self.track_write) self.write_started_tick.store(0, .release);
         const raw = self.raw orelse return error.WebSocketClosed;
-        try writeMaskedFrame(raw.writer(), opcode, payload);
+        try codec.writeMaskedFrame(raw.writer(), opcode, payload);
         try raw.flush();
     }
 
     pub fn readFrame(self: *Client, allocator: std.mem.Allocator) !Frame {
         if (self.closed.load(.acquire)) return error.WebSocketClosed;
         const raw = self.raw orelse return error.WebSocketClosed;
-        return readFrameFromReader(self, allocator, raw.reader());
+        return codec.readFrameFromReader(self, allocator, raw.reader());
     }
 
     pub fn readTextFrame(self: *Client, allocator: std.mem.Allocator) !Frame {
@@ -131,43 +130,12 @@ pub const Client = struct {
         }
     }
 
-    fn acquireReadBuffer(self: *Client, allocator: std.mem.Allocator, len: usize) !?[]u8 {
-        return self.read_pool.acquire(allocator, len);
-    }
-
-    fn releaseReadBuffer(self: *Client, payload: []u8) void {
-        self.read_pool.release(payload);
-    }
-};
-
-const read_pool_capacity = 4 * 1024;
-pub const max_frame_payload_bytes: usize = 256 * 1024;
-
-const FrameBufferPool = struct {
-    buffer: ?[]u8 = null,
-    in_use: bool = false,
-    mutex: compat.Mutex = .{},
-
-    fn deinit(self: *FrameBufferPool, allocator: std.mem.Allocator) void {
-        if (self.buffer) |buffer| allocator.free(buffer);
-        self.* = .{};
-    }
-
-    fn acquire(self: *FrameBufferPool, allocator: std.mem.Allocator, len: usize) !?[]u8 {
-        if (len == 0 or len > read_pool_capacity) return null;
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        if (self.in_use) return null;
-        if (self.buffer == null) self.buffer = try allocator.alloc(u8, read_pool_capacity);
-        self.in_use = true;
-        return self.buffer.?[0..len];
-    }
-
-    fn release(self: *FrameBufferPool, payload: []u8) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        const buffer = self.buffer orelse return;
-        if (payload.ptr == buffer.ptr and payload.len <= buffer.len) self.in_use = false;
+    pub fn setWriteTimeout(self: *Client, timeout_ms: u64) !void {
+        self.write_mutex.lock();
+        defer self.write_mutex.unlock();
+        if (self.isClosed()) return error.WebSocketClosed;
+        const raw = self.raw orelse return error.WebSocketClosed;
+        try raw.setWriteTimeout(timeout_ms);
     }
 };
 
@@ -272,6 +240,18 @@ fn connectOverAddresses(allocator: std.mem.Allocator, url: []const u8, target: T
     const excluded = try allocator.alloc(bool, addrs.len);
     defer allocator.free(excluded);
     @memset(excluded, false);
+    // A disabled terminal sends a single notification. Do not race or retry addresses.
+    if (@hasField(@TypeOf(cfg), "disable_web_ssh") and cfg.disable_web_ssh and
+        (terminal or std.mem.endsWith(u8, std.mem.sliceTo(target.path, '?'), "/api/clients/terminal")))
+    {
+        const family = http.dashboardAddressFamily(cfg);
+        for (addrs, 0..) |addr, i| {
+            if (!raw_conn.familyMatches(addr, family)) continue;
+            @memset(excluded, true);
+            excluded[i] = false;
+            break;
+        }
+    }
     var last_err: ?anyerror = null;
     while (std.mem.indexOfScalar(bool, excluded, false) != null) {
         const options = he.Options{
@@ -311,9 +291,9 @@ fn finishConnectHandshake(allocator: std.mem.Allocator, url: []const u8, target:
     errdefer raw_http.close(allocator);
     const raw = raw_http.conn;
     debug.log("websocket transport connected host={s} port={d}", .{ target.host, target.port });
-    const nonce_bytes = try randomBytes(allocator, 16);
+    const nonce_bytes = try codec.randomBytes(allocator, 16);
     defer allocator.free(nonce_bytes);
-    const nonce = try encodeBase64(allocator, nonce_bytes);
+    const nonce = try codec.encodeBase64(allocator, nonce_bytes);
     defer allocator.free(nonce);
     var req = std.Io.Writer.Allocating.init(allocator);
     defer req.deinit();
@@ -334,7 +314,10 @@ fn finishConnectHandshake(allocator: std.mem.Allocator, url: []const u8, target:
     try raw.flush();
     if (!terminal) debug.log("websocket upgrade request sent", .{});
     try readHandshake(raw.reader(), nonce, allocator, terminal);
-    if (!terminal) {
+    if (terminal) {
+        try raw.setWriteTimeout(writeTimeoutMsForConfig(cfg));
+    } else {
+        if (@hasField(@TypeOf(cfg), "ws_write_timeout_ms")) try raw.setWriteTimeout(writeTimeoutMsForConfig(cfg));
         try raw.setReadTimeout(readTimeoutMsForConfig(cfg));
         debug.log("websocket handshake accepted", .{});
     }
@@ -370,35 +353,6 @@ pub fn parseUrl(url: []const u8) !Target {
     return .{ .host = hostport, .port = if (tls) 443 else 80, .path = path, .tls = tls };
 }
 
-fn readFrameFromReader(client: *Client, allocator: std.mem.Allocator, reader: anytype) !Frame {
-    const b0 = try reader.takeByte();
-    const opcode = b0 & 0x0f;
-    const b1 = try reader.takeByte();
-    const masked = (b1 & 0x80) != 0;
-    var len: u64 = b1 & 0x7f;
-    if (len == 126) {
-        len = (@as(u64, try reader.takeByte()) << 8) | try reader.takeByte();
-    } else if (len == 127) {
-        var tmp: [8]u8 = undefined;
-        for (&tmp) |*b| b.* = try reader.takeByte();
-        len = std.mem.readInt(u64, &tmp, .big);
-    }
-    if (len > max_frame_payload_bytes) return error.WebSocketPayloadTooLarge;
-    var mask: [4]u8 = .{ 0, 0, 0, 0 };
-    if (masked) {
-        for (&mask) |*m| m.* = try reader.takeByte();
-    }
-    const payload_len: usize = @intCast(len);
-    const pooled = try client.acquireReadBuffer(allocator, payload_len);
-    const payload = pooled orelse try allocator.alloc(u8, payload_len);
-    errdefer if (pooled == null) allocator.free(payload) else client.releaseReadBuffer(payload);
-    try reader.readSliceAll(payload);
-    if (masked) {
-        for (payload, 0..) |*b, i| b.* ^= mask[i % 4];
-    }
-    return .{ .opcode = opcode, .payload = payload, .pooled = pooled != null };
-}
-
 fn readHandshake(reader: *std.Io.Reader, nonce: []const u8, allocator: std.mem.Allocator, terminal: bool) !void {
     var line: [1024]u8 = undefined;
     const n = try http.readLine(reader, &line);
@@ -418,7 +372,7 @@ fn readHandshake(reader: *std.Io.Reader, nonce: []const u8, allocator: std.mem.A
             accept = try allocator.dupe(u8, std.mem.trim(u8, header["Sec-WebSocket-Accept:".len..], " \t"));
         }
     }
-    const expected = try expectedAccept(allocator, nonce);
+    const expected = try codec.expectedAccept(allocator, nonce);
     defer allocator.free(expected);
     if (accept == null or !std.mem.eql(u8, accept.?, expected)) return error.WebSocketHandshakeFailed;
 }
@@ -428,138 +382,13 @@ pub fn readHandshakeForTest(allocator: std.mem.Allocator, bytes: []const u8, non
     try readHandshake(&reader, nonce, allocator, false);
 }
 
-var mask_entropy_pool: MaskEntropyPool = .{};
-
-/// Supplies one four-byte mask from a batch of secure random bytes.
-pub const MaskEntropyPool = struct {
-    const batch_size = 256;
-
-    mutex: compat.Mutex = .{},
-    bytes: [batch_size]u8 = undefined,
-    offset: usize = batch_size,
-
-    pub fn take(self: *MaskEntropyPool) [4]u8 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-
-        if (self.offset == self.bytes.len) {
-            fillRandomBytes(&self.bytes);
-            self.offset = 0;
-        }
-        const mask = self.bytes[self.offset..][0..4].*;
-        self.offset += mask.len;
-        return mask;
-    }
-};
-
-fn randomBytes(allocator: std.mem.Allocator, len: usize) ![]u8 {
-    const out = try allocator.alloc(u8, len);
-    fillRandomBytes(out);
-    return out;
-}
-
-fn fillRandomBytes(buf: []u8) void {
-    std.Options.debug_io.randomSecure(buf) catch @panic("secure random source unavailable");
-}
-
-fn encodeBase64(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
-    const encoded_len = std.base64.standard.Encoder.calcSize(data.len);
-    const out = try allocator.alloc(u8, encoded_len);
-    _ = std.base64.standard.Encoder.encode(out, data);
-    return out;
-}
-
-fn expectedAccept(allocator: std.mem.Allocator, nonce: []const u8) ![]u8 {
-    const input = try std.fmt.allocPrint(allocator, "{s}258EAFA5-E914-47DA-95CA-C5AB0DC85B11", .{nonce});
-    defer allocator.free(input);
-    var digest: [20]u8 = undefined;
-    std.crypto.hash.Sha1.hash(input, &digest, .{});
-    const encoded_len = std.base64.standard.Encoder.calcSize(digest.len);
-    const out = try allocator.alloc(u8, encoded_len);
-    _ = std.base64.standard.Encoder.encode(out, &digest);
-    return out;
-}
-
-pub fn writeMaskedFrameForTest(writer: anytype, opcode: u8, payload: []const u8) !void {
-    try writeMaskedFrame(writer, opcode, payload);
-}
-
-pub fn expectedAcceptForTest(allocator: std.mem.Allocator, nonce: []const u8) ![]u8 {
-    return expectedAccept(allocator, nonce);
-}
-
 pub fn readFrameFromBytesForTest(client: *Client, allocator: std.mem.Allocator, bytes: []const u8) !Frame {
     var reader: std.Io.Reader = .fixed(bytes);
-    return readFrameFromReader(client, allocator, &reader);
-}
-
-fn writeMaskedFrame(writer: anytype, opcode: u8, payload: []const u8) !void {
-    var header: [14]u8 = undefined;
-    var header_len: usize = 0;
-    header[header_len] = 0x80 | opcode;
-    header_len += 1;
-    if (payload.len < 126) {
-        header[header_len] = 0x80 | @as(u8, @intCast(payload.len));
-        header_len += 1;
-    } else if (payload.len <= 0xffff) {
-        header[header_len] = 0x80 | 126;
-        header_len += 1;
-        header[header_len] = @intCast((payload.len >> 8) & 0xff);
-        header_len += 1;
-        header[header_len] = @intCast(payload.len & 0xff);
-        header_len += 1;
-    } else {
-        header[header_len] = 0x80 | 127;
-        header_len += 1;
-        std.mem.writeInt(u64, header[header_len..][0..8], payload.len, .big);
-        header_len += 8;
-    }
-    const mask = mask_entropy_pool.take();
-    @memcpy(header[header_len..][0..4], &mask);
-    header_len += 4;
-
-    if (payload.len <= 512) {
-        var small: [14 + 512]u8 = undefined;
-        @memcpy(small[0..header_len], header[0..header_len]);
-        maskPayload(small[header_len..][0..payload.len], payload, mask);
-        try writer.writeAll(small[0 .. header_len + payload.len]);
-        return;
-    }
-
-    try writer.writeAll(header[0..header_len]);
-
-    var masked: [4096]u8 = undefined;
-    comptime std.debug.assert(masked.len % mask.len == 0);
-    var offset: usize = 0;
-    while (offset < payload.len) {
-        const n = @min(masked.len, payload.len - offset);
-        maskPayload(masked[0..n], payload[offset..][0..n], mask);
-        try writer.writeAll(masked[0..n]);
-        offset += n;
-    }
-}
-
-fn maskPayload(dest: []u8, src: []const u8, mask: [4]u8) void {
-    std.debug.assert(dest.len == src.len);
-    const mask_word: u32 = @bitCast(mask);
-    const mask_double_word = (@as(u64, mask_word) << 32) | mask_word;
-    var offset: usize = 0;
-    while (src.len - offset >= 8) : (offset += 8) {
-        const word: u64 = @bitCast(src[offset..][0..8].*);
-        dest[offset..][0..8].* = @bitCast(word ^ mask_double_word);
-    }
-    if (src.len - offset >= 4) {
-        const word: u32 = @bitCast(src[offset..][0..4].*);
-        dest[offset..][0..4].* = @bitCast(word ^ mask_word);
-        offset += 4;
-    }
-    for (src[offset..], dest[offset..], mask[0 .. src.len - offset]) |plain, *masked, byte| {
-        masked.* = plain ^ byte;
-    }
+    return codec.readFrameFromReader(client, allocator, &reader);
 }
 
 test "terminal setup deadline cancels a stalled WSS TLS handshake" {
-    if (@import("builtin").os.tag != .linux or std.http.Client.disable_tls) return error.SkipZigTest;
+    if (builtin.os.tag != .linux or std.http.Client.disable_tls) return error.SkipZigTest;
 
     const io = std.testing.io;
     var addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);

@@ -769,3 +769,45 @@ fn expectOwnedWire(allocator: std.mem.Allocator, actual: []u8, expected: []const
     defer allocator.free(actual);
     try std.testing.expectEqualStrings(expected, actual);
 }
+
+test "v1 and v2 terminal dispatch reject unsafe IDs before allocating a worker or dialing" {
+    const net = @import("net");
+    const messages = @import("src/protocol/ws_message.zig");
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var listener = try net.initIp4(.{ 127, 0, 0, 1 }, 0).listen(io, .{});
+    defer listener.deinit(io);
+    var buf: [64]u8 = undefined;
+    const endpoint = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()});
+    var conn: @import("src/protocol/ws_client.zig").Client = .{};
+    defer report_ws.resetV2ResponseTrackingForTest();
+    for ([_]bool{ false, true }) |disabled| {
+        const cfg: config.Config = .{ .endpoint = endpoint, .token = "t", .disable_web_ssh = disabled };
+        for ([_][]const u8{ "", "   ", "\t\n", "a" ** 257, "id&x=1", "id?x=1" }) |id| {
+            const v1 = .{ .message = "terminal", .request_id = id };
+            const event = .{ .jsonrpc = "2.0", .method = "agent.terminal.request", .params = .{ .request_id = id } };
+            inline for (.{ v1, event }) |wire| {
+                const bytes = try std.json.Stringify.valueAlloc(allocator, wire, .{});
+                defer allocator.free(bytes);
+                const msg = try messages.parseServerMessage(allocator, bytes);
+                defer msg.deinit(allocator);
+                try std.testing.expectEqual(.terminal, msg.kind);
+                try std.testing.expectEqualStrings(id, msg.request_id);
+                var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+                try report_v2.handleServerMessage(failing.allocator(), &conn, cfg, msg);
+                try std.testing.expect(!failing.has_induced_failure);
+                try std.testing.expect(!try net.hasPendingConnectionForTest(&listener));
+            }
+            report_ws.resetV2ResponseTrackingForTest();
+            var body_buf: [768]u8 = undefined;
+            const body = try std.fmt.bufPrint(&body_buf, v2EventFormat(
+                "{{\"id\":\"invalid\",\"method\":\"agent.terminal.request\",\"params\":{f}}}",
+            ), .{std.json.fmt(event.params, .{})});
+            var failing = try failAfterParsingV2Response(body);
+            try report_ws.processV2ResponseBodyForTest(failing.allocator(), cfg, body);
+            try std.testing.expect(!failing.has_induced_failure);
+            try expectV2Acks(&.{"invalid"});
+            try std.testing.expect(!try net.hasPendingConnectionForTest(&listener));
+        }
+    }
+}

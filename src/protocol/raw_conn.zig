@@ -163,6 +163,20 @@ pub const RawConn = struct {
         }
     }
 
+    /// Preserve buffered output when switching the writer backend.
+    pub fn setWriteTimeout(self: *RawConn, timeout_ms: u64) !void {
+        try net.setStreamWriteTimeout(self.stream, timeout_ms);
+        const old_timeout_ms = self.write_timeout_ms;
+        self.write_timeout_ms = timeout_ms;
+        if ((old_timeout_ms == 0) != (timeout_ms == 0)) {
+            self.stream_writer.io = net.writerWithTimeout(
+                self.stream,
+                &self.socket_write_buf,
+                &self.write_timeout_ms,
+            ).io;
+        }
+    }
+
     pub fn startTls(self: *RawConn, tls_host: []const u8, ignore_unsafe_cert: bool) !void {
         if (self.tls_client != null) return error.TlsAlreadyStarted;
         if (std.http.Client.disable_tls) return error.TlsInitializationFailed;
@@ -224,9 +238,13 @@ pub const RawConn = struct {
         net.close(self.stream);
     }
 
-    /// Wake the terminal reader/writer without releasing their live fd.
+    extern "kernel32" fn CancelIoEx(std.os.windows.HANDLE, ?*anyopaque) callconv(.winapi) std.os.windows.BOOL;
+
+    /// Shutdown rejects later sends. Cancel requests already queued in Winsock
+    /// without recycling the handle underneath the reader or writer.
     pub fn interrupt(self: *RawConn) void {
         self.stream.shutdown(std.Options.debug_io, .both) catch {};
+        if (builtin.os.tag == .windows) _ = CancelIoEx(self.stream.socket.handle, null);
     }
 
     pub fn close(self: *RawConn) void {

@@ -236,9 +236,11 @@ const shutdown_writer_vtable: std.Io.VTable = blk: {
 
 /// Uses the configured send timeout while waiting on the socket and wakeup.
 pub fn writerWithTimeout(stream: Stream, buffer: []u8, timeout_ms: *u64) Stream.Writer {
-    if (builtin.os.tag == .windows or timeout_ms.* == 0) return writer(stream, buffer);
+    if (timeout_ms.* == 0) return writer(stream, buffer);
     return stream.writer(.{ .userdata = timeout_ms, .vtable = &shutdown_writer_vtable }, buffer);
 }
+
+extern "ws2_32" fn send(std.os.windows.HANDLE, [*]const u8, c_int, c_int) callconv(.winapi) c_int;
 
 fn writeOrShutdown(
     userdata: ?*anyopaque,
@@ -255,6 +257,20 @@ fn writeOrShutdown(
         }
         return 0;
     };
+    if (builtin.os.tag == .windows) {
+        // SO_SNDTIMEO reports a Winsock code, not a Win32 GetLastError enum.
+        // Stream.Writer has no Timeout variant, just like the POSIX branch below.
+        const sent = send(dest, slice.ptr, @intCast(@min(slice.len, std.math.maxInt(c_int))), 0);
+        if (sent > 0) return @intCast(sent);
+        if (sent == 0) return error.SocketUnconnected;
+        return switch (Winsock.WSAGetLastError()) {
+            .connection_reset => error.ConnectionResetByPeer,
+            .not_connected, .shutdown => error.SocketUnconnected,
+            .network_down => error.NetworkDown,
+            .no_buffers => error.SystemResources,
+            else => error.Unexpected,
+        };
+    }
     const start = std.Io.Timestamp.now(std.Options.debug_io, .awake);
 
     while (true) {
@@ -352,6 +368,11 @@ pub fn setStreamReadTimeout(stream: Stream, timeout_ms: u64) !void {
 
 pub fn setStreamTimeouts(stream: Stream, timeout_ms: u64) !void {
     try setStreamReadTimeout(stream, timeout_ms);
+    try setStreamWriteTimeout(stream, timeout_ms);
+}
+
+/// Change only the socket send deadline.
+pub fn setStreamWriteTimeout(stream: Stream, timeout_ms: u64) !void {
     try setStreamTimeout(stream, timeout_ms, SocketOptions.SNDTIMEO);
 }
 
@@ -435,4 +456,18 @@ pub fn socketLinux(domain: u32, socket_type: u32, protocol: u32) !std.posix.fd_t
         .NOBUFS, .NOMEM => error.SystemResources,
         else => |err| std.posix.unexpectedErrno(err),
     };
+}
+
+/// A marker queued after dispatch must be first if the client made no extra dials.
+pub fn hasPendingConnectionForTest(server: *net.Server) !bool {
+    const io = std.testing.io;
+    const marker = try server.socket.address.connect(io, .{ .mode = .stream });
+    defer marker.close(io);
+    var out = marker.writer(io, &.{});
+    try out.interface.writeAll(&.{0});
+    const next = try server.accept(io);
+    defer next.close(io);
+    var buf: [1]u8 = undefined;
+    var input = next.reader(io, &buf);
+    return (input.interface.takeByte() catch return true) != 0;
 }
