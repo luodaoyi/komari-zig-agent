@@ -9,27 +9,18 @@ pub const cgroup_cpu = @import("linux_cgroup_cpu.zig");
 /// Snapshot options type re-exported for isolated sampler tests.
 pub const SnapshotOptions = common.SnapshotOptions;
 
+/// Linux disk discovery and aggregation shared with fixture tests.
+pub const linux_disk = @import("linux_disk.zig");
+/// Read-only Btrfs quota discovery and mountinfo parsing.
+pub const btrfs_quota = @import("linux_btrfs_quota.zig");
+pub const diskList = linux_disk.diskList;
+pub const monitoringDiskList = linux_disk.monitoringDiskList;
+pub const monitoringDiskListFromMountsForTest = linux_disk.monitoringDiskListFromMountsForTest;
+pub const diskDeviceKey = linux_disk.diskDeviceKey;
+pub const isPhysicalMount = linux_disk.isPhysicalMount;
+pub const parseDfOutput = linux_disk.parseDfOutput;
+
 const safe_command_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/rocm/bin";
-
-const LinuxFsId = extern struct {
-    val: [2]i32 = .{ 0, 0 },
-};
-
-const LinuxStatfs = extern struct {
-    f_type: c_ulong = 0,
-    f_bsize: c_ulong = 0,
-    // ARM statfs64 excludes the trailing padding of the natural EABI layout.
-    f_blocks: u64 align(@alignOf(c_ulong)) = 0,
-    f_bfree: u64 align(@alignOf(c_ulong)) = 0,
-    f_bavail: u64 align(@alignOf(c_ulong)) = 0,
-    f_files: u64 align(@alignOf(c_ulong)) = 0,
-    f_ffree: u64 align(@alignOf(c_ulong)) = 0,
-    f_fsid: LinuxFsId = .{},
-    f_namelen: c_ulong = 0,
-    f_frsize: c_ulong = 0,
-    f_flags: c_ulong = 0,
-    f_spare: [4]c_ulong = .{0} ** 4,
-};
 
 var sample_mutex: compat.Mutex = .{};
 var cache_mutex: compat.Mutex = .{};
@@ -44,7 +35,6 @@ pub const NetworkParsersForTest = if (@import("builtin").is_test) struct {
 } else struct {};
 var previous_cpu: ?CpuSample = null;
 var cgroup_cpu_tracker: cgroup_cpu.Tracker = .{};
-var cached_disk: ?CachedDiskSample = null;
 var cached_connections: ?CachedConnectionsSample = null;
 var cached_process: ?CachedProcessSample = null;
 var cached_gpu: ?CachedGpuReport = null;
@@ -53,7 +43,6 @@ var cached_cpu_cores = std.atomic.Value(u32).init(0);
 const unknown_cpu_physical_cores = std.math.maxInt(u32);
 var cached_cpu_physical_cores = std.atomic.Value(u32).init(unknown_cpu_physical_cores);
 
-const disk_cache_ttl_ms: u64 = 30 * 1000;
 const connections_cache_ttl_ms: u64 = 5 * 1000;
 const process_cache_ttl_ms: u64 = 5 * 1000;
 const executable_cache_ttl_ms: u64 = 5_000;
@@ -106,12 +95,6 @@ const CpuSample = struct {
     host_proc_key: CacheKey,
 };
 
-const CachedDiskSample = struct {
-    key: CacheKey,
-    value: common.DiskInfo,
-    timestamp_ms: i64,
-};
-
 const CachedConnectionsSample = struct {
     key: CacheKey,
     value: common.ConnectionInfo,
@@ -125,7 +108,12 @@ const CachedProcessSample = struct {
 };
 
 pub fn basicInfo(allocator: std.mem.Allocator) !common.BasicInfo {
-    var info = common.BasicInfo{
+    return basicInfoWithOptions(allocator, .{});
+}
+
+/// Collects basic information with the same disk selection as snapshots.
+pub fn basicInfoWithOptions(allocator: std.mem.Allocator, options: common.SnapshotOptions) !common.BasicInfo {
+    var info: common.BasicInfo = .{
         .cpu = .{
             .name = try cpuName(allocator),
             .architecture = normalizeArch(@tagName(@import("builtin").cpu.arch)),
@@ -137,7 +125,7 @@ pub fn basicInfo(allocator: std.mem.Allocator) !common.BasicInfo {
         .kernel_version = try readFirstLine(allocator, "/proc/sys/kernel/osrelease"),
         .mem_total = (try memInfo()).total,
         .swap_total = (try swapInfo()).total,
-        .disk_total = (try diskInfo()).total,
+        .disk_total = (try linux_disk.cachedDiskInfo(options.include_mountpoints)).total,
         .gpu_name = try gpuName(allocator),
         .virtualization = try virtualization(allocator),
     };
@@ -155,7 +143,7 @@ pub fn snapshot(options: common.SnapshotOptions) !common.Snapshot {
         .ram = mem_swap.ram,
         .swap = mem_swap.swap,
         .load = try loadInfo(options.host_proc),
-        .disk = try cachedDiskInfoWithMountpoints(options.include_mountpoints),
+        .disk = try linux_disk.cachedDiskInfo(options.include_mountpoints),
         .network = networkInfo(options) catch .{},
         .connections = try cachedConnectionsInfo(options.host_proc),
         .uptime = try uptime(options.host_proc),
@@ -1150,7 +1138,8 @@ pub fn canProbeIpv6(allocator: std.mem.Allocator, include_nics: []const u8, excl
     return probeable;
 }
 
-fn commandOutput(allocator: std.mem.Allocator, argv: []const []const u8) ![]const u8 {
+/// Runs collector commands using the cached safe-path executable resolver.
+pub fn commandOutput(allocator: std.mem.Allocator, argv: []const []const u8) ![]const u8 {
     const resolved_argv = try resolveExecutableArgv(allocator, argv);
     defer freeResolvedArgv(allocator, resolved_argv, argv);
     var env = compat.emptyEnvMap(allocator);
@@ -1225,82 +1214,6 @@ pub fn resolveExecutable(allocator: std.mem.Allocator, exe: []const u8) ![]const
     return resolved orelse error.FileNotFound;
 }
 
-pub fn diskList(allocator: std.mem.Allocator) ![]common.DiskMount {
-    const bytes = compat.readFileAlloc(allocator, "/proc/mounts", 1024 * 1024) catch return &.{};
-    defer allocator.free(bytes);
-
-    var mounts: std.ArrayList(common.DiskMount) = .empty;
-    var it = std.mem.splitScalar(u8, bytes, '\n');
-    while (it.next()) |line| {
-        if (line.len == 0) continue;
-        var fields = std.mem.tokenizeAny(u8, line, " \t");
-        _ = fields.next() orelse continue;
-        const mountpoint = fields.next() orelse continue;
-        const fstype = fields.next() orelse continue;
-        try mounts.append(allocator, .{
-            .mountpoint = try allocator.dupe(u8, mountpoint),
-            .fstype = try allocator.dupe(u8, fstype),
-        });
-    }
-    return mounts.toOwnedSlice(allocator);
-}
-
-pub fn monitoringDiskList(allocator: std.mem.Allocator, include_mountpoints: []const u8) ![]const []const u8 {
-    if (include_mountpoints.len != 0) {
-        var out: std.ArrayList([]const u8) = .empty;
-        errdefer {
-            for (out.items) |item| allocator.free(item);
-            out.deinit(allocator);
-        }
-        var mounts = std.mem.splitScalar(u8, include_mountpoints, ';');
-        while (mounts.next()) |raw| {
-            const mountpoint = std.mem.trim(u8, raw, " \t\r\n");
-            if (mountpoint.len == 0) continue;
-            try out.ensureUnusedCapacity(allocator, 1);
-            out.appendAssumeCapacity(try allocator.dupe(u8, mountpoint));
-        }
-        return out.toOwnedSlice(allocator);
-    }
-
-    const bytes = compat.readFileAlloc(allocator, "/proc/mounts", 1024 * 1024) catch |err| {
-        if (err == error.OutOfMemory) return err;
-        return &.{};
-    };
-    defer allocator.free(bytes);
-    return monitoringDiskListFromMounts(allocator, bytes);
-}
-
-pub const monitoringDiskListFromMountsForTest = monitoringDiskListFromMounts;
-
-fn monitoringDiskListFromMounts(allocator: std.mem.Allocator, bytes: []const u8) ![]const []const u8 {
-    var by_device = std.StringHashMap(common.DiskMount).init(allocator);
-    defer by_device.deinit();
-    var it = std.mem.splitScalar(u8, bytes, '\n');
-    while (it.next()) |line| {
-        var fields = std.mem.tokenizeAny(u8, line, " \t");
-        const device = fields.next() orelse continue;
-        const mountpoint = fields.next() orelse continue;
-        const fstype = fields.next() orelse continue;
-        if (!isPhysicalMount(mountpoint, fstype, device)) continue;
-        const key = diskDeviceKey(device, fstype);
-        const entry = try by_device.getOrPut(key);
-        if (!entry.found_existing or mountpoint.len < entry.value_ptr.mountpoint.len) {
-            entry.value_ptr.* = .{ .mountpoint = mountpoint, .fstype = fstype };
-        }
-    }
-    var out: std.ArrayList([]const u8) = .empty;
-    errdefer {
-        for (out.items) |item| allocator.free(item);
-        out.deinit(allocator);
-    }
-    var values = by_device.valueIterator();
-    while (values.next()) |mount| {
-        try out.ensureUnusedCapacity(allocator, 1);
-        out.appendAssumeCapacity(try std.fmt.allocPrint(allocator, "{s} ({s})", .{ mount.mountpoint, mount.fstype }));
-    }
-    return out.toOwnedSlice(allocator);
-}
-
 pub fn interfaceList(allocator: std.mem.Allocator, include_nics: []const u8, exclude_nics: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     const bytes = compat.readFileAlloc(allocator, "/proc/net/dev", 1024 * 1024) catch return out.toOwnedSlice(allocator);
@@ -1324,239 +1237,6 @@ fn readFirstLine(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
     defer allocator.free(bytes);
     const end = std.mem.indexOfScalar(u8, bytes, '\n') orelse bytes.len;
     return allocator.dupe(u8, bytes[0..end]);
-}
-
-fn diskInfo() !common.DiskInfo {
-    return diskInfoWithMountpoints("");
-}
-
-fn cachedDiskInfoWithMountpoints(include_mountpoints: []const u8) !common.DiskInfo {
-    const now_ms = compat.monotonicMilliTimestamp();
-    const key = cacheKey(include_mountpoints);
-    cache_mutex.lock();
-    if (cached_disk) |sample| {
-        if (cacheKeyMatches(sample.key, key) and cacheFresh(now_ms, sample.timestamp_ms, disk_cache_ttl_ms)) {
-            const value = sample.value;
-            cache_mutex.unlock();
-            return value;
-        }
-    }
-    cache_mutex.unlock();
-
-    const value = try diskInfoWithMountpoints(include_mountpoints);
-    cache_mutex.lock();
-    cached_disk = .{ .key = key, .value = value, .timestamp_ms = now_ms };
-    cache_mutex.unlock();
-    return value;
-}
-
-fn diskInfoWithMountpoints(include_mountpoints: []const u8) !common.DiskInfo {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    var df_map: ?std.StringHashMap(common.DiskInfo) = null;
-    defer if (df_map) |*map| map.deinit();
-
-    if (include_mountpoints.len != 0) {
-        var total = common.DiskInfo{};
-        var mounts = std.mem.splitScalar(u8, include_mountpoints, ';');
-        while (mounts.next()) |raw_mount| {
-            const mountpoint = std.mem.trim(u8, raw_mount, " \t\r\n");
-            if (mountpoint.len == 0) continue;
-            const usage = diskUsageForMount(allocator, mountpoint, &df_map) catch continue;
-            total.total += usage.total;
-            total.used += usage.used;
-        }
-        return total;
-    }
-
-    var mounts_buf: [64 * 1024]u8 = undefined;
-    const stack_mounts = compat.readSmallFile("/proc/mounts", &mounts_buf) orelse return .{};
-    const heap_mounts = if (stack_mounts.len == mounts_buf.len)
-        compat.readFileAlloc(allocator, "/proc/mounts", 1024 * 1024) catch return .{}
-    else
-        "";
-    const bytes = if (heap_mounts.len != 0) heap_mounts else stack_mounts;
-    var by_device = std.StringHashMap(common.DiskInfo).init(allocator);
-
-    var it = std.mem.splitScalar(u8, bytes, '\n');
-    while (it.next()) |line| {
-        if (line.len == 0) continue;
-        var fields = std.mem.tokenizeAny(u8, line, " \t");
-        const device = fields.next() orelse continue;
-        const mountpoint = fields.next() orelse continue;
-        const fstype = fields.next() orelse continue;
-        if (!isPhysicalMount(mountpoint, fstype, device)) continue;
-
-        const usage = diskUsageForMount(allocator, mountpoint, &df_map) catch continue;
-        const key = diskDeviceKey(device, fstype);
-        const existing = by_device.get(key);
-        if (existing == null or usage.total > existing.?.total) {
-            try by_device.put(key, usage);
-        }
-    }
-
-    var total = common.DiskInfo{};
-    var values = by_device.valueIterator();
-    while (values.next()) |value| {
-        total.total += value.total;
-        total.used += value.used;
-    }
-    return total;
-}
-
-pub fn diskDeviceKey(device: []const u8, fstype: []const u8) []const u8 {
-    if (std.ascii.eqlIgnoreCase(fstype, "zfs")) {
-        return device[0 .. std.mem.indexOfScalar(u8, device, '/') orelse device.len];
-    }
-    return device;
-}
-
-pub fn isPhysicalMount(mountpoint_raw: []const u8, fstype_raw: []const u8, device: []const u8) bool {
-    if (std.mem.eql(u8, mountpoint_raw, "/")) return true;
-    const mountpoint = mountpoint_raw;
-    if (std.mem.eql(u8, mountpoint, "/usr/lib/os-release")) return false;
-    if (std.mem.eql(u8, mountpoint, "/app/auto-discovery.json")) return false;
-    const excluded_mounts = [_][]const u8{
-        "/tmp",
-        "/var/tmp",
-        "/dev",
-        "/run",
-        "/var/lib/containers",
-        "/var/lib/docker",
-        "/proc",
-        "/sys",
-        "/sys/fs/cgroup",
-        "/etc/resolv.conf",
-        "/etc/host",
-        "/nix/store",
-    };
-    for (&excluded_mounts) |prefix| {
-        if (std.mem.eql(u8, mountpoint, prefix) or std.mem.startsWith(u8, mountpoint, prefix)) return false;
-    }
-
-    const fstype = fstype_raw;
-    if (std.ascii.eqlIgnoreCase(fstype, "fuseblk")) return true;
-    if (std.ascii.eqlIgnoreCase(fstype, "autofs") and !std.mem.startsWith(u8, device, "/dev/")) return false;
-    const excluded_fs = [_][]const u8{
-        "tmpfs",
-        "devtmpfs",
-        "udev",
-        "nfs",
-        "cifs",
-        "smb",
-        "vboxsf",
-        "9p",
-        "fuse",
-        "overlay",
-        "proc",
-        "devpts",
-        "sysfs",
-        "cgroup",
-        "mqueue",
-        "hugetlbfs",
-        "debugfs",
-        "binfmt_misc",
-        "securityfs",
-    };
-    for (&excluded_fs) |excluded| {
-        if (std.ascii.eqlIgnoreCase(fstype, excluded) or startsWithIgnoreCase(fstype, excluded)) return false;
-    }
-    if (std.mem.startsWith(u8, device, "/dev/loop")) return false;
-    return true;
-}
-
-fn startsWithIgnoreCase(value: []const u8, prefix: []const u8) bool {
-    return value.len >= prefix.len and std.ascii.eqlIgnoreCase(value[0..prefix.len], prefix);
-}
-
-fn diskUsageMapFromDf(allocator: std.mem.Allocator) !std.StringHashMap(common.DiskInfo) {
-    const output = try commandOutput(allocator, &.{ "df", "-P", "-B1" });
-    defer allocator.free(output);
-    return parseDfOutput(allocator, output);
-}
-
-fn diskUsageForMount(allocator: std.mem.Allocator, mountpoint: []const u8, df_map: *?std.StringHashMap(common.DiskInfo)) !common.DiskInfo {
-    if (diskUsageNative(mountpoint)) |usage| return usage else |_| {}
-
-    if (df_map.* == null) {
-        df_map.* = diskUsageMapFromDf(allocator) catch std.StringHashMap(common.DiskInfo).init(allocator);
-    }
-    if (df_map.*) |*map| {
-        if (map.get(mountpoint)) |usage| return usage;
-    }
-    return mountedDiskUsage(allocator, mountpoint);
-}
-
-fn diskUsageNative(mountpoint: []const u8) !common.DiskInfo {
-    const arch = @import("builtin").cpu.arch;
-    const use_statfs64 = switch (arch) {
-        .x86, .arm, .armeb, .thumb, .thumbeb => true,
-        else => false,
-    };
-    if (!use_statfs64 and @sizeOf(usize) != 8) return error.NativeDiskUnsupported;
-
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path_z = try std.fmt.bufPrintZ(&path_buf, "{s}", .{mountpoint});
-
-    var stat = LinuxStatfs{};
-    const rc = if (use_statfs64) rc: {
-        comptime {
-            std.debug.assert(@sizeOf(LinuxStatfs) == 84);
-            std.debug.assert(@offsetOf(LinuxStatfs, "f_frsize") == 60);
-        }
-        break :rc std.os.linux.syscall3(
-            .statfs64,
-            @intFromPtr(path_z.ptr),
-            @sizeOf(LinuxStatfs),
-            @intFromPtr(&stat),
-        );
-    } else std.os.linux.syscall2(.statfs, @intFromPtr(path_z.ptr), @intFromPtr(&stat));
-    // 必须用 compat.rawErrno：statfs 是裸系统调用（返回 usize），而 std.posix.errno
-    // 的 `rc == -1` 判断对 usize 恒为 false，失败会被误判为 SUCCESS，进而把未初始化
-    // 的 stat 当成真实磁盘数据上报。详见 compat/posix.zig 的 rawErrno 注释。
-    if (compat.rawErrno(rc) != .SUCCESS) return error.StatfsFailed;
-
-    const block_size: u64 = if (stat.f_frsize != 0) @intCast(stat.f_frsize) else @intCast(stat.f_bsize);
-    if (block_size == 0) return error.BadStatfsOutput;
-    const total = diskBytes(stat.f_blocks, block_size);
-    const free = diskBytes(stat.f_bfree, block_size);
-    return .{
-        .total = total,
-        .used = if (total >= free) total - free else 0,
-    };
-}
-
-fn diskBytes(blocks: u64, block_size: u64) u64 {
-    return std.math.mul(u64, blocks, block_size) catch std.math.maxInt(u64);
-}
-
-pub fn parseDfOutput(allocator: std.mem.Allocator, output: []const u8) !std.StringHashMap(common.DiskInfo) {
-    var map = std.StringHashMap(common.DiskInfo).init(allocator);
-    var lines = std.mem.splitScalar(u8, output, '\n');
-    _ = lines.next();
-    while (lines.next()) |line_raw| {
-        const line = std.mem.trim(u8, line_raw, " \t\r");
-        if (line.len == 0) continue;
-        var fields = std.mem.tokenizeAny(u8, line, " \t");
-        _ = fields.next() orelse continue;
-        const total_text = fields.next() orelse continue;
-        const used_text = fields.next() orelse continue;
-        _ = fields.next() orelse continue;
-        _ = fields.next() orelse continue;
-        const mountpoint = std.mem.trim(u8, fields.rest(), " \t");
-        if (mountpoint.len == 0) continue;
-        const total = std.fmt.parseInt(u64, total_text, 10) catch continue;
-        const used = std.fmt.parseInt(u64, used_text, 10) catch continue;
-        try map.put(try allocator.dupe(u8, mountpoint), .{ .total = total, .used = used });
-    }
-    return map;
-}
-
-fn mountedDiskUsage(allocator: std.mem.Allocator, mountpoint: []const u8) !common.DiskInfo {
-    const output = try commandOutput(allocator, &.{ "df", "-P", "-B1", mountpoint });
-    defer allocator.free(output);
-    return common.diskUsageFromDf(output, 1);
 }
 
 /// Failed reads never enter the tracker or replace its previous baseline.

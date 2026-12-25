@@ -1,5 +1,8 @@
 const std = @import("std");
 const linux = @import("platform_linux");
+const disk_fixtures = @import("disk_filter_test.zig");
+const disk = linux.linux_disk;
+const GiB = disk_fixtures.GiB;
 
 test "os release parser prefers PRETTY_NAME" {
     const text =
@@ -324,4 +327,76 @@ fn noGpuCommand(allocator: std.mem.Allocator, argv: []const []const u8) anyerror
 
 fn noGpuInSysfs(_: std.mem.Allocator) anyerror![]const u8 {
     return error.FileNotFound;
+}
+
+test "basic-info disk aggregation and monitoring agree on subvolumes and bind mounts" {
+    var fixture: disk_fixtures.DiskFixture = try .init();
+    defer fixture.deinit();
+    try fixture.multiSubvol();
+    const env: disk.DiskEnv = fixture.env();
+    try disk_fixtures.expectUsage(env, "", 80 * GiB, 20 * GiB);
+    const names = try disk.monitoringDiskListWithEnv(std.testing.allocator, "", env);
+    defer disk_fixtures.freeNames(std.testing.allocator, names);
+    const expected = [_][]const u8{ "/ (btrfs)", "/data (btrfs)", "/backup (ext4)" };
+    try std.testing.expectEqual(expected.len, names.len);
+    for (names, expected) |actual, wanted| try std.testing.expectEqualStrings(wanted, actual);
+
+    const explicit = "/;/srv/sub1-bind;/data;/backup";
+    try disk_fixtures.expectUsage(env, explicit, 80 * GiB, 20 * GiB);
+    // A repeated normalized path must not reappear even when the same qgroup is bound elsewhere.
+    const explicit_names = try disk.monitoringDiskListWithEnv(std.testing.allocator, explicit ++ ";/data/;/backup///;/", env);
+    defer disk_fixtures.freeNames(std.testing.allocator, explicit_names);
+    const expected_explicit = [_][]const u8{ "/", "/data", "/backup" };
+    try std.testing.expectEqual(expected_explicit.len, explicit_names.len);
+    for (explicit_names, expected_explicit) |actual, wanted| try std.testing.expectEqualStrings(wanted, actual);
+    try disk_fixtures.expectUsage(env, explicit ++ ";/data/;/backup///;/", 80 * GiB, 20 * GiB);
+}
+
+test "production disk cache retains quota until TTL and refreshes both total and used" {
+    var fixture: disk_fixtures.DiskFixture = try .init();
+    defer fixture.deinit();
+    try fixture.multiSubvol();
+    const env: disk.DiskEnv = fixture.env();
+    var cache: disk.DiskCache = .{};
+    const before = try disk.cachedDiskInfoWithEnv(&cache, "", 0, env);
+    try std.testing.expectEqual(80 * GiB, before.total);
+    try std.testing.expectEqual(20 * GiB, before.used);
+    try fixture.qgroup("fs-a", 256, "1", 30 * GiB, 9 * GiB, 10 * GiB, 3 * GiB);
+    try std.testing.expectEqual(before, try disk.cachedDiskInfoWithEnv(&cache, "", 15_000, env));
+    const after = try disk.cachedDiskInfoWithEnv(&cache, "", 31_000, env);
+    try std.testing.expectEqual(90 * GiB, after.total);
+    try std.testing.expectEqual(24 * GiB, after.used);
+    try std.testing.expectEqual(null, cache.get("/data", 31_001));
+    try std.testing.expectEqual(null, cache.get("", 30_999));
+    try std.testing.expectEqual(null, cache.get("", 61_000));
+}
+
+test "multi-subvolume disk aggregation and monitoring release every failed allocation" {
+    var fixture: disk_fixtures.DiskFixture = try .init();
+    defer fixture.deinit();
+    try fixture.multiSubvol();
+    const env: disk.DiskEnv = fixture.env();
+    for ([_][]const u8{ "", "/;/srv/sub1-bind;/data;/backup;/data/" }) |include| {
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, checkDiskAggregation, .{ include, env });
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, checkDiskMonitoring, .{ include, env });
+    }
+}
+
+fn checkDiskAggregation(allocator: std.mem.Allocator, include: []const u8, env: disk.DiskEnv) !void {
+    const value = try disk.diskInfoWithEnv(allocator, include, env);
+    try std.testing.expectEqual(80 * GiB, value.total);
+    try std.testing.expectEqual(20 * GiB, value.used);
+}
+
+fn checkDiskMonitoring(allocator: std.mem.Allocator, include: []const u8, env: disk.DiskEnv) !void {
+    const names = try disk.monitoringDiskListWithEnv(allocator, include, env);
+    defer disk_fixtures.freeNames(allocator, names);
+    try std.testing.expectEqual(@as(usize, 3), names.len);
+    if (include.len == 0) {
+        const expected = [_][]const u8{ "/ (btrfs)", "/data (btrfs)", "/backup (ext4)" };
+        for (names, expected) |actual, wanted| try std.testing.expectEqualStrings(wanted, actual);
+    } else {
+        const expected = [_][]const u8{ "/", "/data", "/backup" };
+        for (names, expected) |actual, wanted| try std.testing.expectEqualStrings(wanted, actual);
+    }
 }
