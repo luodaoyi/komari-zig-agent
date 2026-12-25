@@ -106,6 +106,7 @@ pub fn build(b: *std.Build) void {
         "src/platform/gpu.zig",
         "test/windows_provider_test.zig",
         "test/disk_filter_test.zig",
+        "test/disk_total_eval_test.zig",
         "test/network_filter_test.zig",
         "test/cpu_proc_test.zig",
         "test/task_test.zig",
