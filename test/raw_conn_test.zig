@@ -411,3 +411,249 @@ test "IP constructors and socket addresses round trip" {
         }
     }
 }
+
+const FakeHooks = struct {
+    const Script = struct {
+        addr: net.Address,
+        fail_sync: ?anyerror = null,
+        ready_after_ms: ?i64 = null,
+        fail_after_ms: ?struct { delay: i64, err: anyerror } = null,
+    };
+
+    const Slot = struct {
+        handle: usize,
+        started_at: i64,
+        script: Script,
+    };
+
+    scripts: []const Script,
+    now_ms: i64 = 0,
+    next_handle: usize = 1,
+    open_count: usize = 0,
+    cancel_at_ms: ?i64 = null,
+    starts: [16]struct { addr: net.Address, at_ms: i64 } = undefined,
+    start_count: usize = 0,
+    slots: [2]?Slot = .{ null, null },
+
+    pub fn now(self: *FakeHooks) i64 {
+        return self.now_ms;
+    }
+
+    pub fn check(self: *FakeHooks) !void {
+        if (self.cancel_at_ms) |at| if (self.now_ms >= at) return error.ShutdownRequested;
+    }
+
+    fn scriptFor(self: *FakeHooks, addr: net.Address) Script {
+        for (self.scripts) |s| {
+            if (net.addressEql(s.addr, addr)) return s;
+        }
+        return .{ .addr = addr, .ready_after_ms = 0 };
+    }
+
+    pub fn start(self: *FakeHooks, addr: net.Address) anyerror!union(enum) { connected: usize, pending: usize } {
+        self.starts[self.start_count] = .{ .addr = addr, .at_ms = self.now_ms };
+        self.start_count += 1;
+        const script = self.scriptFor(addr);
+        if (script.fail_sync) |err| return err;
+        const handle = self.next_handle;
+        self.next_handle += 1;
+        self.open_count += 1;
+        if (script.ready_after_ms) |d| if (d == 0) return .{ .connected = handle };
+        const lane: usize = if (self.slots[0] == null) 0 else 1;
+        self.slots[lane] = .{ .handle = handle, .started_at = self.now_ms, .script = script };
+        return .{ .pending = handle };
+    }
+
+    pub fn close(self: *FakeHooks, handle: usize) void {
+        self.open_count -= 1;
+        for (&self.slots) |*slot| {
+            if (slot.*) |s| if (s.handle == handle) {
+                slot.* = null;
+            };
+        }
+    }
+
+    fn eventTime(slot: Slot) ?i64 {
+        if (slot.script.ready_after_ms) |d| return slot.started_at + d;
+        if (slot.script.fail_after_ms) |f| return slot.started_at + f.delay;
+        return null;
+    }
+
+    fn slotForHandle(self: *FakeHooks, handle: ?usize) ?Slot {
+        const h = handle orelse return null;
+        for (self.slots) |maybe| {
+            if (maybe) |s| if (s.handle == h) return s;
+        }
+        return null;
+    }
+
+    pub fn poll(self: *FakeHooks, a: ?usize, b: ?usize, wait_ms: u64) ![2]net.PollConnectSlot {
+        const limit = self.now_ms + @as(i64, @intCast(wait_ms));
+        var next_t = limit;
+        if (self.cancel_at_ms) |c| if (c < next_t) {
+            next_t = c;
+        };
+        const active = [2]?Slot{ self.slotForHandle(a), self.slotForHandle(b) };
+        for (active) |maybe| {
+            const s = maybe orelse continue;
+            if (eventTime(s)) |t| if (t <= next_t) {
+                next_t = t;
+            };
+        }
+        self.now_ms = next_t;
+        if (self.cancel_at_ms) |c| if (self.now_ms >= c) return error.ShutdownRequested;
+        var out = [2]net.PollConnectSlot{ .idle, .idle };
+        for (active, &out) |maybe, *res| {
+            const s = maybe orelse continue;
+            if (s.script.ready_after_ms) |d| if (self.now_ms >= s.started_at + d) {
+                res.* = .ready;
+                continue;
+            };
+            if (s.script.fail_after_ms) |f| if (self.now_ms >= s.started_at + f.delay) {
+                res.* = .{ .failed = f.err };
+            };
+        }
+        return out;
+    }
+};
+
+test "happy eyeballs races dual-stack families with 300ms delay and closes loser" {
+    const he = raw_conn.happy_eyeballs;
+    he.resetFamilyCacheForTest();
+    defer he.resetFamilyCacheForTest();
+    const v6 = try net.parseIp("2001:db8::1", 443);
+    const v4 = try net.parseIp("192.0.2.1", 443);
+
+    var hooks = FakeHooks{ .scripts = &.{
+        .{ .addr = v6 },
+        .{ .addr = v4, .ready_after_ms = 20 },
+    } };
+    const won = try he.raceWithHooks(usize, std.testing.allocator, &.{ v6, v4 }, &.{}, .any, "panel-a.example", 443, .{ .deadline_ms = 5_000 }, &hooks);
+    hooks.close(won.handle);
+    try std.testing.expectEqual(@as(usize, 1), won.index);
+    try std.testing.expectEqual(@as(usize, 2), hooks.start_count);
+    try std.testing.expectEqual(@as(i64, 0), hooks.starts[0].at_ms);
+    try std.testing.expectEqual(@as(i64, 300), hooks.starts[1].at_ms);
+    try std.testing.expectEqual(@as(i64, 320), hooks.now_ms);
+    try std.testing.expectEqual(@as(usize, 0), hooks.open_count);
+    try std.testing.expectEqual(raw_conn.AddressFamily.ipv4, he.cachedFamilyForTest("PANEL-A.EXAMPLE", 443).?);
+}
+
+test "happy eyeballs skips fallback when primary wins fast and starts immediately on refusal" {
+    const he = raw_conn.happy_eyeballs;
+    he.resetFamilyCacheForTest();
+    defer he.resetFamilyCacheForTest();
+    const v6 = try net.parseIp("2001:db8::2", 443);
+    const v4 = try net.parseIp("192.0.2.2", 443);
+
+    var fast = FakeHooks{ .scripts = &.{
+        .{ .addr = v6, .ready_after_ms = 100 },
+        .{ .addr = v4, .ready_after_ms = 10 },
+    } };
+    const won_fast = try he.raceWithHooks(usize, std.testing.allocator, &.{ v6, v4 }, &.{}, .any, "fast.example", 443, .{ .deadline_ms = 5_000 }, &fast);
+    fast.close(won_fast.handle);
+    try std.testing.expectEqual(@as(usize, 1), fast.start_count);
+    try std.testing.expectEqual(@as(i64, 100), fast.now_ms);
+    try std.testing.expectEqual(@as(usize, 0), fast.open_count);
+
+    var refused = FakeHooks{ .scripts = &.{
+        .{ .addr = v6, .fail_after_ms = .{ .delay = 40, .err = error.ConnectionRefused } },
+        .{ .addr = v4, .ready_after_ms = 15 },
+    } };
+    const won_refused = try he.raceWithHooks(usize, std.testing.allocator, &.{ v6, v4 }, &.{}, .any, "refused.example", 443, .{ .deadline_ms = 5_000 }, &refused);
+    refused.close(won_refused.handle);
+    try std.testing.expectEqual(@as(usize, 2), refused.start_count);
+    try std.testing.expectEqual(@as(i64, 40), refused.starts[1].at_ms);
+    try std.testing.expectEqual(@as(i64, 55), refused.now_ms);
+    try std.testing.expectEqual(@as(usize, 0), refused.open_count);
+}
+
+test "happy eyeballs enforces short budget, explicit family, dedup, simultaneous win, and cancel" {
+    const he = raw_conn.happy_eyeballs;
+    he.resetFamilyCacheForTest();
+    defer he.resetFamilyCacheForTest();
+    const v6 = try net.parseIp("2001:db8::3", 443);
+    const v6_b = try net.parseIp("2001:db8::4", 443);
+    const v4 = try net.parseIp("192.0.2.3", 443);
+
+    // Empty list -> 0 dials.
+    var empty = FakeHooks{ .scripts = &.{} };
+    try std.testing.expectError(error.ConnectFailed, he.raceWithHooks(usize, std.testing.allocator, &.{}, &.{}, .any, "empty.example", 443, .{ .deadline_ms = 1_000 }, &empty));
+    try std.testing.expectEqual(@as(usize, 0), empty.start_count);
+
+    // Short 200ms budget exits before 300ms fallback delay.
+    var short = FakeHooks{ .scripts = &.{ .{ .addr = v6 }, .{ .addr = v4 } } };
+    try std.testing.expectError(error.Timeout, he.raceWithHooks(usize, std.testing.allocator, &.{ v6, v6, v4 }, &.{}, .any, "short.example", 443, .{ .deadline_ms = 200 }, &short));
+    try std.testing.expectEqual(@as(usize, 1), short.start_count);
+    try std.testing.expectEqual(@as(i64, 200), short.now_ms);
+    try std.testing.expectEqual(@as(usize, 0), short.open_count);
+
+    // Explicit family ignores faster opposite family and does not mutate cache.
+    var only4 = FakeHooks{ .scripts = &.{
+        .{ .addr = v6, .ready_after_ms = 5 },
+        .{ .addr = v4, .ready_after_ms = 30 },
+    } };
+    const won4 = try he.raceWithHooks(usize, std.testing.allocator, &.{ v6, v4 }, &.{}, .ipv4, "explicit.example", 443, .{ .deadline_ms = 1_000 }, &only4);
+    only4.close(won4.handle);
+    try std.testing.expectEqual(@as(usize, 1), only4.start_count);
+    try std.testing.expectEqual(@as(usize, 1), won4.index);
+    try std.testing.expectEqual(@as(?raw_conn.AddressFamily, null), he.cachedFamilyForTest("explicit.example", 443));
+
+    // Simultaneous ready closes losing handle; intra-family order preserved.
+    var both = FakeHooks{ .scripts = &.{
+        .{ .addr = v6, .ready_after_ms = 310 },
+        .{ .addr = v4, .ready_after_ms = 10 },
+    } };
+    const won_both = try he.raceWithHooks(usize, std.testing.allocator, &.{ v6, v6_b, v4 }, &.{}, .any, "both.example", 443, .{ .deadline_ms = 5_000 }, &both);
+    both.close(won_both.handle);
+    try std.testing.expectEqual(@as(usize, 0), won_both.index);
+    try std.testing.expectEqual(@as(usize, 0), both.open_count);
+
+    // Single-stack call does not overwrite dual-stack preference; panels stay isolated.
+    var single = FakeHooks{ .scripts = &.{.{ .addr = v4, .ready_after_ms = 10 }} };
+    const won_single = try he.raceWithHooks(usize, std.testing.allocator, &.{v4}, &.{}, .any, "both.example", 443, .{ .deadline_ms = 1_000 }, &single);
+    single.close(won_single.handle);
+    try std.testing.expectEqual(raw_conn.AddressFamily.ipv6, he.cachedFamilyForTest("both.example", 443).?);
+    var other = FakeHooks{ .scripts = &.{
+        .{ .addr = v6 },
+        .{ .addr = v4, .ready_after_ms = 10 },
+    } };
+    const won_other = try he.raceWithHooks(usize, std.testing.allocator, &.{ v6, v4 }, &.{}, .any, "other.example", 443, .{ .deadline_ms = 5_000 }, &other);
+    other.close(won_other.handle);
+    try std.testing.expectEqual(raw_conn.AddressFamily.ipv6, he.cachedFamilyForTest("both.example", 443).?);
+    try std.testing.expectEqual(raw_conn.AddressFamily.ipv4, he.cachedFamilyForTest("other.example", 443).?);
+
+    // Cancel while both are in-flight closes both handles.
+    var cancelled = FakeHooks{ .scripts = &.{ .{ .addr = v6 }, .{ .addr = v4 } }, .cancel_at_ms = 350 };
+    try std.testing.expectError(error.ShutdownRequested, he.raceWithHooks(usize, std.testing.allocator, &.{ v6, v4 }, &.{}, .any, "cancel.example", 443, .{ .deadline_ms = 5_000 }, &cancelled));
+    try std.testing.expectEqual(@as(usize, 2), cancelled.start_count);
+    try std.testing.expectEqual(@as(usize, 0), cancelled.open_count);
+}
+
+test "connectDashboardTcp reaches live loopback listener past a refused address" {
+    const io = std.testing.io;
+    var listener = try net.initIp4(.{ 127, 0, 0, 1 }, 0).listen(io, .{});
+    defer listener.deinit(io);
+    const live_port = listener.socket.address.getPort();
+    var closed = try net.initIp4(.{ 127, 0, 0, 1 }, 0).listen(io, .{});
+    const closed_port = closed.socket.address.getPort();
+    closed.deinit(io);
+
+    const addrs = [_]net.Address{
+        net.initIp4(.{ 127, 0, 0, 1 }, closed_port),
+        net.initIp4(.{ 127, 0, 0, 1 }, live_port),
+    };
+    const won = try raw_conn.happy_eyeballs.connectDashboardTcp(
+        std.testing.allocator,
+        &addrs,
+        &.{ false, false },
+        .any,
+        "127.0.0.1",
+        live_port,
+        .{ .deadline_ms = raw_conn.happy_eyeballs.deadlineAfter(3_000), .io_timeout_ms = 3_000 },
+    );
+    defer net.close(won.handle);
+    try std.testing.expectEqual(@as(usize, 1), won.index);
+    const accepted = try listener.accept(io);
+    accepted.close(io);
+}

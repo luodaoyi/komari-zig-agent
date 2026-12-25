@@ -817,3 +817,101 @@ test "single-address HTTP test hook releases rejected redirect responses" {
         5_000,
     ));
 }
+
+var tls_fail_once_calls: usize = 0;
+
+fn failFirstRawTls(_: anytype, _: []const u8, _: bool) !void {
+    tls_fail_once_calls += 1;
+    if (tls_fail_once_calls == 1) return error.TlsInitializationFailed;
+}
+
+test "HTTP rotates past TLS handshake failure and sends business request once" {
+    try expectHttpTlsFailover(5_000, failFirstRawTls);
+}
+
+test "HTTP failover refreshes the TCP deadline after a slow TLS failure" {
+    try expectHttpTlsFailover(40, struct {
+        fn handshake(stream: anytype, host: []const u8, insecure: bool) !void {
+            if (tls_fail_once_calls == 0) try std.testing.io.sleep(.fromMilliseconds(60), .awake);
+            try failFirstRawTls(stream, host, insecure);
+        }
+    }.handshake);
+}
+
+fn expectHttpTlsFailover(timeout_ms: u64, comptime handshake: anytype) !void {
+    const allocator = std.testing.allocator;
+    tls_fail_once_calls = 0;
+    const ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    var server = try local_http.Server.start(allocator, &.{ok});
+    defer if (!server.joined) server.join() catch {};
+    const port = server.ctx.listener.socket.address.getPort();
+    const addr = try net.parseIp("127.0.0.1", port);
+    var server_a = try local_http.Server.start(allocator, &.{});
+    defer if (!server_a.joined) server_a.join() catch {};
+    const addrs_two = [_]net.Address{
+        try net.parseIp("127.0.0.1", server_a.ctx.listener.socket.address.getPort()),
+        addr,
+    };
+    const body = try http.requestViaAddressesForTest(allocator, &addrs_two, "/report", "127.0.0.1", timeout_ms, "POST", .{ .prefer_ip_version = "" }, handshake);
+    defer allocator.free(body);
+    try std.testing.expectEqualStrings("ok", body);
+    try std.testing.expectEqual(@as(usize, 2), tls_fail_once_calls);
+    var finished_a = try server_a.finish();
+    defer finished_a.deinit();
+    var finished_b = try server.finish();
+    defer finished_b.deinit();
+    try std.testing.expectEqual(@as(usize, 0), finished_a.requests.len);
+    try std.testing.expectEqual(@as(usize, 1), finished_b.requests.len);
+}
+
+fn dropAfterRead(listener: *std.Io.net.Server) !void {
+    const io = std.testing.io;
+    const stream = try listener.accept(io);
+    defer stream.close(io);
+    var buf: [512]u8 = undefined;
+    var r = stream.reader(io, &buf);
+    _ = r.interface.takeDelimiterInclusive('\n') catch {};
+}
+
+test "HTTP does not replay non-idempotent POST after request bytes are written" {
+    const allocator = std.testing.allocator;
+    var drop_listener = try net.initIp4(.{ 127, 0, 0, 1 }, 0).listen(std.testing.io, .{});
+    defer drop_listener.deinit(std.testing.io);
+    var drop_task = try std.testing.io.concurrent(dropAfterRead, .{&drop_listener});
+    errdefer drop_task.cancel(std.testing.io) catch {};
+
+    const ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    var good = try local_http.Server.start(allocator, &.{ok});
+    defer if (!good.joined) good.join() catch {};
+
+    const addrs = [_]net.Address{
+        try net.parseIp("127.0.0.1", drop_listener.socket.address.getPort()),
+        try net.parseIp("127.0.0.1", good.ctx.listener.socket.address.getPort()),
+    };
+    const res = http.requestViaAddressesForTest(allocator, &addrs, "/submit", "127.0.0.1", 3_000, "POST", .{ .prefer_ip_version = "4" }, null);
+    try std.testing.expectError(error.EndOfStream, res);
+    try drop_task.await(std.testing.io);
+
+    // Connect directly to good server to confirm it never received the replayed POST.
+    const good_addr = addrs[1];
+    const body = try http.requestViaAddressesForTest(allocator, &.{good_addr}, "/check", "127.0.0.1", 3_000, "GET", .{ .prefer_ip_version = "4" }, null);
+    defer allocator.free(body);
+    try std.testing.expectEqualStrings("ok", body);
+    var done = try good.finish();
+    defer done.deinit();
+    try std.testing.expectEqual(@as(usize, 1), done.requests.len);
+    try std.testing.expectEqualStrings("GET /check HTTP/1.1", done.requests[0].requestLine());
+}
+
+test "HTTP explicit prefer_ip_version skips non-matching address family" {
+    const allocator = std.testing.allocator;
+    const ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    var server = try local_http.Server.start(allocator, &.{ok});
+    defer if (!server.joined) server.join() catch {};
+    const v4 = try net.parseIp("127.0.0.1", server.ctx.listener.socket.address.getPort());
+    try std.testing.expectError(error.ConnectFailed, http.requestViaAddressesForTest(allocator, &.{v4}, "/", "127.0.0.1", 2_000, "GET", .{ .prefer_ip_version = "6" }, null));
+    const body = try http.requestViaAddressesForTest(allocator, &.{v4}, "/", "127.0.0.1", 2_000, "GET", .{ .prefer_ip_version = "4" }, null);
+    defer allocator.free(body);
+    try std.testing.expectEqualStrings("ok", body);
+    try server.join();
+}
