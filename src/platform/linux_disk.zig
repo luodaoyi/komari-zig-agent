@@ -97,6 +97,7 @@ const Selection = struct {
     usage: common.DiskInfo,
     btrfs_device: ?[]const u8 = null,
     btrfs_major_minor: ?[]const u8 = null,
+    btrfs_fsid: ?[]const u8 = null,
     is_qgroup: bool = false,
 };
 fn preferred(a: Selection, b: Selection) bool {
@@ -151,8 +152,14 @@ fn selectMounts(allocator: std.mem.Allocator, mounts: []const MountEntry, includ
         if (try btrfs_quota.resolve(std.heap.page_allocator, env.btrfs_sysfs_root, mount, usage)) |quota| {
             defer std.heap.page_allocator.free(quota.fsid);
             item.usage = quota.usage;
+            item.btrfs_fsid = try allocator.dupe(u8, quota.fsid);
             item.key = try std.fmt.allocPrint(allocator, "btrfs-qgroup:{s}:{d}", .{ quota.fsid, quota.subvolid });
             item.is_qgroup = true;
+        } else if (is_btrfs) {
+            if (try btrfs_quota.identifyFsid(allocator, env.btrfs_sysfs_root, mount)) |fsid| {
+                item.btrfs_fsid = fsid;
+                if (include.len == 0) item.key = try std.fmt.allocPrint(allocator, "btrfs-pool:{s}", .{fsid});
+            }
         }
         for (out.items) |*existing| {
             if (!std.mem.eql(u8, item.key, existing.key)) continue;
@@ -168,9 +175,14 @@ fn selectMounts(allocator: std.mem.Allocator, mounts: []const MountEntry, includ
         if (item.is_qgroup) {
             for (out.items) |other| {
                 if (other.is_qgroup or !std.ascii.eqlIgnoreCase(other.mount.fstype, "btrfs")) continue;
-                const same_dev = item.btrfs_device != null and other.btrfs_device != null and std.mem.eql(u8, item.btrfs_device.?, other.btrfs_device.?);
-                const same_mm = item.btrfs_major_minor != null and other.btrfs_major_minor != null and std.mem.eql(u8, item.btrfs_major_minor.?, other.btrfs_major_minor.?);
-                if (same_dev or same_mm) {
+                const same_pool = if (item.btrfs_fsid != null and other.btrfs_fsid != null)
+                    std.mem.eql(u8, item.btrfs_fsid.?, other.btrfs_fsid.?)
+                else blk: {
+                    const same_dev = item.btrfs_device != null and other.btrfs_device != null and std.mem.eql(u8, item.btrfs_device.?, other.btrfs_device.?);
+                    const same_mm = item.btrfs_major_minor != null and other.btrfs_major_minor != null and std.mem.eql(u8, item.btrfs_major_minor.?, other.btrfs_major_minor.?);
+                    break :blk same_dev or same_mm;
+                };
+                if (same_pool) {
                     shadowed = true;
                     break;
                 }

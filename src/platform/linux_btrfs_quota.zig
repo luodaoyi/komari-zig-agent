@@ -176,6 +176,37 @@ fn matchesMountFs(fs_dir: []const u8, device: []const u8, major_minor: []const u
     return exists(nested);
 }
 
+/// Identifies the unique Btrfs fsid for a mount even when no qgroup quota applies.
+pub fn identifyFsid(allocator: std.mem.Allocator, sysfs_root: []const u8, mount: MountEntry) error{OutOfMemory}!?[]const u8 {
+    if (!std.ascii.eqlIgnoreCase(mount.fstype, "btrfs")) return null;
+    var dir = compat.openDir(sysfs_root, .{ .iterate = true }) catch return null;
+    defer dir.close(std.Options.debug_io);
+    var iterator = dir.iterate();
+    var fs_count: usize = 0;
+    var matching_count: usize = 0;
+    var only_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var only_fsid: []const u8 = "";
+    var match_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var matched_fsid: []const u8 = "";
+    while (iterator.next(std.Options.debug_io) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return null;
+    }) |entry| {
+        if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "features")) continue;
+        if (entry.kind != .directory and entry.kind != .sym_link and entry.kind != .unknown) continue;
+        fs_count += 1;
+        if (fs_count == 1) only_fsid = std.fmt.bufPrint(&only_buf, "{s}", .{entry.name}) catch return null;
+        var fs_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const fs_dir = std.fmt.bufPrint(&fs_buf, "{s}/{s}", .{ sysfs_root, entry.name }) catch return null;
+        if (matchesMountFs(fs_dir, mount.device, mount.major_minor)) {
+            matching_count += 1;
+            if (matching_count == 1) matched_fsid = std.fmt.bufPrint(&match_buf, "{s}", .{entry.name}) catch return null;
+        }
+    }
+    const chosen = if (matching_count == 1) matched_fsid else if (matching_count == 0 and fs_count == 1) only_fsid else return null;
+    return try allocator.dupe(u8, chosen);
+}
+
 /// Resolves an unambiguous, complete qgroup pair smaller than the statfs pool.
 /// All discovery is read-only; missing, invalid, inaccessible or ambiguous data falls back.
 pub fn resolve(allocator: std.mem.Allocator, sysfs_root: []const u8, mount: MountEntry, statfs_usage: common.DiskInfo) error{OutOfMemory}!?ResolvedQuota {
@@ -219,8 +250,8 @@ pub fn resolve(allocator: std.mem.Allocator, sysfs_root: []const u8, mount: Moun
             selected = std.fmt.bufPrint(&selected_buf, "{s}", .{entry.name}) catch return null;
         }
     }
-    if (matching_count > 1 or matching_error) return null;
-    if (matching_count == 0 and (had_error_candidate or matched_without_qgroup or fs_count != 1 or all_count != 1)) return null;
+    if (matching_count > 1 or matching_error or matched_without_qgroup) return null;
+    if (matching_count == 0 and (had_error_candidate or fs_count != 1 or all_count != 1)) return null;
     var group_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const group = std.fmt.bufPrint(&group_buf, "{s}/{s}/qgroups/0_{d}", .{ sysfs_root, selected, id }) catch return null;
     const flags = readUint(group, "limit_flags");

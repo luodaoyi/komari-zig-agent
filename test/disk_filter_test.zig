@@ -232,16 +232,29 @@ test "mixed qgroup and statfs subvolumes on the same Btrfs device do not double-
     );
     try expectUsage(f.env(), "", pool.total, pool.used);
     try expectUsage(f.env(), "/;/data", pool.total, pool.used);
-    // In legacy /proc/mounts fallback (no major:minor), distinct Btrfs devices keep both entries.
+    // In legacy /proc/mounts fallback (no major:minor), distinct Btrfs devices with distinct pools keep both entries.
     try f.put("mounts",
         \\/dev/sda1 / btrfs rw,subvolid=257 0 0
         \\/dev/sdb1 /backup btrfs rw 0 0
         \\
     );
+    try f.put("sysfs/fs-a/devices/sda1", "");
+    try f.put("sysfs/fs-b/devices/sdb1", "");
     const mounts_path = try std.fs.path.join(std.testing.allocator, &.{ f.root, "mounts" });
     defer std.testing.allocator.free(mounts_path);
     const legacy_env: disk.DiskEnv = .{ .mountinfo_path = null, .mounts_path = mounts_path, .btrfs_sysfs_root = f.sysfs_root, .statfs_fn = fixtureStatfs };
     try expectUsage(legacy_env, "", 60 * GiB, 15 * GiB);
+    // Multi-device Btrfs pool (different device and major:minor) shares one fsid and shadows qgroup.
+    try f.tmp.dir.deleteFile(std.testing.io, "sysfs/fs-b/devices/sdb1");
+    try f.tmp.dir.deleteTree(std.testing.io, "sysfs/fs-b");
+    try f.put("mountinfo",
+        \\1 0 8:1 / / rw - btrfs /dev/sda1 rw,subvolid=257
+        \\2 1 8:2 /data /data rw - btrfs /dev/sdb1 rw,subvolid=256
+        \\
+    );
+    try f.put("sysfs/fs-a/devices/sdb1", "");
+    try expectUsage(f.env(), "", pool.total, pool.used);
+    try expectUsage(f.env(), "/;/data", pool.total, pool.used);
 }
 
 test "missing preferred fields fall back as a whole pair without splicing exclusive or statfs used" {
@@ -325,6 +338,10 @@ test "error candidates and a matched filesystem without the qgroup block global 
     // Multiple sysfs filesystems require positive device evidence even when only one has 0_256.
     try f.tmp.dir.deleteFile(std.testing.io, "sysfs/fs-b/devices/sda1");
     try f.tmp.dir.createDirPath(std.testing.io, "sysfs/fs-b/qgroups");
+    try expectUsage(f.env(), "", pool.total, pool.used);
+    // Two matching filesystems where one lacks the qgroup block must fail closed.
+    try f.put("sysfs/fs-a/devices/sda1", "");
+    try f.put("sysfs/fs-b/devices/sda1", "");
     try expectUsage(f.env(), "", pool.total, pool.used);
 }
 
