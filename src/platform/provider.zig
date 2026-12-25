@@ -15,6 +15,12 @@ pub fn basicInfo(allocator: std.mem.Allocator) !common.BasicInfo {
     return impl.basicInfo(allocator);
 }
 
+/// Collects basic information with platform-specific snapshot options when supported.
+pub fn basicInfoWithOptions(allocator: std.mem.Allocator, options: common.SnapshotOptions) !common.BasicInfo {
+    if (@hasDecl(impl, "basicInfoWithOptions")) return impl.basicInfoWithOptions(allocator, options);
+    return impl.basicInfo(allocator);
+}
+
 pub fn snapshot() !common.Snapshot {
     return impl.snapshot(.{});
 }
