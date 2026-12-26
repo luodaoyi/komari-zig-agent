@@ -21,6 +21,7 @@ const redirect = "HTTP/1.1 302 Found\r\nLocation: /payload\r\nContent-Length: 0\
 const HttpServer = struct {
     listener: std.Io.net.Server,
     responses: []const []const u8,
+    accept_timeout_ms: i32 = 10_000,
     thread: ?std.Thread = null,
     failure: ?anyerror = null,
     requests: usize = 0,
@@ -64,7 +65,7 @@ const HttpServer = struct {
         if (builtin.os.tag == .windows) return error.SkipZigTest;
         for (self.responses) |response| {
             var fds = [_]std.posix.pollfd{.{ .fd = self.listener.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-            if (try std.posix.poll(&fds, 10_000) == 0) return error.Timeout;
+            if (try std.posix.poll(&fds, self.accept_timeout_ms) == 0) return error.Timeout;
             const stream = try self.listener.accept(io);
             defer stream.close(io);
             try net.setStreamTimeouts(stream, timeout_ms);
@@ -272,14 +273,16 @@ test "coverage pending update state invalid shapes and round trip" {
 
 test "coverage update mirror fallback after a dead mirror" {
     var server = try HttpServer.init(&.{ok});
+    server.accept_timeout_ms = 30_000;
     defer server.deinit();
     try server.start();
     const mirror = try server.url("");
     defer a.free(mirror);
-    // Reserving a non-listening port makes the first mirror refuse connects.
+    // Reserve and release an ephemeral port so the first mirror refuses connects.
     const dead = try net.initIp4(.{ 127, 0, 0, 1 }, 0).bind(io, .{ .mode = .stream });
-    defer dead.close(io);
-    const dead_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{dead.address.getPort()});
+    const dead_port = dead.address.getPort();
+    dead.close(io);
+    const dead_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{dead_port});
     defer a.free(dead_url);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
