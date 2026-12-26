@@ -269,6 +269,12 @@ fn shellPathAlloc(allocator: std.mem.Allocator) ![]const u8 {
 fn passwdShellForHome(allocator: std.mem.Allocator, home: []const u8) ![]const u8 {
     const bytes = try compat.readFileAlloc(allocator, "/etc/passwd", 1024 * 1024);
     defer allocator.free(bytes);
+    return passwdShellFromBytes(allocator, bytes, home);
+}
+
+pub const passwdShellFromBytesForTest = passwdShellFromBytes;
+
+fn passwdShellFromBytes(allocator: std.mem.Allocator, bytes: []const u8, home: []const u8) ![]const u8 {
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     while (lines.next()) |line| {
         if (std.mem.indexOf(u8, line, home) == null) continue;

@@ -12,6 +12,7 @@ pub const SnapshotOptions = common.SnapshotOptions;
 
 /// Linux disk discovery and aggregation shared with fixture tests.
 pub const linux_disk = @import("linux_disk.zig");
+pub const disk_for_test = linux_disk;
 /// Read-only Btrfs quota discovery and mountinfo parsing.
 pub const btrfs_quota = @import("linux_btrfs_quota.zig");
 pub const diskList = linux_disk.diskList;
@@ -554,6 +555,8 @@ fn gpuName(allocator: std.mem.Allocator) ![]const u8 {
     return gpuNameWith(allocator, &discovery);
 }
 
+pub const gpuNameWithForTest = gpuNameWith;
+
 fn gpuNameWith(allocator: std.mem.Allocator, discovery: *GpuDiscovery) ![]const u8 {
     if (gpuNameFromLspci(allocator, discovery.probes)) |line| {
         if (!std.mem.eql(u8, line, "None")) return line;
@@ -643,7 +646,13 @@ fn isVirtualGpuName(name: []const u8) bool {
 }
 
 fn gpuNameFromSysfsDrm(allocator: std.mem.Allocator) ![]const u8 {
-    var dir = try compat.openDir("/sys/class/drm", .{ .iterate = true });
+    return gpuNameFromSysfsDrmAt(allocator, "/sys/class/drm", "/sys/firmware/devicetree/base/model");
+}
+
+pub const gpuNameFromSysfsDrmAtForTest = gpuNameFromSysfsDrmAt;
+
+fn gpuNameFromSysfsDrmAt(allocator: std.mem.Allocator, drm_root: []const u8, devicetree_model_path: []const u8) ![]const u8 {
+    var dir = try compat.openDir(drm_root, .{ .iterate = true });
     defer dir.close(std.Options.debug_io);
     var it = dir.iterate();
     var counts: gpu.NameList = .{};
@@ -651,10 +660,10 @@ fn gpuNameFromSysfsDrm(allocator: std.mem.Allocator) ![]const u8 {
     while (try it.next(std.Options.debug_io)) |entry| {
         if (!std.mem.startsWith(u8, entry.name, "card")) continue;
         if (std.mem.indexOfScalar(u8, entry.name, '-') != null) continue;
-        const driver = driverNameForDrmCard(allocator, entry.name) catch continue;
+        const driver = driverNameForDrmCardAt(allocator, drm_root, entry.name) catch continue;
         defer allocator.free(driver);
         if (isExcludedDrmDriver(driver)) continue;
-        if (socModelFromCompatible(allocator, entry.name, driver)) |model| {
+        if (socModelFromCompatibleAt(allocator, drm_root, entry.name, driver)) |model| {
             defer allocator.free(model);
             try counts.append(allocator, model);
             continue;
@@ -708,14 +717,14 @@ fn gpuNameFromSysfsDrm(allocator: std.mem.Allocator) ![]const u8 {
 
     if (counts.items.items.len != 0) return counts.format(allocator, "None");
 
-    const model = compat.readFileAlloc(allocator, "/sys/firmware/devicetree/base/model", 4096) catch return allocator.dupe(u8, "None");
+    const model = compat.readFileAlloc(allocator, devicetree_model_path, 4096) catch return allocator.dupe(u8, "None");
     defer allocator.free(model);
     if (std.mem.indexOf(u8, model, "Raspberry Pi") != null) return allocator.dupe(u8, "Broadcom VideoCore (Integrated)");
     return allocator.dupe(u8, "None");
 }
 
-fn driverNameForDrmCard(allocator: std.mem.Allocator, card: []const u8) ![]const u8 {
-    const path = try std.fmt.allocPrint(allocator, "/sys/class/drm/{s}/device/driver", .{card});
+fn driverNameForDrmCardAt(allocator: std.mem.Allocator, drm_root: []const u8, card: []const u8) ![]const u8 {
+    const path = try std.fmt.allocPrint(allocator, "{s}/{s}/device/driver", .{ drm_root, card });
     defer allocator.free(path);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const link = try compat.readLinkAbsolute(path, &buf);
@@ -728,8 +737,8 @@ fn isExcludedDrmDriver(driver: []const u8) bool {
     return false;
 }
 
-fn socModelFromCompatible(allocator: std.mem.Allocator, card: []const u8, driver: []const u8) ![]const u8 {
-    const path = try std.fmt.allocPrint(allocator, "/sys/class/drm/{s}/device/of_node/compatible", .{card});
+fn socModelFromCompatibleAt(allocator: std.mem.Allocator, drm_root: []const u8, card: []const u8, driver: []const u8) ![]const u8 {
+    const path = try std.fmt.allocPrint(allocator, "{s}/{s}/device/of_node/compatible", .{ drm_root, card });
     defer allocator.free(path);
     const raw = try compat.readFileAlloc(allocator, path, 64 * 1024);
     defer allocator.free(raw);

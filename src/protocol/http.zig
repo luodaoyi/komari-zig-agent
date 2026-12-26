@@ -4,6 +4,7 @@ const std = @import("std");
 const flate = std.compress.flate;
 const idna = @import("idna");
 const raw_conn = @import("raw_conn.zig");
+pub const raw_conn_for_test = raw_conn;
 const he = raw_conn.happy_eyeballs;
 const net = @import("net");
 const compat = @import("compat");
@@ -31,6 +32,8 @@ pub const RawConnection = proxy.RawConnection;
 pub const processProxyUrl = proxy.processProxyUrl;
 pub const proxyEnvForScheme = proxy.proxyEnvForScheme;
 pub const proxyEnvForRequest = proxy.proxyEnvForRequest;
+pub const parseProxyUrlForTest = proxy.parseProxyUrlForTest;
+pub const prefixMatchesForTest = proxy.prefixMatchesForTest;
 pub const connectRawHttp = proxy.connectRawHttp;
 
 pub const max_response_body_bytes = response_helpers.max_response_body_bytes;

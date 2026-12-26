@@ -98,10 +98,13 @@ pub fn build(b: *std.Build) void {
         "test/protocol_json_test.zig",
         "src/autodiscovery_test.zig",
         "test/http_test.zig",
+        "test/net_http_update_coverage_test.zig",
         "test/dns_idna_test.zig",
         "test/basic_info_flow_test.zig",
         "test/linux_basic_info_test.zig",
+        "test/linux_collector_coverage_test.zig",
         "test/freebsd_basic_info_test.zig",
+        "test/freebsd_collector_coverage_test.zig",
         "test/darwin_basic_info_test.zig",
         "test/darwin_disk_test.zig",
         "src/platform/gpu.zig",
@@ -117,6 +120,7 @@ pub fn build(b: *std.Build) void {
         "test/ip_extract_test.zig",
         "test/coverage_test.zig",
         "src/terminal_test.zig",
+        "src/terminal_session_test.zig",
         "test/ws_message_test.zig",
         "test/v2_state_test.zig",
         "test/ws_client_test.zig",
@@ -131,9 +135,10 @@ pub fn build(b: *std.Build) void {
     for (test_paths) |test_path| {
         addTest(b, test_step, test_path, target, optimize, opts, version_module, compat_module, net_module, debug_module, zigpty_module, coverage, coverage_all, coverage_dir, fake_zpool.getEmittedBin());
     }
-    addStandaloneV2Test(b, test_step, "basic_info_v2_test.zig", target, optimize, opts, compat_module, net_module, debug_module, zigpty_module, coverage, coverage_all, coverage_dir);
-    addStandaloneV2Test(b, test_step, "report_ws_v2_test.zig", target, optimize, opts, compat_module, net_module, debug_module, zigpty_module, coverage, coverage_all, coverage_dir);
-    addStandaloneV2Test(b, test_step, "src/smokeping_test.zig", target, optimize, opts, compat_module, net_module, debug_module, zigpty_module, coverage, coverage_all, coverage_dir);
+    addStandaloneV2Test(b, test_step, "basic_info_v2_test.zig", target, optimize, opts, runtime_module, compat_module, net_module, debug_module, zigpty_module, coverage, coverage_all, coverage_dir);
+    addStandaloneV2Test(b, test_step, "report_ws_v2_test.zig", target, optimize, opts, runtime_module, compat_module, net_module, debug_module, zigpty_module, coverage, coverage_all, coverage_dir);
+    addStandaloneV2Test(b, test_step, "src/report_ws_v2_dispatch_test.zig", target, optimize, opts, runtime_module, compat_module, net_module, debug_module, zigpty_module, coverage, coverage_all, coverage_dir);
+    addStandaloneV2Test(b, test_step, "src/smokeping_test.zig", target, optimize, opts, runtime_module, compat_module, net_module, debug_module, zigpty_module, coverage, coverage_all, coverage_dir);
 }
 
 const CrashTraceOptions = struct {
@@ -427,6 +432,7 @@ fn addStandaloneV2Test(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     opts: *std.Build.Step.Options,
+    runtime_module: *std.Build.Module,
     compat_module: *std.Build.Module,
     net_module: *std.Build.Module,
     debug_module: *std.Build.Module,
@@ -444,6 +450,7 @@ fn addStandaloneV2Test(
     });
     tests.root_module.addOptions("build_options", opts);
     if (zigpty_module) |mod| tests.root_module.addImport("zigpty", mod);
+    tests.root_module.addImport("runtime", runtime_module);
     addCompatImports(tests.root_module, compat_module, net_module);
     tests.root_module.addImport("debug", debug_module);
     const idna_module = b.createModule(.{
@@ -466,6 +473,9 @@ fn addStandaloneV2Test(
     });
     addCompatImports(report_netstatic, compat_module, net_module);
     tests.root_module.addImport("report_netstatic", report_netstatic);
+    if (target.result.os.tag != .windows) {
+        tests.root_module.link_libc = true;
+    }
     linkPtyUtilIfNeeded(tests.root_module, target);
     if (target.result.os.tag == .windows) {
         tests.root_module.linkSystemLibrary("advapi32", .{});
@@ -495,7 +505,7 @@ fn attachCoverageOrRun(
             "kcov",
             "--skip-solibs",
             "--include-path=src",
-            "--exclude-path=src/autodiscovery_test.zig,src/smokeping_test.zig,src/terminal_test.zig",
+            "--exclude-path=src/autodiscovery_test.zig,src/smokeping_test.zig,src/terminal_test.zig,src/terminal_session_test.zig,src/report_ws_v2_dispatch_test.zig",
             coverage_path,
         });
         run_tests.addFileArg(tests.getEmittedBin());
@@ -509,8 +519,7 @@ fn attachCoverageOrRun(
 }
 
 fn isWindowsOnlyTest(test_path: []const u8) bool {
-    return std.mem.eql(u8, test_path, "test/windows_provider_test.zig") or
-        std.mem.eql(u8, test_path, "test/windows_process_test.zig");
+    return std.mem.eql(u8, test_path, "test/windows_process_test.zig");
 }
 
 fn linkPtyUtilIfNeeded(module: *std.Build.Module, target: std.Build.ResolvedTarget) void {

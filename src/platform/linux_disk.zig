@@ -390,6 +390,9 @@ fn diskUsageMapFromDf(allocator: std.mem.Allocator) !std.StringHashMap(common.Di
     defer allocator.free(output);
     return parseDfOutput(allocator, output);
 }
+pub const diskUsageForMountForTest = diskUsageForMount;
+pub const diskBytesForTest = diskBytes;
+
 fn diskUsageForMount(allocator: std.mem.Allocator, mountpoint: []const u8, df_map: *?std.StringHashMap(common.DiskInfo)) !common.DiskInfo {
     if (diskUsageNative(mountpoint)) |usage| return usage else |_| {}
     if (df_map.* == null) {

@@ -12,6 +12,7 @@ const debug = @import("debug");
 pub const normalizeNetstatIfaceName = bsd_common.normalizeNetstatIfaceName;
 pub const parseNetstatFiltered = bsd_common.parseNetstatFiltered;
 pub const parseNetstatInterfaceNames = bsd_common.parseNetstatInterfaceNames;
+pub const parseNetstatInterfaceNamesForTest = bsd_common.parseNetstatInterfaceNames;
 pub const parseIfconfigLocalIp = bsd_common.parseIfconfigLocalIp;
 
 var sample_mutex: compat.Mutex = .{};

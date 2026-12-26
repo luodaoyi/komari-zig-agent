@@ -436,6 +436,8 @@ fn processV2ResponseBodyWith(
     v2_state.resetV2ProtocolFailures(2);
 }
 
+pub const processV2EventForTest = processV2Event;
+
 fn processV2Event(allocator: std.mem.Allocator, conn: ?*ws_client.Client, cfg: config.Config, method: []const u8, params: ?std.json.Value, event_id: []const u8) bool {
     if (method.len == 0) return false;
     if (std.mem.eql(u8, method, v2.MethodAgentExec)) {
