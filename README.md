@@ -7,6 +7,7 @@
 [![Total Downloads](https://img.shields.io/github/downloads/luodaoyi/komari-zig-agent/total?label=downloads)](https://github.com/luodaoyi/komari-zig-agent/releases)
 ![Zig](https://img.shields.io/badge/Zig-0.16.0-f7a41d?logo=zig&logoColor=white)
 ![License](https://img.shields.io/github/license/luodaoyi/komari-zig-agent)
+[![Telegram](https://img.shields.io/badge/Telegram-%E8%AE%A8%E8%AE%BA%E7%BE%A4-26A5E4?logo=telegram&logoColor=white)](https://t.me/+WzFdwPEN-qYwZDNh)
 
 ## 核心特性
 
@@ -120,6 +121,16 @@ zig build test
 ```
 
 > 排查问题需保留崩溃堆栈与调试符号时，可添加 `-Dcrash-trace=true`。
+
+## 交流与反馈
+
+使用中遇到问题、有功能建议或想参与讨论，欢迎点击链接或扫码加入 Telegram 讨论群：
+
+- Telegram 群组：<https://t.me/+WzFdwPEN-qYwZDNh>
+
+<a href="https://t.me/+WzFdwPEN-qYwZDNh">
+  <img src="docs/assets/telegram-group-qr.jpg" alt="Telegram 讨论群二维码" width="240" />
+</a>
 
 ## Star History
 
