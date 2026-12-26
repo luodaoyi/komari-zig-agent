@@ -232,16 +232,16 @@ fn icmpPing(addrs: []const net.Address, icmp_mode: IcmpMode) !i64 {
 }
 
 pub const icmpPingAddressesForTest = icmpPingAddresses;
+pub const icmpPingAddressesWithClockForTest = icmpPingAddressesWithClock;
 
-pub fn icmpPingAddresses(
-    addrs: []const net.Address,
-    deadline_ms: i64,
-    context: anytype,
-    comptime probe: anytype,
-) !i64 {
+pub fn icmpPingAddresses(addrs: []const net.Address, deadline_ms: i64, context: anytype, comptime probe: anytype) !i64 {
+    return icmpPingAddressesWithClock(addrs, deadline_ms, context, probe, compat.monotonicMilliTimestamp);
+}
+
+pub fn icmpPingAddressesWithClock(addrs: []const net.Address, deadline_ms: i64, context: anytype, comptime probe: anytype, comptime nowMs: anytype) !i64 {
     for (addrs) |addr| {
         if (compat.isShutdownRequested()) return error.ShutdownRequested;
-        if (compat.monotonicMilliTimestamp() >= deadline_ms) return error.Timeout;
+        if (nowMs() >= deadline_ms) return error.Timeout;
         const latency: anyerror!i64 = probe(addr, context, deadline_ms);
         return latency catch |err| switch (err) {
             error.ShutdownRequested => return error.ShutdownRequested,
