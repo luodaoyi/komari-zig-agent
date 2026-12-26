@@ -6,6 +6,9 @@ const net = @import("net");
 const raw_conn = @import("../raw_conn.zig");
 const response = @import("response.zig");
 
+pub const parseProxyUrlForTest = parseProxyUrl;
+pub const prefixMatchesForTest = prefixMatches;
+
 pub const ProxyEnv = struct {
     http_proxy: ?[]const u8 = null,
     https_proxy: ?[]const u8 = null,
@@ -82,7 +85,7 @@ const ProxyTarget = struct {
     tls: bool,
     authorization: ?[]const u8 = null,
 
-    fn deinit(self: ProxyTarget, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: ProxyTarget, allocator: std.mem.Allocator) void {
         allocator.free(self.host);
         if (self.authorization) |value| allocator.free(value);
     }
