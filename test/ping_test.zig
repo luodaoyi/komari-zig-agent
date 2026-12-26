@@ -102,6 +102,12 @@ test "icmp echo reply parser rejects mismatched payload even when seq matches" {
 }
 
 test "ICMP address retries share a sample deadline" {
+    const Clock = struct {
+        var now_ms: i64 = 1_000;
+        fn read() i64 {
+            return now_ms;
+        }
+    };
     const Probe = struct {
         attempts: usize = 0,
         deadlines_ms: [3]i64 = .{0} ** 3,
@@ -110,28 +116,29 @@ test "ICMP address retries share a sample deadline" {
             self.deadlines_ms[self.attempts] = deadline_ms;
             self.attempts += 1;
             switch (addr.getPort()) {
-                1 => return error.ProbeFailed,
+                1 => {
+                    Clock.now_ms = 1_100;
+                    return error.ProbeFailed;
+                },
                 2 => {
-                    const remaining_ms = deadline_ms - compat.monotonicMilliTimestamp();
-                    if (remaining_ms > 0) {
-                        try std.testing.io.sleep(.fromMilliseconds(remaining_ms), .awake);
-                    }
+                    Clock.now_ms = deadline_ms;
                     return error.ProbeFailed;
                 },
                 else => return 1,
             }
         }
     };
+    Clock.now_ms = 1_000;
     var probe: Probe = .{};
     const addrs = [_]net.Address{
         net.initIp4(.{ 127, 0, 0, 1 }, 1),
         net.initIp4(.{ 127, 0, 0, 1 }, 2),
         net.initIp4(.{ 127, 0, 0, 1 }, 3),
     };
-    const deadline_ms = compat.monotonicMilliTimestamp() + 250;
+    const deadline_ms: i64 = 1_250;
     try std.testing.expectError(
         error.Timeout,
-        ping.icmpPingAddressesForTest(&addrs, deadline_ms, &probe, Probe.run),
+        ping.icmpPingAddressesWithClockForTest(&addrs, deadline_ms, &probe, Probe.run, Clock.read),
     );
     try std.testing.expectEqual(@as(usize, 2), probe.attempts);
     try std.testing.expectEqualSlices(i64, &.{ deadline_ms, deadline_ms }, probe.deadlines_ms[0..2]);

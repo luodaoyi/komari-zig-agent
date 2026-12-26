@@ -7,6 +7,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const version = b.option([]const u8, "version", "agent version") orelse "0.0.1";
     const coverage = b.option(bool, "coverage", "Run tests through kcov") orelse false;
+    const coverage_all = b.option(bool, "coverage-all", "Run all Linux unit tests through kcov") orelse false;
     const coverage_dir = b.option([]const u8, "coverage-dir", "kcov output directory") orelse "zig-out/coverage";
     const crash_trace = b.option(bool, "crash-trace", "Keep debug symbols, unwind tables, and crash stack traces") orelse (optimize == .Debug);
     const enable_crash_trace = crash_trace and !(target.result.os.tag == .freebsd and target.result.cpu.arch == .x86);
@@ -128,11 +129,11 @@ pub fn build(b: *std.Build) void {
         "test/update_test.zig",
     };
     for (test_paths) |test_path| {
-        addTest(b, test_step, test_path, target, optimize, opts, version_module, compat_module, net_module, debug_module, zigpty_module, coverage, coverage_dir, fake_zpool.getEmittedBin());
+        addTest(b, test_step, test_path, target, optimize, opts, version_module, compat_module, net_module, debug_module, zigpty_module, coverage, coverage_all, coverage_dir, fake_zpool.getEmittedBin());
     }
-    addStandaloneV2Test(b, test_step, "basic_info_v2_test.zig", target, optimize, opts, compat_module, net_module, debug_module, zigpty_module);
-    addStandaloneV2Test(b, test_step, "report_ws_v2_test.zig", target, optimize, opts, compat_module, net_module, debug_module, zigpty_module);
-    addStandaloneV2Test(b, test_step, "src/smokeping_test.zig", target, optimize, opts, compat_module, net_module, debug_module, zigpty_module);
+    addStandaloneV2Test(b, test_step, "basic_info_v2_test.zig", target, optimize, opts, compat_module, net_module, debug_module, zigpty_module, coverage, coverage_all, coverage_dir);
+    addStandaloneV2Test(b, test_step, "report_ws_v2_test.zig", target, optimize, opts, compat_module, net_module, debug_module, zigpty_module, coverage, coverage_all, coverage_dir);
+    addStandaloneV2Test(b, test_step, "src/smokeping_test.zig", target, optimize, opts, compat_module, net_module, debug_module, zigpty_module, coverage, coverage_all, coverage_dir);
 }
 
 const CrashTraceOptions = struct {
@@ -178,6 +179,7 @@ fn addTest(
     debug_module: *std.Build.Module,
     zigpty_module: ?*std.Build.Module,
     coverage: bool,
+    coverage_all: bool,
     coverage_dir: []const u8,
     fake_zpool_bin: std.Build.LazyPath,
 ) void {
@@ -415,29 +417,7 @@ fn addTest(
     }));
     tests.root_module.addImport("report_netstatic", report_netstatic);
 
-    const collect_coverage = coverage and isCoverageTest(path);
-    if (collect_coverage) {
-        tests.use_llvm = true;
-
-        const coverage_path = coverageOutputPath(b, coverage_dir, path);
-        const make_coverage_dir = b.addSystemCommand(&.{ "mkdir", "-p", coverage_path });
-
-        const run_tests = b.addSystemCommand(&.{
-            "kcov",
-            "--skip-solibs",
-            "--include-path=src",
-            "--exclude-path=src/autodiscovery_test.zig",
-            coverage_path,
-        });
-        run_tests.addFileArg(tests.getEmittedBin());
-        run_tests.has_side_effects = true;
-        run_tests.step.dependOn(&make_coverage_dir.step);
-        test_step.dependOn(&run_tests.step);
-        return;
-    }
-
-    const run_tests = b.addRunArtifact(tests);
-    test_step.dependOn(&run_tests.step);
+    attachCoverageOrRun(b, test_step, tests, path, target, coverage, coverage_all, coverage_dir);
 }
 
 fn addStandaloneV2Test(
@@ -451,6 +431,9 @@ fn addStandaloneV2Test(
     net_module: *std.Build.Module,
     debug_module: *std.Build.Module,
     zigpty_module: ?*std.Build.Module,
+    coverage: bool,
+    coverage_all: bool,
+    coverage_dir: []const u8,
 ) void {
     const tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -489,8 +472,45 @@ fn addStandaloneV2Test(
         tests.root_module.linkSystemLibrary("iphlpapi", .{});
     }
 
+    attachCoverageOrRun(b, test_step, tests, path, target, coverage, coverage_all, coverage_dir);
+}
+
+fn attachCoverageOrRun(
+    b: *std.Build,
+    test_step: *std.Build.Step,
+    tests: *std.Build.Step.Compile,
+    path: []const u8,
+    target: std.Build.ResolvedTarget,
+    coverage: bool,
+    coverage_all: bool,
+    coverage_dir: []const u8,
+) void {
+    const collect_coverage = coverage and (isCoverageTest(path) or
+        (coverage_all and target.result.os.tag == .linux and !isWindowsOnlyTest(path)));
+    if (collect_coverage) {
+        tests.use_llvm = true;
+        const coverage_path = coverageOutputPath(b, coverage_dir, path);
+        const make_coverage_dir = b.addSystemCommand(&.{ "mkdir", "-p", coverage_path });
+        const run_tests = b.addSystemCommand(&.{
+            "kcov",
+            "--skip-solibs",
+            "--include-path=src",
+            "--exclude-path=src/autodiscovery_test.zig,src/smokeping_test.zig,src/terminal_test.zig",
+            coverage_path,
+        });
+        run_tests.addFileArg(tests.getEmittedBin());
+        run_tests.has_side_effects = true;
+        run_tests.step.dependOn(&make_coverage_dir.step);
+        test_step.dependOn(&run_tests.step);
+        return;
+    }
     const run_tests = b.addRunArtifact(tests);
     test_step.dependOn(&run_tests.step);
+}
+
+fn isWindowsOnlyTest(test_path: []const u8) bool {
+    return std.mem.eql(u8, test_path, "test/windows_provider_test.zig") or
+        std.mem.eql(u8, test_path, "test/windows_process_test.zig");
 }
 
 fn linkPtyUtilIfNeeded(module: *std.Build.Module, target: std.Build.ResolvedTarget) void {

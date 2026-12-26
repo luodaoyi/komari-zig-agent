@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   ZIG_VERSION: 0.16.0
   ZIG_SHA256: 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
@@ -136,7 +140,6 @@ jobs:
   coverage:
     name: Coverage (Linux)
     runs-on: ubuntu-22.04
-    needs: native-test
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
       - name: Check comment coverage
@@ -150,23 +153,36 @@ jobs:
           set -eu
           sudo apt-get update
           sudo apt-get install -y kcov
-      - name: Collect coverage
+      - name: Collect full-repo Linux coverage
         run: |
           set -eu
           rm -rf coverage .zig-cache
-          zig build test -Dcoverage=true -Dcoverage-dir="$PWD/coverage/raw"
-          python3 scripts/check_coverage.py "$PWD/coverage/raw" 100
+          zig build test -Dcoverage=true -Dcoverage-all=true -Dcoverage-dir="$PWD/coverage/raw"
+          python3 scripts/check_coverage.py "$PWD/coverage/raw" 100 \
+            --only test_coverage_test_zig,test_darwin_basic_info_test_zig \
+            --title "Pure-Module Gate (100%)" \
+            --summary "$GITHUB_STEP_SUMMARY"
+          mapfile -t cov_dirs < <(find "$PWD/coverage/raw" -name coverage.json -exec dirname {} \; | sort -u)
+          echo "Merging ${#cov_dirs[@]} kcov reports..."
+          mkdir -p "$PWD/coverage/merged"
+          kcov --merge "$PWD/coverage/merged" "${cov_dirs[@]}"
+          python3 scripts/check_coverage.py "$PWD/coverage/merged" 0 \
+            --exclude-prefix src/third_party/ \
+            --top 20 \
+            --title "Full-Repo Merged Linux Coverage (Baseline)" \
+            --summary "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
           name: coverage-linux
-          path: coverage/raw
+          path: |
+            coverage/merged
+            coverage/raw
           if-no-files-found: warn
 
   linux-distro-test:
     name: Linux Distro Test (${{ matrix.name }})
     runs-on: ubuntu-24.04
-    needs: native-test
     container:
       image: ${{ matrix.image }}
     strategy:
@@ -218,7 +234,6 @@ jobs:
   freebsd-test:
     name: FreeBSD Test
     runs-on: ubuntu-latest
-    needs: native-test
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
       - name: Test in FreeBSD VM
@@ -239,12 +254,10 @@ jobs:
             python3 scripts/mock_komari_v2_e2e.py post-fallback zig-out/bin/komari-agent --no-exec
             python3 scripts/mock_komari_business_e2e.py panel zig-out/bin/komari-agent --netstatic --no-exec
             python3 scripts/mock_komari_v2_e2e.py post-fallback zig-out/bin/komari-agent --no-exec --rpc-error
-            zig build -Doptimize=ReleaseSmall -Dversion=dev -Dtarget=x86_64-freebsd
 
   script-harness:
     name: Deployment Script Harness
     runs-on: ubuntu-latest
-    needs: native-test
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
       - name: Test install and replace scripts
@@ -253,7 +266,6 @@ jobs:
   linux-e2e-smoke:
     name: Linux Business E2E / Performance Smoke
     runs-on: ubuntu-latest
-    needs: native-test
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
       - name: Install Zig
@@ -286,10 +298,8 @@ jobs:
       - name: Run self-update E2E
         run: |
           set -eu
-          rm -rf zig-out .zig-cache
           zig build -Doptimize=ReleaseSmall -Dversion=v0.0.1
           cp zig-out/bin/komari-agent ./komari-agent-old
-          rm -rf zig-out .zig-cache
           zig build -Doptimize=ReleaseSmall -Dversion=v9.9.9
           cp zig-out/bin/komari-agent ./komari-agent-new
           chmod +x ./komari-agent-old ./komari-agent-new
@@ -306,53 +316,46 @@ jobs:
           - name: ubuntu-24.04
             image: ubuntu:24.04
             platform: linux/amd64
-            target: x86_64-linux-musl
-            binary: komari-agent
+            arch: amd64
           - name: fedora
             image: fedora:latest
             platform: linux/amd64
-            target: x86_64-linux-musl
-            binary: komari-agent
+            arch: amd64
           - name: centos-7
             image: quay.io/centos/centos:7
             platform: linux/amd64
-            target: x86_64-linux-musl
-            binary: komari-agent
+            arch: amd64
           - name: openwrt-x86-64
             image: openwrt/rootfs:x86-64-22.03.2
             platform: linux/amd64
-            target: x86_64-linux-musl
-            binary: komari-agent
+            arch: amd64
           - name: raspberry-pi-os-arm64
             image: dtcooper/raspberrypi-os:bookworm
             platform: linux/arm64
-            target: aarch64-linux-musl
-            binary: komari-agent
+            arch: arm64
           - name: synology-dsm-linux-amd64-profile
             image: debian:12-slim
             platform: linux/amd64
-            target: x86_64-linux-musl
-            binary: komari-agent
+            arch: amd64
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
       - name: Enable foreign Linux containers
+        if: matrix.platform != 'linux/amd64'
         run: |
           set -eu
           docker run --privileged --rm tonistiigi/binfmt --install all
-      - name: Install Zig
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: komari-agent-linux-${{ matrix.arch }}
+          path: dist
+      - name: Prepare static Linux binary
         run: |
           set -eu
-          bash scripts/install_zig_ci.sh "zig-x86_64-linux-${ZIG_VERSION}.tar.xz" "${ZIG_SHA256}"
-      - name: Build static Linux binary
-        run: |
-          set -eu
-          zig build -Doptimize=ReleaseSmall -Dversion=dev -Dtarget=${{ matrix.target }}
-          cp "zig-out/bin/${{ matrix.binary }}" "./${{ matrix.binary }}"
-          chmod +x "./${{ matrix.binary }}"
+          cp "dist/komari-agent-linux-${{ matrix.arch }}" ./komari-agent
+          chmod +x ./komari-agent
       - name: Run appliance image smoke
         run: |
           set -eu
-          docker run --platform "${{ matrix.platform }}" --rm -v "$PWD/${{ matrix.binary }}:/komari-agent:ro" "${{ matrix.image }}" /bin/sh -c '
+          docker run --platform "${{ matrix.platform }}" --rm -v "$PWD/komari-agent:/komari-agent:ro" "${{ matrix.image }}" /bin/sh -c '
             set -eu
             log="$(mktemp)"
             /komari-agent --endpoint http://127.0.0.1:1 --token smoke --disable-auto-update --max-retries 0 --reconnect-interval 1 >"$log" 2>&1 &
@@ -386,51 +389,43 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            target: x86_64-linux-musl
             runner: direct
           - arch: "386"
-            target: x86-linux-musl
             runner: qemu-i386-static
           - arch: arm
-            target: arm-linux-musleabi
             runner: qemu-arm-static
           - arch: arm64
-            target: aarch64-linux-musl
             runner: qemu-aarch64-static
           - arch: mips
-            target: mips-linux-musleabi
             runner: qemu-mips-static
           - arch: mipsel
-            target: mipsel-linux-musleabi
             runner: qemu-mipsel-static
           - arch: mips64
-            target: mips64-linux-muslabi64
             runner: qemu-mips64-static
           - arch: mips64el
-            target: mips64el-linux-muslabi64
             runner: qemu-mips64el-static
           - arch: riscv64
-            target: riscv64-linux-musl
             runner: qemu-riscv64-static
           - arch: s390x
-            target: s390x-linux-musl
             runner: qemu-s390x-static
           - arch: loong64
-            target: loongarch64-linux-musl
             runner: qemu-loongarch64-static
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-      - name: Install Zig and QEMU
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: komari-agent-linux-${{ matrix.arch }}
+          path: dist
+      - name: Install QEMU
+        if: matrix.runner != 'direct'
         run: |
           set -eu
           sudo apt-get update
-          sudo apt-get install -y qemu-user-static
-          bash scripts/install_zig_ci.sh "zig-x86_64-linux-${ZIG_VERSION}.tar.xz" "${ZIG_SHA256}"
-      - name: Build and run agent smoke
+          sudo apt-get install -y --no-install-recommends qemu-user-static
+      - name: Run agent smoke
         run: |
           set -eu
-          zig build -Doptimize=ReleaseSmall -Dversion=dev -Dtarget=${{ matrix.target }}
-          cp zig-out/bin/komari-agent ./komari-agent
+          cp "dist/komari-agent-linux-${{ matrix.arch }}" ./komari-agent
           chmod +x ./komari-agent
           if [ "${{ matrix.runner }}" = "direct" ]; then
             ./komari-agent --show-warning
@@ -460,7 +455,6 @@ jobs:
 
   build:
     runs-on: ubuntu-latest
-    needs: [native-test, coverage, linux-distro-test, freebsd-test, script-harness, linux-e2e-smoke]
     strategy:
       fail-fast: false
       matrix:

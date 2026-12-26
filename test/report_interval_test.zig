@@ -155,6 +155,12 @@ test "JSON and CLI reject integers outside i32 without changing the loaded value
     try cfg.loadJson(allocator, "{\"max_retries\":2147483647,\"reconnect_interval\":-2147483648}");
     try std.testing.expectEqual(std.math.maxInt(i32), cfg.max_retries);
     try std.testing.expectEqual(std.math.minInt(i32), cfg.reconnect_interval);
+    try cfg.loadJson(allocator, "{\"info_report_interval\":10.0}");
+    try std.testing.expectEqual(@as(i32, 10), cfg.info_report_interval);
+    try cfg.loadJson(allocator, "{\"info_report_interval\":-3.0}");
+    try std.testing.expectEqual(@as(i32, -3), cfg.info_report_interval);
+    try cfg.loadJson(allocator, "{\"info_report_interval\":10.5}");
+    try std.testing.expectEqual(@as(i32, -3), cfg.info_report_interval);
 }
 
 test "netstatic hot reload preserves zero sentinels and clamps positive subsecond intervals" {
