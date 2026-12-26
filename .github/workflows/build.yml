@@ -166,7 +166,7 @@ jobs:
           echo "Merging ${#cov_dirs[@]} kcov reports..."
           mkdir -p "$PWD/coverage/merged"
           kcov --merge "$PWD/coverage/merged" "${cov_dirs[@]}"
-          python3 scripts/check_coverage.py "$PWD/coverage/merged" 90 \
+          python3 scripts/check_coverage.py "$PWD/coverage/merged" 94 \
             --exclude-prefix src/third_party/ \
             --top 20 \
             --title "Full-Repo Merged Linux Coverage" \

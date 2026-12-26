@@ -221,7 +221,9 @@ const WorkerGate = struct {
 
 fn logWorkerError(comptime label: []const u8, err: anyerror) void {
     var stdout_buf: [4096]u8 = undefined;
-    var stdout = compat.fileWriter(std.Io.File.stdout(), &stdout_buf);
+    // Zig test runners use stdout (fd 1) for --listen=- binary IPC framing.
+    const out_file = if (@import("builtin").is_test) std.Io.File.stderr() else std.Io.File.stdout();
+    var stdout = compat.fileWriter(out_file, &stdout_buf);
     defer stdout.flush() catch {};
     stdout.print(label ++ ": {s}\n", .{@errorName(err)}) catch {};
 }
